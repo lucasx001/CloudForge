@@ -1,0 +1,343 @@
+import { desc, eq, lt, sql } from "drizzle-orm";
+import { getDrizzleDb } from "@/lib/db/drizzle";
+import { isDatabaseConfigured } from "@/lib/db/pool";
+import {
+  type AgentTaskRow,
+  type InstallationRow,
+  type UserRow,
+  agentTasks,
+  githubInstallations,
+  oauthStates,
+  sessions,
+  users,
+} from "@/lib/db/schema";
+
+export type { AgentTaskRow, InstallationRow, UserRow };
+export { isDatabaseConfigured };
+
+export interface SessionWithUserRow extends UserRow {
+  session_expires_at: number;
+}
+
+export async function upsertUser(params: {
+  githubUserId: number;
+  login: string;
+  name: string | null;
+  avatarUrl: string | null;
+  email: string | null;
+  accessTokenEnc: string;
+  refreshTokenEnc: string | null;
+  tokenExpiresAt: number | null;
+}): Promise<UserRow> {
+  const db = await getDrizzleDb();
+  const now = Date.now();
+  const id = crypto.randomUUID();
+
+  const [row] = await db
+    .insert(users)
+    .values({
+      id,
+      github_user_id: params.githubUserId,
+      login: params.login,
+      name: params.name,
+      avatar_url: params.avatarUrl,
+      email: params.email,
+      access_token_enc: params.accessTokenEnc,
+      refresh_token_enc: params.refreshTokenEnc,
+      token_expires_at: params.tokenExpiresAt,
+      created_at: now,
+      updated_at: now,
+    })
+    .onConflictDoUpdate({
+      target: users.github_user_id,
+      set: {
+        login: params.login,
+        name: params.name,
+        avatar_url: params.avatarUrl,
+        email: params.email,
+        access_token_enc: params.accessTokenEnc,
+        refresh_token_enc: params.refreshTokenEnc,
+        token_expires_at: params.tokenExpiresAt,
+        updated_at: now,
+      },
+    })
+    .returning();
+
+  return row;
+}
+
+export async function updateUserTokens(params: {
+  userId: string;
+  accessTokenEnc: string;
+  refreshTokenEnc: string | null;
+  tokenExpiresAt: number | null;
+}): Promise<void> {
+  const db = await getDrizzleDb();
+  await db
+    .update(users)
+    .set({
+      access_token_enc: params.accessTokenEnc,
+      refresh_token_enc: params.refreshTokenEnc,
+      token_expires_at: params.tokenExpiresAt,
+      updated_at: Date.now(),
+    })
+    .where(eq(users.id, params.userId));
+}
+
+export async function insertSession(params: {
+  sessionId: string;
+  userId: string;
+  expiresAt: number;
+}): Promise<void> {
+  const db = await getDrizzleDb();
+  const now = Date.now();
+  await db.delete(sessions).where(lt(sessions.expires_at, now));
+  await db.insert(sessions).values({
+    id: params.sessionId,
+    user_id: params.userId,
+    expires_at: params.expiresAt,
+    created_at: now,
+  });
+}
+
+export async function getSessionWithUser(
+  sessionId: string
+): Promise<SessionWithUserRow | null> {
+  if (!isDatabaseConfigured()) return null;
+  const db = await getDrizzleDb();
+
+  const rows = await db
+    .select({
+      user: users,
+      session_expires_at: sessions.expires_at,
+    })
+    .from(sessions)
+    .innerJoin(users, eq(users.id, sessions.user_id))
+    .where(eq(sessions.id, sessionId))
+    .limit(1);
+
+  if (rows.length === 0) return null;
+  return {
+    ...rows[0].user,
+    session_expires_at: rows[0].session_expires_at,
+  };
+}
+
+export async function deleteSessionById(sessionId: string): Promise<void> {
+  if (!isDatabaseConfigured()) return;
+  const db = await getDrizzleDb();
+  await db.delete(sessions).where(eq(sessions.id, sessionId));
+}
+
+export async function saveOAuthState(
+  state: string,
+  returnTo = "/"
+): Promise<void> {
+  const db = await getDrizzleDb();
+  const now = Date.now();
+  await db.delete(oauthStates).where(lt(oauthStates.expires_at, now));
+  await db.insert(oauthStates).values({
+    state,
+    return_to: returnTo,
+    expires_at: now + 10 * 60 * 1000,
+  });
+}
+
+export async function consumeOAuthState(
+  state: string
+): Promise<{ returnTo: string } | null> {
+  const db = await getDrizzleDb();
+  const now = Date.now();
+
+  const deleted = await db
+    .delete(oauthStates)
+    .where(eq(oauthStates.state, state))
+    .returning({
+      returnTo: oauthStates.return_to,
+      expiresAt: oauthStates.expires_at,
+    });
+
+  if (deleted.length === 0) return null;
+  if (deleted[0].expiresAt < now) return null;
+  return { returnTo: deleted[0].returnTo };
+}
+
+export async function replaceUserInstallations(
+  userId: string,
+  installations: Array<{
+    installationId: number;
+    accountLogin: string;
+    accountType: string;
+    accountAvatarUrl: string | null;
+    repositorySelection: string;
+  }>
+): Promise<void> {
+  const db = await getDrizzleDb();
+  const now = Date.now();
+
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(githubInstallations)
+      .where(eq(githubInstallations.user_id, userId));
+
+    for (const item of installations) {
+      await tx
+        .insert(githubInstallations)
+        .values({
+          installation_id: item.installationId,
+          user_id: userId,
+          account_login: item.accountLogin,
+          account_type: item.accountType,
+          account_avatar_url: item.accountAvatarUrl,
+          repository_selection: item.repositorySelection,
+          created_at: now,
+          updated_at: now,
+        })
+        .onConflictDoUpdate({
+          target: githubInstallations.installation_id,
+          set: {
+            user_id: userId,
+            account_login: item.accountLogin,
+            account_type: item.accountType,
+            account_avatar_url: item.accountAvatarUrl,
+            repository_selection: item.repositorySelection,
+            updated_at: now,
+          },
+        });
+    }
+  });
+}
+
+export async function listUserInstallations(
+  userId: string
+): Promise<InstallationRow[]> {
+  if (!isDatabaseConfigured()) return [];
+  const db = await getDrizzleDb();
+  return db
+    .select()
+    .from(githubInstallations)
+    .where(eq(githubInstallations.user_id, userId))
+    .orderBy(desc(githubInstallations.updated_at));
+}
+
+export async function deleteInstallationById(
+  installationId: number
+): Promise<void> {
+  if (!isDatabaseConfigured()) return;
+  const db = await getDrizzleDb();
+  await db
+    .delete(githubInstallations)
+    .where(eq(githubInstallations.installation_id, installationId));
+}
+
+export async function upsertAgentTask(params: {
+  id: string;
+  userId: string | null;
+  repoFullName: string;
+  baseBranch?: string | null;
+  workBranch?: string | null;
+  sandboxId?: string | null;
+  taskPrompt: string;
+  status: string;
+  prUrl?: string | null;
+  prNumber?: number | null;
+}): Promise<void> {
+  if (!isDatabaseConfigured()) return;
+  const db = await getDrizzleDb();
+  const now = Date.now();
+
+  await db
+    .insert(agentTasks)
+    .values({
+      id: params.id,
+      user_id: params.userId,
+      repo_full_name: params.repoFullName,
+      base_branch: params.baseBranch ?? null,
+      work_branch: params.workBranch ?? null,
+      sandbox_id: params.sandboxId ?? null,
+      task_prompt: params.taskPrompt,
+      status: params.status,
+      pr_url: params.prUrl ?? null,
+      pr_number: params.prNumber ?? null,
+      created_at: now,
+      updated_at: now,
+    })
+    .onConflictDoUpdate({
+      target: agentTasks.id,
+      set: {
+        base_branch: sql`COALESCE(EXCLUDED.base_branch, ${agentTasks.base_branch})`,
+        work_branch: sql`COALESCE(EXCLUDED.work_branch, ${agentTasks.work_branch})`,
+        sandbox_id: sql`COALESCE(EXCLUDED.sandbox_id, ${agentTasks.sandbox_id})`,
+        status: params.status,
+        pr_url: sql`COALESCE(EXCLUDED.pr_url, ${agentTasks.pr_url})`,
+        pr_number: sql`COALESCE(EXCLUDED.pr_number, ${agentTasks.pr_number})`,
+        updated_at: now,
+      },
+    });
+}
+
+export async function updateAgentTaskStatus(params: {
+  id: string;
+  status: string;
+  baseBranch?: string;
+  workBranch?: string;
+  sandboxId?: string;
+  prUrl?: string;
+  prNumber?: number;
+}): Promise<void> {
+  if (!isDatabaseConfigured()) return;
+  const db = await getDrizzleDb();
+
+  await db
+    .update(agentTasks)
+    .set({
+      status: params.status,
+      ...(params.baseBranch !== undefined
+        ? { base_branch: params.baseBranch }
+        : {}),
+      ...(params.workBranch !== undefined
+        ? { work_branch: params.workBranch }
+        : {}),
+      ...(params.sandboxId !== undefined
+        ? { sandbox_id: params.sandboxId }
+        : {}),
+      ...(params.prUrl !== undefined ? { pr_url: params.prUrl } : {}),
+      ...(params.prNumber !== undefined ? { pr_number: params.prNumber } : {}),
+      updated_at: Date.now(),
+    })
+    .where(eq(agentTasks.id, params.id));
+}
+
+export async function getAgentTaskById(id: string): Promise<AgentTaskRow | null> {
+  if (!isDatabaseConfigured()) return null;
+  const db = await getDrizzleDb();
+  const rows = await db
+    .select()
+    .from(agentTasks)
+    .where(eq(agentTasks.id, id))
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+export async function listRecentAgentTasks(
+  userId?: string | null,
+  limit = 15
+): Promise<AgentTaskRow[]> {
+  if (!isDatabaseConfigured()) return [];
+  const db = await getDrizzleDb();
+
+  if (userId) {
+    return db
+      .select()
+      .from(agentTasks)
+      .where(eq(agentTasks.user_id, userId))
+      .orderBy(desc(agentTasks.created_at))
+      .limit(limit);
+  }
+
+  return db
+    .select()
+    .from(agentTasks)
+    .orderBy(desc(agentTasks.created_at))
+    .limit(limit);
+}

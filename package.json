@@ -1,5 +1,5 @@
 {
-  "name": "learn-langgraph",
+  "name": "cloudforge",
   "private": true,
   "type": "module",
   "scripts": {
@@ -7,15 +7,21 @@
     "build": "next build",
     "start": "next start --port 3000",
     "typecheck": "tsc --noEmit",
-    "demo:basic": "bun run index.ts",
-    "demo:interrupt": "bun run src/interrupt-demo.ts"
+    "db:generate": "drizzle-kit generate",
+    "db:push": "drizzle-kit push",
+    "db:studio": "drizzle-kit studio",
+    "demo:basic": "bun run index.ts"
   },
   "dependencies": {
     "@langchain/core": "^1.5.1",
     "@langchain/langgraph": "^1.7.5",
+    "@langchain/langgraph-checkpoint-postgres": "^1.1.4",
     "@langchain/openai": "^1.8.5",
+    "drizzle-orm": "^0.45.4",
+    "e2b": "^2.66.0",
     "marked": "^18.3.0",
     "next": "latest",
+    "pg": "^8.23.1",
     "react": "latest",
     "react-dom": "latest",
     "react-markdown": "^10.1.0",
@@ -26,8 +32,10 @@
   "devDependencies": {
     "@types/bun": "latest",
     "@types/node": "latest",
+    "@types/pg": "^8.23.1",
     "@types/react": "latest",
     "@types/react-dom": "latest",
+    "drizzle-kit": "^0.31.11",
     "typescript": "latest"
   }
 }

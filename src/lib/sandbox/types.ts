@@ -1,0 +1,100 @@
+import path from "node:path";
+
+export interface ExecOptions {
+  cwd?: string;
+  timeoutMs?: number;
+  onStdout?: (chunk: string) => void;
+  onStderr?: (chunk: string) => void;
+}
+
+export interface ExecResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+}
+
+export interface ChangedFileEntry {
+  status: string;
+  path: string;
+}
+
+export interface SandboxSession {
+  readonly id: string;
+  readonly repoDir: string;
+  exec(command: string, opts?: ExecOptions): Promise<ExecResult>;
+  readFile(relativePath: string): Promise<string>;
+  writeFile(relativePath: string, content: string): Promise<void>;
+  listFiles(relativeDir?: string, maxDepth?: number): Promise<string[]>;
+  getChangedFiles(): Promise<ChangedFileEntry[]>;
+  getGitDiff(): Promise<string>;
+  kill(): Promise<void>;
+}
+
+export interface CreateSandboxOptions {
+  timeoutMs?: number;
+  metadata?: Record<string, string>;
+}
+
+export interface SandboxProvider {
+  readonly name: string;
+  create(opts?: CreateSandboxOptions): Promise<SandboxSession>;
+  connect(sandboxId: string): Promise<SandboxSession>;
+}
+
+export const DEFAULT_REPO_DIR = "/home/user/repo";
+export const MAX_TOOL_OUTPUT_CHARS = 12_000;
+
+/**
+ * 将相对路径安全解析到沙箱仓库目录内，防止 `../` 路径穿越读取或修改沙箱敏感文件。
+ */
+export function resolveRepoPath(repoDir: string, relativePath: string): string {
+  const normalizedBase = path.posix.resolve(repoDir);
+  const cleaned = relativePath.trim().replace(/\\/g, "/");
+  if (!cleaned || cleaned === "." || cleaned === "./") {
+    return normalizedBase;
+  }
+
+  const candidate = cleaned.startsWith("/")
+    ? path.posix.resolve(cleaned)
+    : path.posix.resolve(normalizedBase, cleaned);
+
+  if (
+    candidate !== normalizedBase &&
+    !candidate.startsWith(`${normalizedBase}/`)
+  ) {
+    throw new Error(`路径越界：只允许访问仓库目录内的文件 (${relativePath})`);
+  }
+
+  return candidate;
+}
+
+/**
+ * 截断过长的终端/文件内容输出，保留头尾关键上下文，防止撑爆 LLM 上下文窗口。
+ */
+export function truncateOutput(
+  text: string,
+  maxChars = MAX_TOOL_OUTPUT_CHARS
+): string {
+  if (text.length <= maxChars) return text;
+  const headSize = Math.floor(maxChars * 0.6);
+  const tailSize = maxChars - headSize;
+  const omitted = text.length - maxChars;
+  return `${text.slice(0, headSize)}\n\n... [已省略 ${omitted} 个字符] ...\n\n${text.slice(-tailSize)}`;
+}
+
+/**
+ * 对日志或错误信息中的敏感凭证进行脱敏，确保 Token 绝不泄露到 SSE 或 LLM 历史中。
+ */
+export function redactSecrets(
+  text: string,
+  secrets: Array<string | undefined | null>
+): string {
+  let result = text;
+  for (const secret of secrets) {
+    const trimmed = secret?.trim();
+    if (trimmed && trimmed.length >= 6) {
+      result = result.split(trimmed).join("***REDACTED***");
+    }
+  }
+  return result;
+}

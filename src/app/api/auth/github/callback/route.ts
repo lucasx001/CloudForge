@@ -1,0 +1,140 @@
+import { NextResponse } from "next/server";
+import { encryptSecret } from "@/lib/auth/crypto";
+import {
+  SESSION_COOKIE_NAME,
+  createSessionRecord,
+  getAuthenticatedUser,
+} from "@/lib/auth/session";
+import { consumeOAuthState, upsertUser } from "@/lib/db";
+import {
+  exchangeOAuthCodeForTokens,
+  fetchGitHubUserProfile,
+  getGitHubAppConfig,
+  syncUserGitHubInstallations,
+} from "@/lib/github-app/client";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+export async function GET(req: Request) {
+  const url = new URL(req.url);
+  const config = getGitHubAppConfig(url.origin);
+
+  if (!config) {
+    return NextResponse.redirect(
+      new URL(
+        `/?auth_error=${encodeURIComponent("服务端未完成 GitHub App 配置")}`,
+        url.origin
+      )
+    );
+  }
+
+  const oauthError = url.searchParams.get("error");
+  if (oauthError) {
+    const desc =
+      url.searchParams.get("error_description") || oauthError;
+    return NextResponse.redirect(
+      new URL(`/?auth_error=${encodeURIComponent(desc)}`, url.origin)
+    );
+  }
+
+  const code = url.searchParams.get("code")?.trim();
+  const state = url.searchParams.get("state")?.trim();
+  const setupAction = url.searchParams.get("setup_action")?.trim();
+
+  // 场景 1：已登录用户从 GitHub App 安装/更新仓库授权页面回调（不带 code，仅带 installation_id & setup_action）
+  if (!code && setupAction) {
+    const auth = await getAuthenticatedUser();
+    if (auth) {
+      try {
+        await syncUserGitHubInstallations(auth.user.id, auth.userAccessToken);
+      } catch {
+        // 同步失败时仍返回首页，用户可点击刷新
+      }
+      return NextResponse.redirect(
+        new URL("/?github_installed=1", config.appUrl)
+      );
+    }
+    // 未登录时直接引导走一次 OAuth 登录
+    return NextResponse.redirect(
+      new URL("/api/auth/github/login", config.appUrl)
+    );
+  }
+
+  if (!code) {
+    return NextResponse.redirect(
+      new URL(
+        `/?auth_error=${encodeURIComponent("GitHub 回调缺少 code 参数")}`,
+        config.appUrl
+      )
+    );
+  }
+
+  let returnTo = "/";
+  // 标准登录回调必须校验 CSRF state；首次安装同时勾选 "Request user authorization (OAuth) during installation" 时 GitHub 可能不传 state
+  if (state) {
+    const consumed = await consumeOAuthState(state);
+    if (!consumed) {
+      return NextResponse.redirect(
+        new URL(
+          `/?auth_error=${encodeURIComponent("OAuth state 校验失败或已过期，请重新登录")}`,
+          config.appUrl
+        )
+      );
+    }
+    returnTo = consumed.returnTo;
+  } else if (!setupAction) {
+    return NextResponse.redirect(
+      new URL(
+        `/?auth_error=${encodeURIComponent("缺少 OAuth CSRF state 参数")}`,
+        config.appUrl
+      )
+    );
+  }
+
+  try {
+    const redirectUri = `${config.appUrl}/api/auth/github/callback`;
+    const tokens = await exchangeOAuthCodeForTokens({
+      code,
+      redirectUri,
+      config,
+    });
+
+    const profile = await fetchGitHubUserProfile(tokens.accessToken);
+    const userRow = await upsertUser({
+      githubUserId: profile.id,
+      login: profile.login,
+      name: profile.name,
+      avatarUrl: profile.avatar_url,
+      email: profile.email,
+      accessTokenEnc: encryptSecret(tokens.accessToken),
+      refreshTokenEnc: tokens.refreshToken
+        ? encryptSecret(tokens.refreshToken)
+        : null,
+      tokenExpiresAt: tokens.expiresAt,
+    });
+
+    await syncUserGitHubInstallations(userRow.id, tokens.accessToken);
+
+    const { sessionId, expiresAt } = await createSessionRecord(userRow.id);
+    const targetUrl = new URL(returnTo, config.appUrl);
+    if (setupAction) {
+      targetUrl.searchParams.set("github_installed", "1");
+    }
+
+    const res = NextResponse.redirect(targetUrl);
+    res.cookies.set(SESSION_COOKIE_NAME, sessionId, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: config.appUrl.startsWith("https://"),
+      path: "/",
+      expires: new Date(expiresAt),
+    });
+    return res;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "GitHub 登录失败";
+    return NextResponse.redirect(
+      new URL(`/?auth_error=${encodeURIComponent(msg)}`, config.appUrl)
+    );
+  }
+}

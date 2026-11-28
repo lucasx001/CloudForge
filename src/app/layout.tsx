@@ -2,8 +2,9 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "DeepSeek 智能 Bot · LangGraph SSE",
-  description: "基于 Next.js + LangGraph + DeepSeek API 的 SSE 流式对话机器人",
+  title: "CloudForge · 云端编程 Agent",
+  description:
+    "CloudForge 是一款基于 Next.js + LangGraph + E2B 云端沙箱 + Neon PostgreSQL + DeepSeek 打造的轻量级网页端云端 Coding Agent",
 };
 
 export default function RootLayout({

@@ -1,10 +1,59 @@
 "use client";
 
-import Link from "next/link";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { DiffViewer } from "@/components/DiffViewer";
 import { MarkdownRenderer } from "@/components/MarkdownRenderer";
-import type { InterruptPayload } from "@/lib/approval-graph";
-import type { DeepSeekModel } from "@/lib/chat-graph";
+import type { AuthorizedRepository } from "@/lib/github-app/client";
+import type { ChangedFileEntry } from "@/lib/sandbox/types";
+import type {
+  PublishInterruptPayload,
+  RequestedMode,
+  ResolvedMode,
+} from "@/lib/unified-agent/graph";
+
+interface SlashCommandOption {
+  mode: RequestedMode;
+  command: string;
+  aliases: string[];
+  label: string;
+  badge: string;
+  description: string;
+}
+
+const SLASH_COMMANDS: SlashCommandOption[] = [
+  {
+    mode: "auto",
+    command: "/auto",
+    aliases: ["auto", "自动", "智能"],
+    label: "/auto · 智能路由",
+    badge: "Auto Router",
+    description: "同一会话内自动判断：纯技术问答走聊天、规划需求走计划、改代码走云端沙箱",
+  },
+  {
+    mode: "code",
+    command: "/code",
+    aliases: ["code", "编码", "云端"],
+    label: "/code · 云端编码",
+    badge: "E2B Sandbox",
+    description: "强制走云端编码分支：拉取/复用沙箱仓库、调用工具改代码、验证并生成 Diff/PR",
+  },
+  {
+    mode: "chat",
+    command: "/chat",
+    aliases: ["chat", "对话", "聊天"],
+    label: "/chat · 纯对话",
+    badge: "SSE Chat",
+    description: "强制走多轮 SSE 对话分支（共享同一会话上下文，不启动云端沙箱）",
+  },
+  {
+    mode: "plan",
+    command: "/plan",
+    aliases: ["plan", "计划", "规划"],
+    label: "/plan · 计划求解",
+    badge: "Plan & Solve",
+    description: "拆解步骤、逐步流式求解并汇总方案，完成后结果自动写入同一会话上下文",
+  },
+];
 
 interface UsageInfo {
   inputTokens: number;
@@ -12,40 +61,43 @@ interface UsageInfo {
   totalTokens: number;
 }
 
-type SlashCommandName = "approval" | "plan";
-
-interface SlashCommandOption {
-  name: SlashCommandName;
-  command: string;
-  aliases: string[];
-  label: string;
-  badge: string;
-  description: string;
-  example: string;
+interface AuthMeResponse {
+  configured: boolean;
+  dbConfigured: boolean;
+  missingVars: string[];
+  appUrl: string;
+  callbackUrl: string;
+  webhookUrl: string;
+  appSlug: string | null;
+  installUrl: string | null;
+  user: {
+    id: string;
+    githubUserId: number;
+    login: string;
+    name: string | null;
+    avatarUrl: string | null;
+    email: string | null;
+  } | null;
+  installations: Array<{
+    installationId: number;
+    accountLogin: string;
+    accountType: string;
+    accountAvatarUrl: string | null;
+    repositorySelection: string;
+  }>;
 }
 
-const SLASH_COMMANDS: SlashCommandOption[] = [
-  {
-    name: "approval",
-    command: "/approval",
-    aliases: ["approval", "审批"],
-    label: "/approval · 审批",
-    badge: "Interrupt Graph",
-    description:
-      "走 LangGraph interrupt & resume 流程，执行敏感操作前暂停等待人工审批",
-    example: "/approval 清理 30 天前的测试数据库",
-  },
-  {
-    name: "plan",
-    command: "/plan",
-    aliases: ["plan", "计划"],
-    label: "/plan · 计划",
-    badge: "Plan & Solve Agent",
-    description:
-      "根据目标自动拆解执行步骤、逐步求解并汇总最终交付方案（SSE 实时流式）",
-    example: "/plan 制定一个从零掌握 LangGraph 的 5 天实战学习计划",
-  },
-];
+interface RecentTaskItem {
+  id: string;
+  repoFullName: string;
+  baseBranch: string | null;
+  workBranch: string | null;
+  taskPrompt: string;
+  status: string;
+  prUrl: string | null;
+  prNumber: number | null;
+  createdAt: number;
+}
 
 interface PlanStepItem {
   title: string;
@@ -54,12 +106,30 @@ interface PlanStepItem {
   reasoning?: string;
 }
 
-type TimelineItem =
+type UnifiedTimelineItem =
   | {
       id: string;
       kind: "user";
       content: string;
-      commandTag?: SlashCommandName;
+      mode: RequestedMode;
+      resolvedMode?: ResolvedMode;
+    }
+  | {
+      id: string;
+      kind: "status";
+      phase: string;
+      message: string;
+    }
+  | {
+      id: string;
+      kind: "tool";
+      callId: string;
+      name: string;
+      args: Record<string, unknown>;
+      step: number;
+      status: "running" | "done" | "error";
+      output?: string;
+      durationMs?: number;
     }
   | {
       id: string;
@@ -68,41 +138,102 @@ type TimelineItem =
       reasoning?: string;
       streaming?: boolean;
       error?: boolean;
-      model?: DeepSeekModel;
+      model?: string;
       usage?: UsageInfo;
-    }
-  | {
-      id: string;
-      kind: "approval";
-      threadId: string;
-      interrupt: InterruptPayload;
-      comment: string;
-      submitting?: boolean;
-      resolved?: { approved: boolean };
     }
   | {
       id: string;
       kind: "plan";
       objective: string;
-      model: DeepSeekModel;
-      phase: "planning" | "solving" | "synthesizing" | "done" | "error" | "stopped";
+      model: string;
+      phase:
+        | "planning"
+        | "solving"
+        | "synthesizing"
+        | "done"
+        | "error"
+        | "stopped";
       steps: PlanStepItem[];
       finalResponse: string;
       finalReasoning?: string;
       errorMessage?: string;
+    }
+  | {
+      id: string;
+      kind: "pr";
+      prUrl: string;
+      prNumber: number;
+      workBranch: string;
+    }
+  | {
+      id: string;
+      kind: "error";
+      message: string;
     };
 
-const WELCOME_ITEM: TimelineItem = {
-  id: "welcome",
-  kind: "assistant",
-  content:
-    "你好！我是接入了 DeepSeek API 的 LangGraph 智能 Bot，支持 SSE 实时流式多轮对话。\n输入 `/` 可唤出快捷指令：\n• `/approval <操作>`（或 `/审批`）：触发 LangGraph Interrupt 人工审批流\n• `/plan <目标>`（或 `/计划`）：启动 Plan-and-Solve Agent 自动规划并逐步求解",
-};
+interface SandboxMeta {
+  sandboxId: string;
+  repoFullName: string;
+  baseBranch: string;
+  workBranch: string;
+}
 
-const QUICK_PROMPTS = [
-  "用通俗的语言解释一下什么是 LangGraph？",
-  "/approval 清理 30 天前的测试数据库",
-  "/plan 制定一个从零掌握 LangGraph 的 5 天实战学习计划",
+interface FrameBatcher {
+  schedule: () => void;
+  flushNow: () => void;
+  cancel: () => void;
+}
+
+function createFrameBatcher(onFlush: () => void): FrameBatcher {
+  let rafId: number | null = null;
+
+  const cancel = () => {
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+  };
+
+  const flushNow = () => {
+    cancel();
+    onFlush();
+  };
+
+  const schedule = () => {
+    if (rafId !== null) return;
+    rafId = requestAnimationFrame(() => {
+      rafId = null;
+      onFlush();
+    });
+  };
+
+  return { schedule, flushNow, cancel };
+}
+
+const DEFAULT_REPO_URL = "https://github.com/lucasx001/CloudForge";
+const DEFAULT_MODEL_LABEL = "deepseek-1017-flash";
+
+const QUICK_EXAMPLES: Array<{
+  mode: RequestedMode;
+  label: string;
+  prompt: string;
+}> = [
+  {
+    mode: "chat",
+    label: "💬 先聊聊架构（同一会话可继续让它改代码）",
+    prompt: "用表格对比 SSE 和 WebSocket，并说明为什么云端 Code Agent 适合用 LangGraph",
+  },
+  {
+    mode: "plan",
+    label: "🗺️ 计划求解（结果自动进入同一会话记忆）",
+    prompt: "为这个 Next.js + LangGraph 项目规划一套单元测试与 CI 方案",
+  },
+  {
+    mode: "code",
+    label: "☁️ 直接云端改代码（拉取仓库 → 修改 → Diff/PR）",
+    prompt:
+      "阅读 README.md 和 package.json，在 README.md 末尾补充一个「架构亮点」小节总结项目核心能力",
+  },
 ];
 
 function parseSseFrames(
@@ -134,56 +265,24 @@ function parseSseFrames(
   return { frames, rest };
 }
 
-function parseSlashInput(raw: string):
-  | { mode: "chat"; content: string }
-  | { mode: SlashCommandName; content: string } {
+function parseSlashCommand(
+  raw: string,
+  fallbackMode: RequestedMode
+): { mode: RequestedMode; content: string } {
   const trimmed = raw.trim();
-  const approvalMatch = trimmed.match(/^\/(?:approval|审批)(?:\s+([\s\S]*))?$/i);
-  if (approvalMatch) {
-    return { mode: "approval", content: (approvalMatch[1] ?? "").trim() };
-  }
-  const planMatch = trimmed.match(/^\/(?:plan|计划)(?:\s+([\s\S]*))?$/i);
-  if (planMatch) {
-    return { mode: "plan", content: (planMatch[1] ?? "").trim() };
-  }
-  return { mode: "chat", content: trimmed };
-}
+  const autoMatch = trimmed.match(/^\/(?:auto|自动|智能)(?:\s+([\s\S]*))?$/i);
+  if (autoMatch) return { mode: "auto", content: (autoMatch[1] ?? "").trim() };
 
-interface FrameBatcher {
-  schedule: () => void;
-  flushNow: () => void;
-  cancel: () => void;
-}
+  const codeMatch = trimmed.match(/^\/(?:code|编码|云端)(?:\s+([\s\S]*))?$/i);
+  if (codeMatch) return { mode: "code", content: (codeMatch[1] ?? "").trim() };
 
-/**
- * 按浏览器渲染帧（requestAnimationFrame，约 16ms / 60fps）合批更新 React 状态：
- * 同一帧内收到的多个 SSE token 增量先暂存在内存缓冲里，下一帧一次性 flush，
- * 避免高频流式推送导致无意义的中间重渲染。
- */
-function createFrameBatcher(onFlush: () => void): FrameBatcher {
-  let rafId: number | null = null;
+  const chatMatch = trimmed.match(/^\/(?:chat|对话|聊天)(?:\s+([\s\S]*))?$/i);
+  if (chatMatch) return { mode: "chat", content: (chatMatch[1] ?? "").trim() };
 
-  const cancel = () => {
-    if (rafId !== null) {
-      cancelAnimationFrame(rafId);
-      rafId = null;
-    }
-  };
+  const planMatch = trimmed.match(/^\/(?:plan|计划|规划)(?:\s+([\s\S]*))?$/i);
+  if (planMatch) return { mode: "plan", content: (planMatch[1] ?? "").trim() };
 
-  const flushNow = () => {
-    cancel();
-    onFlush();
-  };
-
-  const schedule = () => {
-    if (rafId !== null) return;
-    rafId = requestAnimationFrame(() => {
-      rafId = null;
-      onFlush();
-    });
-  };
-
-  return { schedule, flushNow, cancel };
+  return { mode: fallbackMode, content: trimmed };
 }
 
 async function consumeSseStream(
@@ -191,18 +290,18 @@ async function consumeSseStream(
   onFrame: (event: string, payload: Record<string, unknown>) => void
 ) {
   if (!res.ok) {
-    let errorMessage = `请求失败 (${res.status})`;
+    let errorMsg = `请求失败 (${res.status})`;
     try {
-      const errData = (await res.json()) as { error?: string };
-      if (errData.error) errorMessage = errData.error;
+      const errJson = (await res.json()) as { error?: string };
+      if (errJson.error) errorMsg = errJson.error;
     } catch {
-      // 非 JSON 响应体时保留状态码提示
+      // 保留状态码提示
     }
-    throw new Error(errorMessage);
+    throw new Error(errorMsg);
   }
 
   if (!res.body) {
-    throw new Error("浏览器不支持读取响应流");
+    throw new Error("浏览器不支持响应流读取");
   }
 
   const reader = res.body.getReader();
@@ -214,18 +313,16 @@ async function consumeSseStream(
       const payload = JSON.parse(rawData) as Record<string, unknown>;
       onFrame(event, payload);
     } catch {
-      // 忽略非法 JSON 帧
+      // 忽略非法 JSON
     }
   };
 
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
-
     buffer += decoder.decode(value, { stream: true });
     const { frames, rest } = parseSseFrames(buffer);
     buffer = rest;
-
     for (const frame of frames) {
       dispatch(frame.event, frame.data);
     }
@@ -240,63 +337,94 @@ async function consumeSseStream(
   }
 }
 
-interface TimelineItemRowProps {
-  item: TimelineItem;
-  onApprovalCommentChange: (itemId: string, value: string) => void;
-  onApprovalDecision: (
-    itemId: string,
-    approvalThreadId: string,
-    approved: boolean,
-    comment: string
-  ) => void;
+function summarizeToolArgs(name: string, args: Record<string, unknown>): string {
+  if (name === "read_file" && typeof args.path === "string") {
+    const range =
+      args.startLine || args.endLine
+        ? ` (L${args.startLine ?? 1}-${args.endLine ?? "end"})`
+        : "";
+    return `${args.path}${range}`;
+  }
+  if (name === "edit_file" && typeof args.path === "string") return args.path;
+  if (name === "write_file" && typeof args.path === "string") return args.path;
+  if (name === "search_code" && typeof args.query === "string") {
+    return `"${args.query}"`;
+  }
+  if (name === "run_command" && typeof args.command === "string") {
+    return args.command;
+  }
+  if (name === "list_files") {
+    return typeof args.directory === "string" ? args.directory : ".";
+  }
+  const serialized = JSON.stringify(args);
+  return serialized === "{}" ? "" : serialized.slice(0, 120);
 }
 
-/**
- * 消息级 React.memo 冻结：
- * 流式输出最后一条消息时，所有历史消息气泡（user / assistant / approval / plan）
- * 引用不变，直接跳过重渲染。
- */
-const TimelineItemRow = React.memo(function TimelineItemRow({
+const TOOL_ICON_MAP: Record<string, string> = {
+  list_files: "📁",
+  search_code: "🔍",
+  read_file: "📄",
+  edit_file: "✏️",
+  write_file: "📝",
+  run_command: "💻",
+  git_diff: "🌿",
+};
+
+interface TimelineRowProps {
+  item: UnifiedTimelineItem;
+  busy: boolean;
+  onExecutePlanAsCode: (objective: string) => void;
+}
+
+const TimelineRow = React.memo(function TimelineRow({
   item,
-  onApprovalCommentChange,
-  onApprovalDecision,
-}: TimelineItemRowProps) {
+  busy,
+  onExecutePlanAsCode,
+}: TimelineRowProps) {
   if (item.kind === "user") {
+    const displayMode = item.resolvedMode ?? item.mode;
+    const badgeText =
+      displayMode === "code"
+        ? "☁️ 云端编码"
+        : displayMode === "plan"
+          ? "🗺️ 计划求解"
+          : displayMode === "chat"
+            ? "💬 纯对话"
+            : "🤖 智能路由中...";
+    const badgeColor =
+      displayMode === "code"
+        ? { bg: "rgba(59,130,246,0.16)", border: "#3b82f6", text: "#93c5fd" }
+        : displayMode === "plan"
+          ? { bg: "#1e1b4b", border: "#6366f1", text: "#c7d2fe" }
+          : { bg: "rgba(16,185,129,0.14)", border: "#10b981", text: "#6ee7b7" };
+
     return (
       <div
         style={{
           alignSelf: "flex-end",
-          maxWidth: "85%",
+          maxWidth: "88%",
           display: "flex",
           flexDirection: "column",
           alignItems: "flex-end",
           gap: 4,
         }}
       >
-        {item.commandTag ? (
-          <span
-            style={{
-              fontSize: 11,
-              fontWeight: 600,
-              padding: "2px 8px",
-              borderRadius: 999,
-              background:
-                item.commandTag === "approval" ? "var(--warn-bg)" : "#1e1b4b",
-              border:
-                item.commandTag === "approval"
-                  ? "1px solid var(--warn-border)"
-                  : "1px solid #6366f1",
-              color: item.commandTag === "approval" ? "#fcd34d" : "#c7d2fe",
-            }}
-          >
-            {item.commandTag === "approval"
-              ? "⏸️ /approval 审批指令"
-              : "🗺️ /plan 计划指令"}
-          </span>
-        ) : null}
+        <span
+          style={{
+            fontSize: 11,
+            fontWeight: 600,
+            padding: "2px 8px",
+            borderRadius: 999,
+            background: badgeColor.bg,
+            border: `1px solid ${badgeColor.border}`,
+            color: badgeColor.text,
+          }}
+        >
+          {badgeText}
+        </span>
         <div
           style={{
-            padding: "12px 14px",
+            padding: "10px 14px",
             borderRadius: 10,
             lineHeight: 1.6,
             fontSize: 14,
@@ -312,12 +440,115 @@ const TimelineItemRow = React.memo(function TimelineItemRow({
     );
   }
 
+  if (item.kind === "status") {
+    return (
+      <div
+        style={{
+          fontSize: 12,
+          color: "#93c5fd",
+          background: "var(--panel-subtle)",
+          border: "1px solid var(--border)",
+          borderRadius: 8,
+          padding: "7px 10px",
+        }}
+      >
+        {item.message}
+      </div>
+    );
+  }
+
+  if (item.kind === "tool") {
+    const icon = TOOL_ICON_MAP[item.name] ?? "🔧";
+    const argSummary = summarizeToolArgs(item.name, item.args);
+    const statusBadge =
+      item.status === "running"
+        ? "执行中..."
+        : item.status === "error"
+          ? `异常 (${item.durationMs ?? 0}ms)`
+          : `完成 (${item.durationMs ?? 0}ms)`;
+
+    return (
+      <details
+        open={item.status === "running" || item.status === "error"}
+        style={{
+          border:
+            item.status === "error"
+              ? "1px solid var(--error-border)"
+              : item.status === "running"
+                ? "1px solid var(--primary)"
+                : "1px solid var(--border)",
+          borderRadius: 9,
+          background: "var(--bg)",
+          overflow: "hidden",
+        }}
+      >
+        <summary
+          style={{
+            cursor: "pointer",
+            padding: "8px 12px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            fontSize: 12,
+            userSelect: "none",
+          }}
+        >
+          <span
+            style={{
+              fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+              color: "#e2e8f0",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {icon} #{item.step} <strong>{item.name}</strong>{" "}
+            <span style={{ color: "var(--muted)" }}>{argSummary}</span>
+          </span>
+          <span
+            style={{
+              flexShrink: 0,
+              color:
+                item.status === "error"
+                  ? "#fca5a5"
+                  : item.status === "running"
+                    ? "#60a5fa"
+                    : "#6ee7b7",
+            }}
+          >
+            {statusBadge}
+          </span>
+        </summary>
+
+        <div
+          style={{
+            borderTop: "1px solid var(--border)",
+            padding: "8px 12px",
+            fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+            fontSize: 12,
+            color: "#cbd5e1",
+            whiteSpace: "pre-wrap",
+            wordBreak: "break-word",
+            maxHeight: 260,
+            overflowY: "auto",
+            background: "#0b1220",
+          }}
+        >
+          {item.output || (
+            <span style={{ color: "var(--muted)" }}>正在云端沙箱执行...</span>
+          )}
+        </div>
+      </details>
+    );
+  }
+
   if (item.kind === "assistant") {
     return (
       <div
         style={{
           alignSelf: "flex-start",
-          maxWidth: "88%",
+          width: "100%",
           minWidth: 0,
           display: "flex",
           flexDirection: "column",
@@ -328,28 +559,22 @@ const TimelineItemRow = React.memo(function TimelineItemRow({
           <details
             open={item.streaming}
             style={{
-              background: "var(--panel-subtle)",
+              padding: "6px 10px",
+              borderRadius: 8,
               border: "1px solid var(--border)",
-              borderRadius: 10,
-              padding: "8px 12px",
+              background: "var(--panel-subtle)",
               fontSize: 12,
               color: "var(--muted)",
             }}
           >
-            <summary
-              style={{
-                cursor: "pointer",
-                fontWeight: 600,
-                userSelect: "none",
-              }}
-            >
-              思考过程 ({item.model ?? "deepseek-reasoner"})
+            <summary style={{ cursor: "pointer", fontWeight: 600 }}>
+              思考过程 ({item.model ?? DEFAULT_MODEL_LABEL})
             </summary>
             <div
               style={{
-                marginTop: 8,
+                marginTop: 6,
                 whiteSpace: "pre-wrap",
-                lineHeight: 1.55,
+                lineHeight: 1.5,
               }}
             >
               {item.reasoning}
@@ -361,11 +586,10 @@ const TimelineItemRow = React.memo(function TimelineItemRow({
           style={{
             padding: "12px 14px",
             borderRadius: 10,
-            background: item.error ? "var(--error-bg)" : "var(--bg)",
             border: item.error
               ? "1px solid var(--error-border)"
               : "1px solid var(--border)",
-            color: "#fff",
+            background: item.error ? "var(--error-bg)" : "var(--bg)",
             overflowX: "auto",
           }}
         >
@@ -375,7 +599,7 @@ const TimelineItemRow = React.memo(function TimelineItemRow({
               streaming={item.streaming}
             />
           ) : item.streaming ? (
-            <div style={{ fontSize: 14, color: "var(--muted)" }}>
+            <div style={{ fontSize: 13, color: "var(--muted)" }}>
               思考中...
               <span className="streaming-cursor" />
             </div>
@@ -391,382 +615,406 @@ const TimelineItemRow = React.memo(function TimelineItemRow({
               fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
             }}
           >
-            {item.model} · tokens: {item.usage.inputTokens} in /{" "}
-            {item.usage.outputTokens} out ({item.usage.totalTokens} total)
+            {item.model ?? DEFAULT_MODEL_LABEL} · tokens:{" "}
+            {item.usage.inputTokens} in / {item.usage.outputTokens} out (
+            {item.usage.totalTokens} total)
           </div>
         ) : null}
       </div>
     );
   }
 
-  if (item.kind === "approval") {
-    const disabled = Boolean(item.resolved) || Boolean(item.submitting);
+  if (item.kind === "plan") {
+    const doneCount = item.steps.filter((s) => s.status === "done").length;
+    const phaseLabel =
+      item.phase === "planning"
+        ? "🧭 正在拆解执行计划..."
+        : item.phase === "solving"
+          ? `⚡ 正在逐步求解 (${doneCount}/${item.steps.length})...`
+          : item.phase === "synthesizing"
+            ? "📝 正在汇总最终方案..."
+            : item.phase === "done"
+              ? `✅ Plan & Solve 已完成 (${item.steps.length} 步)`
+              : item.phase === "stopped"
+                ? "⏹️ 已手动停止"
+                : "❌ 执行失败";
+
     return (
       <div
         style={{
-          alignSelf: "flex-start",
           width: "100%",
-          maxWidth: 560,
-          background: "var(--warn-bg)",
-          border: "1px solid var(--warn-border)",
-          borderRadius: 10,
+          background: "var(--bg)",
+          border:
+            item.phase === "error"
+              ? "1px solid var(--error-border)"
+              : "1px solid #4f46e5",
+          borderRadius: 12,
           padding: "14px 16px",
           display: "flex",
           flexDirection: "column",
           gap: 10,
         }}
       >
-        <div style={{ fontWeight: 600, fontSize: 14, color: "#fcd34d" }}>
-          {item.resolved
-            ? item.resolved.approved
-              ? "✅ 已提交批准，Interrupt Graph 已恢复执行"
-              : "❌ 已提交拒绝，Interrupt Graph 已恢复执行"
-            : "⏸️ 等待人工审批 (LangGraph Interrupted)"}
-        </div>
         <div
           style={{
-            fontSize: 13,
-            color: "#fde68a",
-            whiteSpace: "pre-wrap",
-            lineHeight: 1.5,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            flexWrap: "wrap",
           }}
         >
-          {item.interrupt.question}
-          {"\n"}
-          {item.interrupt.action}
-        </div>
-        <input
-          type="text"
-          placeholder="可选：填写审批备注..."
-          value={item.comment}
-          disabled={disabled}
-          onChange={(e) => onApprovalCommentChange(item.id, e.target.value)}
-          style={{
-            width: "100%",
-            padding: "8px 10px",
-            borderRadius: 6,
-            border: "1px solid var(--border)",
-            background: "var(--bg)",
-            color: "var(--text)",
-            fontSize: 13,
-          }}
-        />
-        <div style={{ display: "flex", gap: 10 }}>
-          <button
-            type="button"
-            disabled={disabled}
-            onClick={() =>
-              onApprovalDecision(item.id, item.threadId, true, item.comment)
-            }
+          <div style={{ fontWeight: 600, fontSize: 13, color: "#c7d2fe" }}>
+            🗺️ Plan &amp; Solve · {item.model}
+          </div>
+          <span
             style={{
-              cursor: disabled ? "not-allowed" : "pointer",
-              opacity: disabled ? 0.5 : 1,
-              border: "none",
-              borderRadius: 8,
-              padding: "8px 14px",
-              fontSize: 13,
-              fontWeight: 600,
-              color: "#fff",
-              background: "var(--approve)",
+              fontSize: 11,
+              color:
+                item.phase === "done"
+                  ? "#6ee7b7"
+                  : item.phase === "error"
+                    ? "#fca5a5"
+                    : "#a5b4fc",
+              background: "var(--panel-subtle)",
+              border: "1px solid var(--border)",
+              borderRadius: 999,
+              padding: "2px 9px",
             }}
           >
-            Approve（批准）
-          </button>
-          <button
-            type="button"
-            disabled={disabled}
-            onClick={() =>
-              onApprovalDecision(item.id, item.threadId, false, item.comment)
-            }
+            {phaseLabel}
+          </span>
+        </div>
+
+        {item.steps.length > 0 ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {item.steps.map((step, idx) => {
+              const icon =
+                step.status === "done"
+                  ? "✅"
+                  : step.status === "running"
+                    ? "⚡"
+                    : "⏳";
+              return (
+                <details
+                  key={`${item.id}-step-${idx}`}
+                  open={step.status === "running"}
+                  style={{
+                    background: "var(--panel-subtle)",
+                    border:
+                      step.status === "running"
+                        ? "1px solid var(--primary)"
+                        : "1px solid var(--border)",
+                    borderRadius: 8,
+                    padding: "8px 12px",
+                  }}
+                >
+                  <summary
+                    style={{
+                      cursor: "pointer",
+                      fontSize: 13,
+                      fontWeight: 600,
+                      color: "var(--text)",
+                      userSelect: "none",
+                    }}
+                  >
+                    {icon} 步骤 {idx + 1}：{step.title}
+                  </summary>
+                  {step.reasoning ? (
+                    <div
+                      style={{
+                        marginTop: 8,
+                        padding: "6px 10px",
+                        borderRadius: 6,
+                        background: "var(--bg)",
+                        fontSize: 12,
+                        color: "var(--muted)",
+                        whiteSpace: "pre-wrap",
+                      }}
+                    >
+                      思考：{step.reasoning}
+                    </div>
+                  ) : null}
+                  <div style={{ marginTop: 8 }}>
+                    {step.output ? (
+                      <MarkdownRenderer
+                        content={step.output}
+                        streaming={step.status === "running"}
+                      />
+                    ) : step.status === "running" ? (
+                      <span style={{ fontSize: 13, color: "var(--muted)" }}>
+                        正在求解中...
+                        <span className="streaming-cursor" />
+                      </span>
+                    ) : (
+                      <span style={{ fontSize: 13, color: "var(--muted)" }}>
+                        等待执行
+                      </span>
+                    )}
+                  </div>
+                </details>
+              );
+            })}
+          </div>
+        ) : item.phase === "planning" ? (
+          <div style={{ fontSize: 13, color: "var(--muted)" }}>
+            正在分析目标「{item.objective}」并拆解执行步骤
+            <span className="streaming-cursor" />
+          </div>
+        ) : null}
+
+        {item.finalResponse || item.phase === "synthesizing" ? (
+          <div
             style={{
-              cursor: disabled ? "not-allowed" : "pointer",
-              opacity: disabled ? 0.5 : 1,
-              border: "none",
-              borderRadius: 8,
-              padding: "8px 14px",
-              fontSize: 13,
-              fontWeight: 600,
-              color: "#fff",
-              background: "var(--reject)",
+              borderTop: "1px solid var(--border)",
+              paddingTop: 10,
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
             }}
           >
-            Reject（拒绝）
-          </button>
-        </div>
+            <div style={{ fontSize: 13, fontWeight: 600, color: "#93c5fd" }}>
+              📋 最终综合方案
+            </div>
+            {item.finalResponse ? (
+              <MarkdownRenderer
+                content={item.finalResponse}
+                streaming={item.phase === "synthesizing"}
+              />
+            ) : (
+              <span style={{ fontSize: 13, color: "var(--muted)" }}>
+                正在整合各步骤结论...
+                <span className="streaming-cursor" />
+              </span>
+            )}
+
+            {item.phase === "done" && item.finalResponse ? (
+              <div style={{ marginTop: 4 }}>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onExecutePlanAsCode(item.objective)}
+                  style={{
+                    cursor: busy ? "not-allowed" : "pointer",
+                    opacity: busy ? 0.5 : 1,
+                    border: "1px solid var(--primary)",
+                    background: "rgba(59, 130, 246, 0.16)",
+                    color: "#93c5fd",
+                    borderRadius: 8,
+                    padding: "6px 12px",
+                    fontSize: 12,
+                    fontWeight: 600,
+                  }}
+                >
+                  ☁️ 按此方案在当前会话启动云端编码
+                </button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {item.errorMessage ? (
+          <div
+            style={{
+              padding: "8px 12px",
+              borderRadius: 8,
+              background: "var(--error-bg)",
+              border: "1px solid var(--error-border)",
+              color: "#fecaca",
+              fontSize: 13,
+            }}
+          >
+            错误：{item.errorMessage}
+          </div>
+        ) : null}
       </div>
     );
   }
 
-  // kind === "plan" (Plan-and-Solve Agent 实时看板)
-  const doneCount = item.steps.filter((s) => s.status === "done").length;
-  const phaseLabel =
-    item.phase === "planning"
-      ? "🧭 正在拆解执行计划..."
-      : item.phase === "solving"
-        ? `⚡ 正在逐步求解 (${doneCount}/${item.steps.length})...`
-        : item.phase === "synthesizing"
-          ? "📝 正在汇总最终方案..."
-          : item.phase === "done"
-            ? `✅ Plan & Solve 已完成 (${item.steps.length} 步)`
-            : item.phase === "stopped"
-              ? "⏹️ 已手动停止"
-              : "❌ 执行失败";
+  if (item.kind === "pr") {
+    return (
+      <div
+        style={{
+          padding: "12px 14px",
+          borderRadius: 10,
+          border: "1px solid var(--approve)",
+          background: "rgba(16, 185, 129, 0.12)",
+          fontSize: 13,
+          lineHeight: 1.6,
+        }}
+      >
+        <div style={{ fontWeight: 600, color: "#6ee7b7" }}>
+          🎉 Pull Request #{item.prNumber} 已创建！
+        </div>
+        <div>分支：{item.workBranch}</div>
+        <a
+          href={item.prUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          style={{ color: "#93c5fd", wordBreak: "break-all" }}
+        >
+          {item.prUrl}
+        </a>
+      </div>
+    );
+  }
 
   return (
     <div
       style={{
-        alignSelf: "flex-start",
-        width: "100%",
-        maxWidth: 720,
-        background: "var(--bg)",
-        border:
-          item.phase === "error"
-            ? "1px solid var(--error-border)"
-            : "1px solid #4f46e5",
-        borderRadius: 12,
-        padding: "14px 16px",
-        display: "flex",
-        flexDirection: "column",
-        gap: 12,
+        padding: "10px 12px",
+        borderRadius: 10,
+        border: "1px solid var(--error-border)",
+        background: "var(--error-bg)",
+        color: "#fecaca",
+        fontSize: 13,
+        whiteSpace: "pre-wrap",
       }}
     >
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          flexWrap: "wrap",
-        }}
-      >
-        <div style={{ fontWeight: 600, fontSize: 14, color: "#c7d2fe" }}>
-          🗺️ Plan &amp; Solve Agent · {item.model}
-        </div>
-        <span
-          style={{
-            fontSize: 12,
-            color:
-              item.phase === "done"
-                ? "#6ee7b7"
-                : item.phase === "error"
-                  ? "#fca5a5"
-                  : "#a5b4fc",
-            background: "var(--panel-subtle)",
-            border: "1px solid var(--border)",
-            borderRadius: 999,
-            padding: "3px 10px",
-          }}
-        >
-          {phaseLabel}
-        </span>
-      </div>
-
-      {item.steps.length > 0 ? (
-        <div
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            gap: 8,
-          }}
-        >
-          {item.steps.map((step, idx) => {
-            const icon =
-              step.status === "done"
-                ? "✅"
-                : step.status === "running"
-                  ? "⚡"
-                  : "⏳";
-            return (
-              <details
-                key={`${item.id}-step-${idx}`}
-                open={step.status === "running"}
-                style={{
-                  background: "var(--panel-subtle)",
-                  border:
-                    step.status === "running"
-                      ? "1px solid var(--primary)"
-                      : "1px solid var(--border)",
-                  borderRadius: 8,
-                  padding: "8px 12px",
-                }}
-              >
-                <summary
-                  style={{
-                    cursor: "pointer",
-                    fontSize: 13,
-                    fontWeight: 600,
-                    color: "var(--text)",
-                    userSelect: "none",
-                  }}
-                >
-                  {icon} 步骤 {idx + 1}：{step.title}
-                </summary>
-                {step.reasoning ? (
-                  <div
-                    style={{
-                      marginTop: 8,
-                      padding: "6px 10px",
-                      borderRadius: 6,
-                      background: "var(--bg)",
-                      fontSize: 12,
-                      color: "var(--muted)",
-                      whiteSpace: "pre-wrap",
-                      lineHeight: 1.5,
-                    }}
-                  >
-                    思考：{step.reasoning}
-                  </div>
-                ) : null}
-                <div style={{ marginTop: 8 }}>
-                  {step.output ? (
-                    <MarkdownRenderer
-                      content={step.output}
-                      streaming={step.status === "running"}
-                    />
-                  ) : step.status === "running" ? (
-                    <span style={{ fontSize: 13, color: "var(--muted)" }}>
-                      正在求解中...
-                      <span className="streaming-cursor" />
-                    </span>
-                  ) : (
-                    <span style={{ fontSize: 13, color: "var(--muted)" }}>
-                      等待执行
-                    </span>
-                  )}
-                </div>
-              </details>
-            );
-          })}
-        </div>
-      ) : item.phase === "planning" ? (
-        <div style={{ fontSize: 13, color: "var(--muted)" }}>
-          正在分析目标「{item.objective}」并拆解执行步骤
-          <span className="streaming-cursor" />
-        </div>
-      ) : null}
-
-      {item.finalReasoning ? (
-        <details
-          open={item.phase === "synthesizing"}
-          style={{
-            background: "var(--panel-subtle)",
-            border: "1px solid var(--border)",
-            borderRadius: 8,
-            padding: "8px 12px",
-            fontSize: 12,
-            color: "var(--muted)",
-          }}
-        >
-          <summary style={{ cursor: "pointer", fontWeight: 600 }}>
-            汇总阶段思考过程
-          </summary>
-          <div
-            style={{
-              marginTop: 6,
-              whiteSpace: "pre-wrap",
-              lineHeight: 1.5,
-            }}
-          >
-            {item.finalReasoning}
-          </div>
-        </details>
-      ) : null}
-
-      {item.finalResponse || item.phase === "synthesizing" ? (
-        <div
-          style={{
-            borderTop: "1px solid var(--border)",
-            paddingTop: 12,
-            display: "flex",
-            flexDirection: "column",
-            gap: 6,
-          }}
-        >
-          <div
-            style={{
-              fontSize: 13,
-              fontWeight: 600,
-              color: "#93c5fd",
-            }}
-          >
-            📋 最终综合方案
-          </div>
-          {item.finalResponse ? (
-            <MarkdownRenderer
-              content={item.finalResponse}
-              streaming={item.phase === "synthesizing"}
-            />
-          ) : (
-            <span style={{ fontSize: 13, color: "var(--muted)" }}>
-              正在整合各步骤结论...
-              <span className="streaming-cursor" />
-            </span>
-          )}
-        </div>
-      ) : null}
-
-      {item.errorMessage ? (
-        <div
-          style={{
-            padding: "8px 12px",
-            borderRadius: 8,
-            background: "var(--error-bg)",
-            border: "1px solid var(--error-border)",
-            color: "#fecaca",
-            fontSize: 13,
-          }}
-        >
-          错误：{item.errorMessage}
-        </div>
-      ) : null}
+      错误：{item.message}
     </div>
   );
 });
 
-export default function HomePage() {
-  const [items, setItems] = useState<TimelineItem[]>([WELCOME_ITEM]);
-  const [input, setInput] = useState("");
-  const [threadId, setThreadId] = useState<string | null>(null);
-  const [model, setModel] = useState<DeepSeekModel>("deepseek-chat");
-  const [busy, setBusy] = useState(false);
+export default function UnifiedCodexWorkbenchPage() {
+  const [authState, setAuthState] = useState<AuthMeResponse | null>(null);
+  const [authNotice, setAuthNotice] = useState<{
+    kind: "error" | "success";
+    text: string;
+  } | null>(null);
+  const [showSetupGuide, setShowSetupGuide] = useState(false);
+
+  const [authorizedRepos, setAuthorizedRepos] = useState<AuthorizedRepository[]>(
+    []
+  );
+  const [loadingRepos, setLoadingRepos] = useState(false);
+  const [recentTasks, setRecentTasks] = useState<RecentTaskItem[]>([]);
+  const [showHistory, setShowHistory] = useState(false);
+
+  const [workMode, setWorkMode] = useState<RequestedMode>("auto");
+  const [repoUrl, setRepoUrl] = useState(DEFAULT_REPO_URL);
+  const [baseBranch, setBaseBranch] = useState("");
+  const [githubToken, setGithubToken] = useState("");
+  const [showPatFallback, setShowPatFallback] = useState(false);
+  const [activeModel, setActiveModel] = useState(DEFAULT_MODEL_LABEL);
+  const [inputText, setInputText] = useState("");
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [selectedSlashIndex, setSelectedSlashIndex] = useState(0);
 
-  const abortControllerRef = useRef<AbortController | null>(null);
+  // 统一单会话 threadId：chat / plan / code 共享同一个 LangGraph StateGraph 与上下文！
+  const [threadId, setThreadId] = useState<string | null>(null);
+  const [authMode, setAuthMode] = useState<string | null>(null);
+  const [sandboxMeta, setSandboxMeta] = useState<SandboxMeta | null>(null);
+  const [phaseBanner, setPhaseBanner] = useState<string>(
+    "准备就绪：同一会话内支持 🤖 智能路由、💬 纯对话、🗺️ 计划求解与 ☁️ 云端改代码"
+  );
+  const [running, setRunning] = useState(false);
+  const [activeBranch, setActiveBranch] = useState<ResolvedMode | null>(null);
+
+  const [timeline, setTimeline] = useState<UnifiedTimelineItem[]>([]);
+  const [changedFiles, setChangedFiles] = useState<ChangedFileEntry[]>([]);
+  const [diffText, setDiffText] = useState("");
+  const [pendingInterrupt, setPendingInterrupt] =
+    useState<PublishInterruptPayload | null>(null);
+
+  const [prTitle, setPrTitle] = useState("");
+  const [reviseFeedback, setReviseFeedback] = useState("");
+
+  const abortRef = useRef<AbortController | null>(null);
   const activeBatcherRef = useRef<FrameBatcher | null>(null);
-  const scrollContainerRef = useRef<HTMLElement | null>(null);
+  const timelineEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
-  useEffect(() => {
-    const el = scrollContainerRef.current;
-    if (el) {
-      el.scrollTop = el.scrollHeight;
+  const loadAuthorizedRepos = useCallback(async () => {
+    setLoadingRepos(true);
+    try {
+      const res = await fetch("/api/github/repos");
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        repositories?: AuthorizedRepository[];
+      };
+      const repos = data.repositories ?? [];
+      setAuthorizedRepos(repos);
+      if (repos.length > 0) {
+        setRepoUrl((current) =>
+          current === DEFAULT_REPO_URL ? repos[0].htmlUrl : current
+        );
+      }
+    } finally {
+      setLoadingRepos(false);
     }
-  }, [items]);
+  }, []);
+
+  const loadRecentTasks = useCallback(async () => {
+    try {
+      const res = await fetch("/api/agent/tasks");
+      if (!res.ok) return;
+      const data = (await res.json()) as { tasks?: RecentTaskItem[] };
+      setRecentTasks(data.tasks ?? []);
+    } catch {
+      // 忽略拉取历史失败
+    }
+  }, []);
+
+  const loadAuthState = useCallback(async () => {
+    try {
+      const res = await fetch("/api/auth/me");
+      if (!res.ok) return;
+      const data = (await res.json()) as AuthMeResponse;
+      setAuthState(data);
+      if (data.user) {
+        void loadAuthorizedRepos();
+      } else {
+        setAuthorizedRepos([]);
+      }
+      void loadRecentTasks();
+    } catch {
+      // 忽略网络错误
+    }
+  }, [loadAuthorizedRepos, loadRecentTasks]);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const err = params.get("auth_error");
+    const installed = params.get("github_installed");
+    if (err) {
+      setAuthNotice({ kind: "error", text: err });
+      window.history.replaceState({}, "", "/");
+    } else if (installed) {
+      setAuthNotice({
+        kind: "success",
+        text: "GitHub App 仓库授权已更新，仓库列表已自动同步。",
+      });
+      window.history.replaceState({}, "", "/");
+    }
+    void loadAuthState();
+  }, [loadAuthState]);
+
+  useEffect(() => {
+    timelineEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [timeline]);
 
   useEffect(() => {
     return () => {
       activeBatcherRef.current?.cancel();
-      abortControllerRef.current?.abort();
+      abortRef.current?.abort();
     };
   }, []);
 
-  // 输入以 "/" 开头且还未输入空格时，弹出斜杠指令菜单
   const slashQueryMatch = useMemo(() => {
-    if (slashDismissed || busy) return null;
-    const match = input.match(/^\/([^\s]*)$/);
+    if (slashDismissed || running) return null;
+    const match = inputText.match(/^\/([^\s]*)$/);
     return match ? match[1].toLowerCase() : null;
-  }, [input, slashDismissed, busy]);
+  }, [inputText, slashDismissed, running]);
 
   const filteredCommands = useMemo(() => {
     if (slashQueryMatch === null) return [];
     if (!slashQueryMatch) return SLASH_COMMANDS;
     return SLASH_COMMANDS.filter(
       (cmd) =>
-        cmd.name.includes(slashQueryMatch) ||
-        cmd.aliases.some((alias) => alias.toLowerCase().includes(slashQueryMatch)) ||
-        cmd.label.toLowerCase().includes(slashQueryMatch) ||
-        cmd.description.toLowerCase().includes(slashQueryMatch)
+        cmd.mode.includes(slashQueryMatch) ||
+        cmd.aliases.some((a) => a.toLowerCase().includes(slashQueryMatch)) ||
+        cmd.label.toLowerCase().includes(slashQueryMatch)
     );
   }, [slashQueryMatch]);
 
@@ -776,683 +1024,704 @@ export default function HomePage() {
     setSelectedSlashIndex(0);
   }, [slashQueryMatch]);
 
-  const activeInputCommand = useMemo<SlashCommandName | null>(() => {
-    if (/^\/(?:approval|审批)\s/i.test(input)) return "approval";
-    if (/^\/(?:plan|计划)\s/i.test(input)) return "plan";
-    return null;
-  }, [input]);
-
   function selectSlashCommand(option: SlashCommandOption) {
-    setInput(`${option.command} `);
+    setWorkMode(option.mode);
+    setInputText(`${option.command} `);
     setSlashDismissed(false);
     textareaRef.current?.focus();
   }
 
-  function handleTriggerSlashButton() {
-    if (busy) return;
-    setSlashDismissed(false);
-    if (!input.startsWith("/")) {
-      setInput("/");
-    }
-    textareaRef.current?.focus();
+  async function handleLogout() {
+    await fetch("/api/auth/logout", { method: "POST" });
+    setAuthNotice(null);
+    setAuthorizedRepos([]);
+    await loadAuthState();
   }
 
-  async function runApprovalCommand(task: string, rawDisplay: string) {
-    const userMsgId = crypto.randomUUID();
-    setItems((prev) => [
-      ...prev,
-      {
-        id: userMsgId,
-        kind: "user",
-        content: rawDisplay,
-        commandTag: "approval",
-      },
-    ]);
-    setBusy(true);
-
-    try {
-      const res = await fetch("/api/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: task }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "触发审批流失败");
-      }
-
-      if (data.status === "interrupted") {
-        setItems((prev) => [
-          ...prev,
-          {
-            id: crypto.randomUUID(),
-            kind: "approval",
-            threadId: data.threadId,
-            interrupt: data.interrupt,
-            comment: "",
-          },
-        ]);
-      } else {
-        setItems((prev) => [
-          ...prev,
-          {
-            id: crypto.randomUUID(),
-            kind: "assistant",
-            content: data.state?.finalReply ?? "已完成处理",
-          },
-        ]);
-      }
-    } catch (err) {
-      setItems((prev) => [
-        ...prev,
-        {
-          id: crypto.randomUUID(),
-          kind: "assistant",
-          error: true,
-          content: `错误：${err instanceof Error ? err.message : "请求失败"}`,
-        },
-      ]);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  const handleApprovalCommentChange = useCallback(
-    (itemId: string, value: string) => {
-      setItems((prev) =>
-        prev.map((x) =>
-          x.id === itemId && x.kind === "approval"
-            ? { ...x, comment: value }
-            : x
-        )
-      );
-    },
-    []
-  );
-
-  const handleApprovalDecision = useCallback(
+  /**
+   * 统一流式执行器：同时承接 `/api/agent/stream`（chat / plan / code）和 `/api/agent/resume`
+   */
+  const streamUnifiedEndpoint = useCallback(
     async (
-      itemId: string,
-      approvalThreadId: string,
-      approved: boolean,
-      comment: string
+      url: string,
+      body: Record<string, unknown>,
+      opts?: { userItemId?: string; objective?: string }
     ) => {
-      setItems((prev) =>
-        prev.map((item) =>
-          item.id === itemId && item.kind === "approval"
-            ? { ...item, submitting: true }
-            : item
-        )
-      );
+      setRunning(true);
+      const controller = new AbortController();
+      abortRef.current = controller;
 
-      try {
-        const res = await fetch("/api/resume", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            threadId: approvalThreadId,
-            approved,
-            comment,
-          }),
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.error || "恢复执行失败");
-        }
+      let currentAssistantId: string | null = null;
+      let currentPlanId: string | null = null;
+      let currentModelLabel = activeModel;
 
-        setItems((prev) => [
-          ...prev.map((item) =>
-            item.id === itemId && item.kind === "approval"
-              ? { ...item, submitting: false, resolved: { approved } }
-              : item
-          ),
-          {
-            id: crypto.randomUUID(),
-            kind: "assistant",
-            content:
-              data.status === "completed"
-                ? data.state.finalReply
-                : "收到审批结果，等待下一步操作",
-          },
-        ]);
-      } catch (err) {
-        setItems((prev) => [
-          ...prev.map((item) =>
-            item.id === itemId && item.kind === "approval"
-              ? { ...item, submitting: false }
-              : item
-          ),
-          {
-            id: crypto.randomUUID(),
-            kind: "assistant",
-            error: true,
-            content: `恢复审批失败：${err instanceof Error ? err.message : "未知错误"}`,
-          },
-        ]);
-      }
-    },
-    []
-  );
+      // rAF 统一增量缓冲（覆盖 chat/code 文本与 plan 步骤/总结文本）
+      let pendingToken = "";
+      let pendingReasoning = "";
+      const pendingStepOutputs = new Map<number, string>();
+      const pendingStepReasonings = new Map<number, string>();
+      let pendingFinal = "";
+      let pendingFinalReasoning = "";
 
-  async function runPlanCommand(objective: string, rawDisplay: string) {
-    const userMsgId = crypto.randomUUID();
-    const planItemId = crypto.randomUUID();
+      const flushDeltas = () => {
+        const hasAssistantDelta = Boolean(pendingToken || pendingReasoning);
+        const hasPlanDelta = Boolean(
+          pendingStepOutputs.size > 0 ||
+            pendingStepReasonings.size > 0 ||
+            pendingFinal ||
+            pendingFinalReasoning
+        );
+        if (!hasAssistantDelta && !hasPlanDelta) return;
 
-    setItems((prev) => [
-      ...prev,
-      {
-        id: userMsgId,
-        kind: "user",
-        content: rawDisplay,
-        commandTag: "plan",
-      },
-      {
-        id: planItemId,
-        kind: "plan",
-        objective,
-        model,
-        phase: "planning",
-        steps: [],
-        finalResponse: "",
-        finalReasoning: "",
-      },
-    ]);
-    setBusy(true);
+        const tokenDelta = pendingToken;
+        const reasoningDelta = pendingReasoning;
+        const stepOuts = new Map(pendingStepOutputs);
+        const stepReas = new Map(pendingStepReasonings);
+        const finalDelta = pendingFinal;
+        const finalReasDelta = pendingFinalReasoning;
 
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
+        pendingToken = "";
+        pendingReasoning = "";
+        pendingStepOutputs.clear();
+        pendingStepReasonings.clear();
+        pendingFinal = "";
+        pendingFinalReasoning = "";
 
-    // 流式增量缓冲区：同帧内的多个 token/reasoning 合并为一次 setItems
-    const pendingStepOutputs = new Map<number, string>();
-    const pendingStepReasonings = new Map<number, string>();
-    let pendingFinalResponse = "";
-    let pendingFinalReasoning = "";
-
-    const flushPlanDeltas = () => {
-      if (
-        pendingStepOutputs.size === 0 &&
-        pendingStepReasonings.size === 0 &&
-        !pendingFinalResponse &&
-        !pendingFinalReasoning
-      ) {
-        return;
-      }
-
-      const stepOutputs = new Map(pendingStepOutputs);
-      const stepReasonings = new Map(pendingStepReasonings);
-      const finalDelta = pendingFinalResponse;
-      const finalReasoningDelta = pendingFinalReasoning;
-
-      pendingStepOutputs.clear();
-      pendingStepReasonings.clear();
-      pendingFinalResponse = "";
-      pendingFinalReasoning = "";
-
-      setItems((prev) =>
-        prev.map((item) => {
-          if (item.id !== planItemId || item.kind !== "plan") return item;
-          const nextSteps =
-            stepOutputs.size > 0 || stepReasonings.size > 0
-              ? item.steps.map((step, i) => {
-                  const out = stepOutputs.get(i) ?? "";
-                  const reas = stepReasonings.get(i) ?? "";
-                  if (!out && !reas) return step;
-                  return {
-                    ...step,
-                    output: step.output + out,
-                    reasoning: (step.reasoning ?? "") + reas,
-                  };
-                })
-              : item.steps;
-
-          return {
-            ...item,
-            phase:
-              finalDelta || finalReasoningDelta ? "synthesizing" : item.phase,
-            steps: nextSteps,
-            finalResponse: item.finalResponse + finalDelta,
-            finalReasoning: (item.finalReasoning ?? "") + finalReasoningDelta,
-          };
-        })
-      );
-    };
-
-    const batcher = createFrameBatcher(flushPlanDeltas);
-    activeBatcherRef.current = batcher;
-
-    try {
-      const res = await fetch("/api/plan/stream", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          objective,
-          model,
-        }),
-        signal: controller.signal,
-      });
-
-      await consumeSseStream(res, (event, payload) => {
-        if (event === "phase") {
-          batcher.flushNow();
-          const phase = payload.phase;
-          if (phase === "planning" || phase === "synthesizing") {
-            setItems((prev) =>
+        if (hasAssistantDelta) {
+          if (!currentAssistantId) {
+            currentAssistantId = crypto.randomUUID();
+            const createdId = currentAssistantId;
+            setTimeline((prev) => [
+              ...prev,
+              {
+                id: createdId,
+                kind: "assistant",
+                content: tokenDelta,
+                reasoning: reasoningDelta,
+                streaming: true,
+                model: currentModelLabel,
+              },
+            ]);
+          } else {
+            const targetId = currentAssistantId;
+            setTimeline((prev) =>
               prev.map((item) =>
-                item.id === planItemId && item.kind === "plan"
-                  ? { ...item, phase }
+                item.id === targetId && item.kind === "assistant"
+                  ? {
+                      ...item,
+                      content: item.content + tokenDelta,
+                      reasoning: (item.reasoning ?? "") + reasoningDelta,
+                    }
                   : item
               )
             );
           }
-          return;
         }
 
-        if (event === "plan" && Array.isArray(payload.steps)) {
-          batcher.flushNow();
-          const steps = payload.steps
-            .filter((s): s is string => typeof s === "string")
-            .map<PlanStepItem>((title) => ({
-              title,
-              status: "pending",
-              output: "",
-              reasoning: "",
-            }));
-          setItems((prev) =>
-            prev.map((item) =>
-              item.id === planItemId && item.kind === "plan"
-                ? { ...item, phase: "solving", steps }
-                : item
-            )
-          );
-          return;
-        }
-
-        if (event === "step_start" && typeof payload.index === "number") {
-          batcher.flushNow();
-          const idx = payload.index;
-          setItems((prev) =>
+        if (hasPlanDelta && currentPlanId) {
+          const planId = currentPlanId;
+          setTimeline((prev) =>
             prev.map((item) => {
-              if (item.id !== planItemId || item.kind !== "plan") return item;
-              return {
-                ...item,
-                phase: "solving",
-                steps: item.steps.map((s, i) =>
-                  i === idx ? { ...s, status: "running" } : s
-                ),
-              };
-            })
-          );
-          return;
-        }
-
-        if (
-          event === "step_reasoning" &&
-          typeof payload.index === "number" &&
-          typeof payload.delta === "string"
-        ) {
-          const idx = payload.index;
-          pendingStepReasonings.set(
-            idx,
-            (pendingStepReasonings.get(idx) ?? "") + payload.delta
-          );
-          batcher.schedule();
-          return;
-        }
-
-        if (
-          event === "step_token" &&
-          typeof payload.index === "number" &&
-          typeof payload.delta === "string"
-        ) {
-          const idx = payload.index;
-          pendingStepOutputs.set(
-            idx,
-            (pendingStepOutputs.get(idx) ?? "") + payload.delta
-          );
-          batcher.schedule();
-          return;
-        }
-
-        if (event === "step_done" && typeof payload.index === "number") {
-          batcher.flushNow();
-          const idx = payload.index;
-          const result =
-            typeof payload.result === "string" ? payload.result : undefined;
-          setItems((prev) =>
-            prev.map((item) => {
-              if (item.id !== planItemId || item.kind !== "plan") return item;
-              return {
-                ...item,
-                steps: item.steps.map((s, i) =>
-                  i === idx
-                    ? {
+              if (item.id !== planId || item.kind !== "plan") return item;
+              const nextSteps =
+                stepOuts.size > 0 || stepReas.size > 0
+                  ? item.steps.map((s, i) => {
+                      const out = stepOuts.get(i) ?? "";
+                      const reas = stepReas.get(i) ?? "";
+                      if (!out && !reas) return s;
+                      return {
                         ...s,
-                        status: "done",
-                        output: result ?? s.output,
-                      }
-                    : s
-                ),
+                        output: s.output + out,
+                        reasoning: (s.reasoning ?? "") + reas,
+                      };
+                    })
+                  : item.steps;
+
+              return {
+                ...item,
+                phase:
+                  finalDelta || finalReasDelta ? "synthesizing" : item.phase,
+                steps: nextSteps,
+                finalResponse: item.finalResponse + finalDelta,
+                finalReasoning: (item.finalReasoning ?? "") + finalReasDelta,
               };
             })
           );
-          return;
         }
+      };
 
-        if (event === "final_reasoning" && typeof payload.delta === "string") {
-          pendingFinalReasoning += payload.delta;
-          batcher.schedule();
-          return;
-        }
+      const batcher = createFrameBatcher(flushDeltas);
+      activeBatcherRef.current = batcher;
 
-        if (event === "final_token" && typeof payload.delta === "string") {
-          pendingFinalResponse += payload.delta;
-          batcher.schedule();
-          return;
-        }
+      const closeCurrentAssistant = (usage?: UsageInfo) => {
+        batcher.flushNow();
+        if (!currentAssistantId) return;
+        const targetId = currentAssistantId;
+        currentAssistantId = null;
+        setTimeline((prev) =>
+          prev.map((item) =>
+            item.id === targetId && item.kind === "assistant"
+              ? {
+                  ...item,
+                  streaming: false,
+                  model: currentModelLabel,
+                  ...(usage ? { usage } : {}),
+                }
+              : item
+          )
+        );
+      };
 
-        if (event === "done") {
-          batcher.flushNow();
-          setItems((prev) =>
-            prev.map((item) =>
-              item.id === planItemId && item.kind === "plan"
-                ? { ...item, phase: "done" }
-                : item
-            )
-          );
-          return;
-        }
+      const ensurePlanCard = () => {
+        if (currentPlanId) return currentPlanId;
+        const id = crypto.randomUUID();
+        currentPlanId = id;
+        setTimeline((prev) => [
+          ...prev,
+          {
+            id,
+            kind: "plan",
+            objective: opts?.objective ?? "",
+            model: currentModelLabel,
+            phase: "planning",
+            steps: [],
+            finalResponse: "",
+            finalReasoning: "",
+          },
+        ]);
+        return id;
+      };
 
-        if (event === "error") {
-          batcher.flushNow();
-          const errMsg =
-            typeof payload.message === "string"
-              ? payload.message
-              : "Plan-and-Solve 执行失败";
-          setItems((prev) =>
-            prev.map((item) =>
-              item.id === planItemId && item.kind === "plan"
-                ? { ...item, phase: "error", errorMessage: errMsg }
-                : item
-            )
-          );
-        }
-      });
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        });
 
-      batcher.flushNow();
-      setItems((prev) =>
-        prev.map((item) =>
-          item.id === planItemId &&
-          item.kind === "plan" &&
-          item.phase !== "error" &&
-          item.phase !== "stopped"
-            ? { ...item, phase: "done" }
-            : item
-        )
-      );
-    } catch (err) {
-      batcher.flushNow();
-      const aborted = err instanceof Error && err.name === "AbortError";
-      setItems((prev) =>
-        prev.map((item) => {
-          if (item.id !== planItemId || item.kind !== "plan") return item;
-          if (aborted) {
-            return { ...item, phase: "stopped" };
+        await consumeSseStream(res, (event, payload) => {
+          if (event === "meta") {
+            if (typeof payload.threadId === "string") {
+              setThreadId(payload.threadId);
+            }
+            if (typeof payload.model === "string") {
+              currentModelLabel = payload.model;
+              setActiveModel(payload.model);
+            }
+            if (typeof payload.authMode === "string") {
+              setAuthMode(payload.authMode);
+            }
+            return;
           }
-          return {
-            ...item,
-            phase: "error",
-            errorMessage: err instanceof Error ? err.message : "请求失败",
-          };
-        })
-      );
-    } finally {
-      batcher.cancel();
-      if (activeBatcherRef.current === batcher) {
-        activeBatcherRef.current = null;
-      }
-      abortControllerRef.current = null;
-      setBusy(false);
-    }
-  }
 
-  async function runChatStream(text: string) {
-    const userMsgId = crypto.randomUUID();
-    const assistantMsgId = crypto.randomUUID();
+          if (event === "mode_selected") {
+            const resolved = payload.mode as ResolvedMode;
+            setActiveBranch(resolved);
+            if (opts?.userItemId) {
+              const uid = opts.userItemId;
+              setTimeline((prev) =>
+                prev.map((item) =>
+                  item.id === uid && item.kind === "user"
+                    ? { ...item, resolvedMode: resolved }
+                    : item
+                )
+              );
+            }
+            if (resolved === "chat") {
+              setPhaseBanner(`💬 纯对话分支执行中（${currentModelLabel}）...`);
+            } else if (resolved === "plan") {
+              ensurePlanCard();
+              setPhaseBanner("🗺️ Plan & Solve 规划求解中...");
+            } else if (resolved === "code") {
+              setPhaseBanner("☁️ 云端编码分支启动中...");
+            }
+            return;
+          }
 
-    setItems((prev) => [
-      ...prev,
-      { id: userMsgId, kind: "user", content: text },
-      {
-        id: assistantMsgId,
-        kind: "assistant",
-        content: "",
-        reasoning: "",
-        streaming: true,
-        model,
-      },
-    ]);
-    setBusy(true);
+          // --- Plan-and-Solve 事件 ---
+          if (event === "phase") {
+            batcher.flushNow();
+            const planId = ensurePlanCard();
+            const phase = payload.phase;
+            if (phase === "planning" || phase === "synthesizing") {
+              setTimeline((prev) =>
+                prev.map((item) =>
+                  item.id === planId && item.kind === "plan"
+                    ? { ...item, phase }
+                    : item
+                )
+              );
+            }
+            return;
+          }
 
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
+          if (event === "plan" && Array.isArray(payload.steps)) {
+            batcher.flushNow();
+            const planId = ensurePlanCard();
+            const steps = payload.steps
+              .filter((s): s is string => typeof s === "string")
+              .map<PlanStepItem>((title) => ({
+                title,
+                status: "pending",
+                output: "",
+                reasoning: "",
+              }));
+            setTimeline((prev) =>
+              prev.map((item) =>
+                item.id === planId && item.kind === "plan"
+                  ? { ...item, phase: "solving", steps }
+                  : item
+              )
+            );
+            return;
+          }
 
-    // 流式增量缓冲区：同帧内的多个 token/reasoning 合并为一次 setItems
-    let pendingContent = "";
-    let pendingReasoning = "";
+          if (event === "step_start" && typeof payload.index === "number") {
+            batcher.flushNow();
+            const planId = ensurePlanCard();
+            const idx = payload.index;
+            setTimeline((prev) =>
+              prev.map((item) => {
+                if (item.id !== planId || item.kind !== "plan") return item;
+                return {
+                  ...item,
+                  phase: "solving",
+                  steps: item.steps.map((s, i) =>
+                    i === idx ? { ...s, status: "running" } : s
+                  ),
+                };
+              })
+            );
+            return;
+          }
 
-    const flushChatDeltas = () => {
-      if (!pendingContent && !pendingReasoning) return;
-      const contentDelta = pendingContent;
-      const reasoningDelta = pendingReasoning;
-      pendingContent = "";
-      pendingReasoning = "";
+          if (
+            event === "step_reasoning" &&
+            typeof payload.index === "number" &&
+            typeof payload.delta === "string"
+          ) {
+            ensurePlanCard();
+            pendingStepReasonings.set(
+              payload.index,
+              (pendingStepReasonings.get(payload.index) ?? "") + payload.delta
+            );
+            batcher.schedule();
+            return;
+          }
 
-      setItems((prev) =>
-        prev.map((item) =>
-          item.id === assistantMsgId && item.kind === "assistant"
-            ? {
-                ...item,
-                content: item.content + contentDelta,
-                reasoning: (item.reasoning ?? "") + reasoningDelta,
+          if (
+            event === "step_token" &&
+            typeof payload.index === "number" &&
+            typeof payload.delta === "string"
+          ) {
+            ensurePlanCard();
+            pendingStepOutputs.set(
+              payload.index,
+              (pendingStepOutputs.get(payload.index) ?? "") + payload.delta
+            );
+            batcher.schedule();
+            return;
+          }
+
+          if (event === "step_done" && typeof payload.index === "number") {
+            batcher.flushNow();
+            const planId = ensurePlanCard();
+            const idx = payload.index;
+            const result =
+              typeof payload.result === "string" ? payload.result : undefined;
+            setTimeline((prev) =>
+              prev.map((item) => {
+                if (item.id !== planId || item.kind !== "plan") return item;
+                return {
+                  ...item,
+                  steps: item.steps.map((s, i) =>
+                    i === idx
+                      ? { ...s, status: "done", output: result ?? s.output }
+                      : s
+                  ),
+                };
+              })
+            );
+            return;
+          }
+
+          if (event === "final_reasoning" && typeof payload.delta === "string") {
+            ensurePlanCard();
+            pendingFinalReasoning += payload.delta;
+            batcher.schedule();
+            return;
+          }
+
+          if (event === "final_token" && typeof payload.delta === "string") {
+            ensurePlanCard();
+            pendingFinal += payload.delta;
+            batcher.schedule();
+            return;
+          }
+
+          // --- Chat / Code Agent 通用事件 ---
+          if (event === "status") {
+            const message =
+              typeof payload.message === "string" ? payload.message : "";
+            const phase =
+              typeof payload.phase === "string" ? payload.phase : "";
+            if (message) {
+              setPhaseBanner(message);
+              if (phase !== "coding") {
+                closeCurrentAssistant();
+                setTimeline((prev) => [
+                  ...prev,
+                  {
+                    id: crypto.randomUUID(),
+                    kind: "status",
+                    phase,
+                    message,
+                  },
+                ]);
               }
-            : item
-        )
-      );
-    };
+            }
+            return;
+          }
 
-    const batcher = createFrameBatcher(flushChatDeltas);
-    activeBatcherRef.current = batcher;
+          if (event === "sandbox_ready") {
+            setSandboxMeta({
+              sandboxId: String(payload.sandboxId ?? ""),
+              repoFullName: String(payload.repoFullName ?? ""),
+              baseBranch: String(payload.baseBranch ?? "main"),
+              workBranch: String(payload.workBranch ?? ""),
+            });
+            return;
+          }
 
-    try {
-      const res = await fetch("/api/chat/stream", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          message: text,
+          if (event === "reasoning" && typeof payload.delta === "string") {
+            pendingReasoning += payload.delta;
+            batcher.schedule();
+            return;
+          }
+
+          if (event === "token" && typeof payload.delta === "string") {
+            pendingToken += payload.delta;
+            batcher.schedule();
+            return;
+          }
+
+          if (event === "tool_start") {
+            closeCurrentAssistant();
+            const callId = String(payload.callId ?? crypto.randomUUID());
+            setTimeline((prev) => [
+              ...prev,
+              {
+                id: `tool-${callId}`,
+                kind: "tool",
+                callId,
+                name: String(payload.name ?? "tool"),
+                args: (payload.args ?? {}) as Record<string, unknown>,
+                step: Number(payload.step ?? 0),
+                status: "running",
+              },
+            ]);
+            return;
+          }
+
+          if (event === "tool_end") {
+            const callId = String(payload.callId ?? "");
+            setTimeline((prev) =>
+              prev.map((item) =>
+                item.kind === "tool" && item.callId === callId
+                  ? {
+                      ...item,
+                      status: payload.isError ? "error" : "done",
+                      output: String(payload.output ?? ""),
+                      durationMs: Number(payload.durationMs ?? 0),
+                    }
+                  : item
+              )
+            );
+            return;
+          }
+
+          if (event === "diff_ready") {
+            setChangedFiles(
+              Array.isArray(payload.changedFiles)
+                ? (payload.changedFiles as ChangedFileEntry[])
+                : []
+            );
+            setDiffText(typeof payload.diff === "string" ? payload.diff : "");
+            return;
+          }
+
+          if (event === "interrupt") {
+            closeCurrentAssistant();
+            const intr = payload.payload as PublishInterruptPayload | undefined;
+            if (intr) {
+              setPendingInterrupt(intr);
+              setChangedFiles(intr.changedFiles ?? []);
+              setDiffText(intr.diff ?? "");
+              setPhaseBanner(
+                "⏸️ 云端改动已就绪：请在右侧审阅 Diff，可创建 PR、继续修改或销毁沙箱"
+              );
+            }
+            void loadRecentTasks();
+            return;
+          }
+
+          if (event === "pr_created") {
+            closeCurrentAssistant();
+            setTimeline((prev) => [
+              ...prev,
+              {
+                id: crypto.randomUUID(),
+                kind: "pr",
+                prUrl: String(payload.prUrl ?? ""),
+                prNumber: Number(payload.prNumber ?? 0),
+                workBranch: String(payload.workBranch ?? ""),
+              },
+            ]);
+            void loadRecentTasks();
+            return;
+          }
+
+          if (event === "done") {
+            const usage = payload.usage as UsageInfo | undefined;
+            closeCurrentAssistant(usage);
+            if (currentPlanId) {
+              const planId = currentPlanId;
+              setTimeline((prev) =>
+                prev.map((item) =>
+                  item.id === planId &&
+                  item.kind === "plan" &&
+                  item.phase !== "error"
+                    ? { ...item, phase: "done" }
+                    : item
+                )
+              );
+              setPhaseBanner(
+                "✅ 计划求解已完成并写入当前会话记忆，可直接说「按上面方案改代码」"
+              );
+            } else if (payload.status === "completed") {
+              setPendingInterrupt(null);
+              if (url.endsWith("/resume")) {
+                setSandboxMeta(null);
+                setPhaseBanner("✅ 云端编码流程已结束，沙箱已释放，可继续对话");
+              } else {
+                setPhaseBanner("✅ 回复完成，可继续在当前会话对话或编码");
+              }
+            }
+            void loadRecentTasks();
+            return;
+          }
+
+          if (event === "error") {
+            closeCurrentAssistant();
+            const msg =
+              typeof payload.message === "string"
+                ? payload.message
+                : "执行出错";
+            setPhaseBanner(`❌ ${msg}`);
+            if (currentPlanId) {
+              const planId = currentPlanId;
+              setTimeline((prev) =>
+                prev.map((item) =>
+                  item.id === planId && item.kind === "plan"
+                    ? { ...item, phase: "error", errorMessage: msg }
+                    : item
+                )
+              );
+            } else {
+              setTimeline((prev) => [
+                ...prev,
+                { id: crypto.randomUUID(), kind: "error", message: msg },
+              ]);
+            }
+            void loadRecentTasks();
+          }
+        });
+
+        closeCurrentAssistant();
+      } catch (err) {
+        closeCurrentAssistant();
+        if (err instanceof Error && err.name === "AbortError") {
+          setPhaseBanner("⏹️ 已手动停止生成");
+          if (currentPlanId) {
+            const planId = currentPlanId;
+            setTimeline((prev) =>
+              prev.map((item) =>
+                item.id === planId && item.kind === "plan"
+                  ? { ...item, phase: "stopped" }
+                  : item
+              )
+            );
+          }
+        } else {
+          const msg = err instanceof Error ? err.message : "请求失败";
+          setPhaseBanner(`❌ ${msg}`);
+          setTimeline((prev) => [
+            ...prev,
+            { id: crypto.randomUUID(), kind: "error", message: msg },
+          ]);
+        }
+      } finally {
+        batcher.cancel();
+        if (activeBatcherRef.current === batcher) activeBatcherRef.current = null;
+        abortRef.current = null;
+        setRunning(false);
+        setActiveBranch(null);
+      }
+    },
+    [activeModel, loadRecentTasks]
+  );
+
+  const handleSubmitUnified = useCallback(
+    async (rawText?: string, overrideMode?: RequestedMode) => {
+      const raw = (rawText ?? inputText).trim();
+      if (!raw || running) return;
+
+      if (pendingInterrupt) {
+        setTimeline((prev) => [
+          ...prev,
+          {
+            id: crypto.randomUUID(),
+            kind: "status",
+            phase: "hint",
+            message:
+              "当前存在等待审阅的云端代码改动，请先在右侧点击「推送创建 PR」「继续修改」或「仅保留 Diff 并销毁沙箱」。",
+          },
+        ]);
+        return;
+      }
+
+      const parsed = parseSlashCommand(raw, overrideMode ?? workMode);
+      if (!parsed.content) {
+        setTimeline((prev) => [
+          ...prev,
+          {
+            id: crypto.randomUUID(),
+            kind: "status",
+            phase: "hint",
+            message: `请在 /${parsed.mode} 后输入具体内容。`,
+          },
+        ]);
+        return;
+      }
+
+      const userItemId = crypto.randomUUID();
+      setInputText("");
+      setSlashDismissed(false);
+      setWorkMode(parsed.mode);
+
+      if (parsed.mode === "code") {
+        setPrTitle(`[CloudForge] ${parsed.content.slice(0, 60)}`);
+      }
+
+      setTimeline((prev) => [
+        ...prev,
+        {
+          id: userItemId,
+          kind: "user",
+          content: parsed.content,
+          mode: parsed.mode,
+        },
+      ]);
+
+      await streamUnifiedEndpoint(
+        "/api/agent/stream",
+        {
+          message: parsed.content,
+          mode: parsed.mode,
           threadId: threadId ?? undefined,
-          model,
-        }),
-        signal: controller.signal,
-      });
-
-      await consumeSseStream(res, (event, payload) => {
-        if (event === "meta") {
-          if (typeof payload.threadId === "string") {
-            setThreadId(payload.threadId);
-          }
-          return;
-        }
-
-        if (event === "reasoning" && typeof payload.delta === "string") {
-          pendingReasoning += payload.delta;
-          batcher.schedule();
-          return;
-        }
-
-        if (event === "token" && typeof payload.delta === "string") {
-          pendingContent += payload.delta;
-          batcher.schedule();
-          return;
-        }
-
-        if (event === "done") {
-          batcher.flushNow();
-          const usage = payload.usage as UsageInfo | undefined;
-          setItems((prev) =>
-            prev.map((item) =>
-              item.id === assistantMsgId && item.kind === "assistant"
-                ? { ...item, streaming: false, ...(usage ? { usage } : {}) }
-                : item
-            )
-          );
-          return;
-        }
-
-        if (event === "error") {
-          batcher.flushNow();
-          const errMsg =
-            typeof payload.message === "string"
-              ? payload.message
-              : "流式生成出错";
-          setItems((prev) =>
-            prev.map((item) =>
-              item.id === assistantMsgId && item.kind === "assistant"
-                ? {
-                    ...item,
-                    streaming: false,
-                    error: true,
-                    content: item.content
-                      ? `${item.content}\n\n[错误] ${errMsg}`
-                      : `错误：${errMsg}`,
-                  }
-                : item
-            )
-          );
-        }
-      });
-
-      batcher.flushNow();
-      setItems((prev) =>
-        prev.map((item) =>
-          item.id === assistantMsgId && item.kind === "assistant"
-            ? { ...item, streaming: false }
-            : item
-        )
+          repoUrl: repoUrl.trim() || undefined,
+          baseBranch: baseBranch.trim() || undefined,
+          githubToken: githubToken.trim() || undefined,
+        },
+        { userItemId, objective: parsed.content }
       );
-    } catch (err) {
-      batcher.flushNow();
-      const aborted = err instanceof Error && err.name === "AbortError";
-      setItems((prev) =>
-        prev.map((item) => {
-          if (item.id !== assistantMsgId || item.kind !== "assistant") {
-            return item;
-          }
-          if (aborted) {
-            return {
-              ...item,
-              streaming: false,
-              content: item.content || "（已手动停止生成）",
-            };
-          }
-          return {
-            ...item,
-            streaming: false,
-            error: true,
-            content: `错误：${err instanceof Error ? err.message : "请求失败"}`,
-          };
-        })
+    },
+    [
+      baseBranch,
+      githubToken,
+      inputText,
+      pendingInterrupt,
+      repoUrl,
+      running,
+      streamUnifiedEndpoint,
+      threadId,
+      workMode,
+    ]
+  );
+
+  const handleExecutePlanAsCode = useCallback(
+    (objective: string) => {
+      if (running) return;
+      void handleSubmitUnified(
+        `请严格按照我们在上面刚刚生成的最终方案，在当前仓库中落地修改代码并完成验证（原始目标：${objective}）`,
+        "code"
       );
-    } finally {
-      batcher.cancel();
-      if (activeBatcherRef.current === batcher) {
-        activeBatcherRef.current = null;
-      }
-      abortControllerRef.current = null;
-      setBusy(false);
+    },
+    [handleSubmitUnified, running]
+  );
+
+  async function handleResume(action: "approve_pr" | "revise" | "finish") {
+    if (!threadId || running) return;
+    if (action === "revise" && !reviseFeedback.trim()) return;
+
+    const feedback = reviseFeedback.trim();
+    setPendingInterrupt(null);
+    if (action === "revise") {
+      setReviseFeedback("");
+      setTimeline((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          kind: "status",
+          phase: "revise",
+          message: `已提交修改意见，Agent 在同一云端沙箱继续修改：${feedback}`,
+        },
+      ]);
     }
+
+    await streamUnifiedEndpoint("/api/agent/resume", {
+      threadId,
+      action,
+      prTitle: prTitle.trim() || undefined,
+      feedback: action === "revise" ? feedback : undefined,
+      githubToken: githubToken.trim() || undefined,
+    });
   }
 
-  async function sendMessage(rawText?: string) {
-    const text = (rawText ?? input).trim();
-    if (!text || busy) return;
-
-    const parsed = parseSlashInput(text);
-
-    if (parsed.mode === "approval") {
-      if (!parsed.content) {
-        setItems((prev) => [
-          ...prev,
-          {
-            id: crypto.randomUUID(),
-            kind: "assistant",
-            content:
-              "请在 `/approval` 后输入需要审批的指令，例如：`/approval 清理 30 天前的测试数据库`",
-          },
-        ]);
-        return;
-      }
-      setInput("");
-      setSlashDismissed(false);
-      await runApprovalCommand(parsed.content, text);
-      return;
+  async function handleStop() {
+    activeBatcherRef.current?.cancel();
+    abortRef.current?.abort();
+    if (activeBranch === "code" && threadId) {
+      await fetch(
+        `/api/agent/stream?threadId=${encodeURIComponent(threadId)}`,
+        { method: "DELETE" }
+      ).catch(() => {});
+      setSandboxMeta(null);
+      setPendingInterrupt(null);
+      setPhaseBanner("⏹️ 已中止云端任务并销毁沙箱");
+      void loadRecentTasks();
     }
-
-    if (parsed.mode === "plan") {
-      if (!parsed.content) {
-        setItems((prev) => [
-          ...prev,
-          {
-            id: crypto.randomUUID(),
-            kind: "assistant",
-            content:
-              "请在 `/plan` 后输入你想完成的目标，例如：`/plan 制定一个从零掌握 LangGraph 的 5 天实战学习计划`",
-          },
-        ]);
-        return;
-      }
-      setInput("");
-      setSlashDismissed(false);
-      await runPlanCommand(parsed.content, text);
-      return;
-    }
-
-    setInput("");
-    setSlashDismissed(false);
-    await runChatStream(parsed.content);
-  }
-
-  function handleStop() {
-    abortControllerRef.current?.abort();
   }
 
   function handleReset() {
-    activeBatcherRef.current?.cancel();
-    activeBatcherRef.current = null;
-    abortControllerRef.current?.abort();
-    setThreadId(null);
-    setInput("");
-    setBusy(false);
-    setSlashDismissed(false);
-    setItems([
-      {
-        id: crypto.randomUUID(),
-        kind: "assistant",
-        content:
-          "已开启新会话。可直接对话，或输入 `/` 唤出 `/approval`（审批）与 `/plan`（计划）指令。",
-      },
-    ]);
-  }
-
-  function handleSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (showSlashMenu) {
-      const selected = filteredCommands[selectedSlashIndex];
-      if (selected) {
-        selectSlashCommand(selected);
-        return;
-      }
+    void handleStop();
+    if (threadId && sandboxMeta) {
+      void fetch(`/api/agent/stream?threadId=${encodeURIComponent(threadId)}`, {
+        method: "DELETE",
+      });
     }
-    void sendMessage();
+    setThreadId(null);
+    setAuthMode(null);
+    setSandboxMeta(null);
+    setTimeline([]);
+    setChangedFiles([]);
+    setDiffText("");
+    setPendingInterrupt(null);
+    setInputText("");
+    setPhaseBanner(
+      "已开启新会话：同一会话内支持 🤖 智能路由、💬 纯对话、🗺️ 计划求解与 ☁️ 云端改代码"
+    );
   }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
@@ -1475,9 +1744,7 @@ export default function HomePage() {
       if (e.key === "Enter" || e.key === "Tab") {
         e.preventDefault();
         const selected = filteredCommands[selectedSlashIndex];
-        if (selected) {
-          selectSlashCommand(selected);
-        }
+        if (selected) selectSlashCommand(selected);
         return;
       }
       if (e.key === "Escape") {
@@ -1489,40 +1756,46 @@ export default function HomePage() {
 
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      void sendMessage();
+      void handleSubmitUnified();
     }
   }
 
-  const showQuickPrompts = items.length === 1 && !busy;
+  const canCreatePr = Boolean(
+    pendingInterrupt &&
+      (pendingInterrupt.changedFiles.length > 0 || pendingInterrupt.diff.trim())
+  );
+  const hasAnyToken = Boolean(
+    authMode === "github_app" ||
+      githubToken.trim() ||
+      pendingInterrupt?.hasGithubToken
+  );
+
+  const authModeBadge =
+    authMode === "github_app"
+      ? "🔐 GitHub App 单仓库短期 Token"
+      : authMode === "pat"
+        ? "🔑 PAT 鉴权"
+        : authMode === "public"
+          ? "🌐 公开库只读模式"
+          : null;
+
+  const placeholderText =
+    pendingInterrupt
+      ? "请先在右侧完成 Diff 审阅（创建 PR / 继续修改 / 销毁沙箱）..."
+      : workMode === "auto"
+        ? "像 Codex 一样直接对话、规划或下达改代码指令（输入 / 强制指定模式）..."
+        : workMode === "code"
+          ? "输入云端代码修改需求（复用当前会话上下文与云端沙箱）..."
+          : workMode === "chat"
+            ? "输入技术问题开启多轮 SSE 流式对话（共享当前会话记忆）..."
+            : "输入要拆解规划的目标（完成后方案自动写入当前会话上下文）...";
 
   return (
-    <main
-      style={{
-        width: "100%",
-        maxWidth: 860,
-        display: "flex",
-        flexDirection: "column",
-        background: "var(--panel)",
-        border: "1px solid var(--border)",
-        borderRadius: 14,
-        overflow: "hidden",
-        height: "calc(100vh - 48px)",
-      }}
-    >
-      <header
-        style={{
-          padding: "14px 20px",
-          borderBottom: "1px solid var(--border)",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 12,
-          flexWrap: "wrap",
-        }}
-      >
+    <main className="agent-shell">
+      <header className="agent-header">
         <div>
           <h1 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>
-            DeepSeek 智能 Bot · LangGraph SSE
+            ⚒️ CloudForge · 云端编程 Agent
           </h1>
           <div
             style={{
@@ -1532,325 +1805,956 @@ export default function HomePage() {
               marginTop: 4,
             }}
           >
-            thread_id: {threadId ?? "(首次普通对话后自动创建)"}
+            {sandboxMeta
+              ? `thread: ${threadId?.slice(0, 8)} · sandbox: ${sandboxMeta.sandboxId} · ${sandboxMeta.repoFullName} (${sandboxMeta.baseBranch} → ${sandboxMeta.workBranch})`
+              : threadId
+                ? `thread: ${threadId} · CloudForge Unified LangGraph + Neon + E2B`
+                : "Unified LangGraph (Chat + Plan & Solve + Cloud Coding) + Neon + E2B"}
           </div>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <select
-            aria-label="选择 DeepSeek 模型"
-            value={model}
-            disabled={busy}
-            onChange={(e) => setModel(e.target.value as DeepSeekModel)}
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            flexWrap: "wrap",
+          }}
+        >
+          <span
             style={{
+              fontSize: 12,
+              fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+              color: "#93c5fd",
               background: "var(--bg)",
-              color: "var(--text)",
               border: "1px solid var(--border)",
               borderRadius: 8,
-              padding: "6px 10px",
-              fontSize: 12,
-              cursor: busy ? "not-allowed" : "pointer",
+              padding: "5px 10px",
             }}
           >
-            <option value="deepseek-chat">deepseek-chat</option>
-            <option value="deepseek-reasoner">deepseek-reasoner</option>
-          </select>
+            ⚡ {activeModel}
+          </span>
 
-          <Link
-            href="/approval"
-            style={{
-              textDecoration: "none",
-              border: "1px solid var(--border)",
-              color: "var(--muted)",
-              borderRadius: 8,
-              padding: "6px 10px",
-              fontSize: 12,
-            }}
-          >
-            独立审批页
-          </Link>
+          {authState?.user ? (
+            <div
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 8,
+                padding: "4px 10px",
+                borderRadius: 8,
+                border: "1px solid var(--border)",
+                background: "var(--bg)",
+                fontSize: 12,
+              }}
+            >
+              {authState.user.avatarUrl ? (
+                <img
+                  src={authState.user.avatarUrl}
+                  alt={authState.user.login}
+                  width={20}
+                  height={20}
+                  style={{ borderRadius: "50%" }}
+                />
+              ) : null}
+              <span style={{ fontWeight: 600 }}>@{authState.user.login}</span>
+              {authState.installUrl ? (
+                <a
+                  href={authState.installUrl}
+                  style={{
+                    color: "#93c5fd",
+                    textDecoration: "none",
+                    fontSize: 12,
+                  }}
+                >
+                  管理授权仓库
+                </a>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                style={{
+                  cursor: "pointer",
+                  background: "transparent",
+                  border: "none",
+                  color: "var(--muted)",
+                  fontSize: 12,
+                  padding: 0,
+                }}
+              >
+                退出
+              </button>
+            </div>
+          ) : authState?.configured ? (
+            <a
+              href="/api/auth/github/login"
+              style={{
+                textDecoration: "none",
+                background: "#238636",
+                color: "#fff",
+                borderRadius: 8,
+                padding: "6px 12px",
+                fontSize: 12,
+                fontWeight: 600,
+              }}
+            >
+              使用 GitHub 登录
+            </a>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setShowSetupGuide((v) => !v)}
+              style={{
+                cursor: "pointer",
+                background: "var(--warn-bg)",
+                border: "1px solid var(--warn-border)",
+                color: "#fcd34d",
+                borderRadius: 8,
+                padding: "6px 10px",
+                fontSize: 12,
+                fontWeight: 600,
+              }}
+            >
+              {showSetupGuide ? "收起配置指引" : "⚙️ 配置 Neon / GitHub App"}
+            </button>
+          )}
+
+          {recentTasks.length > 0 ? (
+            <button
+              type="button"
+              onClick={() => setShowHistory((v) => !v)}
+              className="nav-pill"
+              style={{ cursor: "pointer", background: "transparent" }}
+            >
+              历史任务 ({recentTasks.length})
+            </button>
+          ) : null}
 
           <button
             type="button"
             onClick={handleReset}
-            style={{
-              cursor: "pointer",
-              background: "transparent",
-              border: "1px solid var(--border)",
-              color: "var(--muted)",
-              borderRadius: 8,
-              padding: "6px 12px",
-              fontSize: 12,
-              fontWeight: 600,
-            }}
+            className="nav-pill"
+            style={{ cursor: "pointer", background: "transparent" }}
           >
             新会话
           </button>
         </div>
       </header>
 
-      <section
-        ref={scrollContainerRef}
-        style={{
-          flex: 1,
-          overflowY: "auto",
-          padding: 20,
-          display: "flex",
-          flexDirection: "column",
-          gap: 14,
-        }}
-      >
-        {items.map((item) => (
-          <TimelineItemRow
-            key={item.id}
-            item={item}
-            onApprovalCommentChange={handleApprovalCommentChange}
-            onApprovalDecision={handleApprovalDecision}
-          />
-        ))}
-
-        {showQuickPrompts ? (
-          <div
-            style={{
-              display: "flex",
-              flexWrap: "wrap",
-              gap: 8,
-              marginTop: 4,
-            }}
-          >
-            {QUICK_PROMPTS.map((prompt) => (
-              <button
-                key={prompt}
-                type="button"
-                onClick={() => void sendMessage(prompt)}
-                style={{
-                  cursor: "pointer",
-                  background: "var(--panel-subtle)",
-                  border: "1px solid var(--border)",
-                  color: "var(--text)",
-                  borderRadius: 999,
-                  padding: "7px 12px",
-                  fontSize: 12,
-                  textAlign: "left",
-                }}
-              >
-                {prompt}
-              </button>
-            ))}
-          </div>
-        ) : null}
-      </section>
-
-      <div style={{ position: "relative" }}>
-        {showSlashMenu ? (
-          <div
-            role="listbox"
-            aria-label="斜杠指令列表"
-            style={{
-              position: "absolute",
-              left: 16,
-              right: 16,
-              bottom: "calc(100% + 8px)",
-              background: "var(--panel)",
-              border: "1px solid var(--primary)",
-              borderRadius: 12,
-              padding: 6,
-              boxShadow: "0 12px 32px rgba(0, 0, 0, 0.45)",
-              zIndex: 20,
-              display: "flex",
-              flexDirection: "column",
-              gap: 4,
-            }}
-          >
-            <div
-              style={{
-                fontSize: 11,
-                color: "var(--muted)",
-                padding: "4px 10px",
-              }}
-            >
-              斜杠指令（↑↓ 选择，Enter / Tab 填入，Esc 关闭）
-            </div>
-            {filteredCommands.map((cmd, index) => {
-              const active = index === selectedSlashIndex;
-              return (
-                <button
-                  key={cmd.name}
-                  type="button"
-                  role="option"
-                  aria-selected={active}
-                  onMouseEnter={() => setSelectedSlashIndex(index)}
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    selectSlashCommand(cmd);
-                  }}
-                  style={{
-                    cursor: "pointer",
-                    textAlign: "left",
-                    background: active ? "var(--panel-subtle)" : "transparent",
-                    border: active
-                      ? "1px solid var(--primary)"
-                      : "1px solid transparent",
-                    borderRadius: 8,
-                    padding: "8px 10px",
-                    color: "var(--text)",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 3,
-                  }}
-                >
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                    }}
-                  >
-                    <span style={{ fontSize: 13, fontWeight: 600 }}>
-                      {cmd.label}
-                    </span>
-                    <span
-                      style={{
-                        fontSize: 11,
-                        color:
-                          cmd.name === "approval" ? "#fcd34d" : "#a5b4fc",
-                        background: "var(--bg)",
-                        border: "1px solid var(--border)",
-                        borderRadius: 999,
-                        padding: "2px 8px",
-                      }}
-                    >
-                      {cmd.badge}
-                    </span>
-                  </div>
-                  <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                    {cmd.description}
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        ) : null}
-
-        {activeInputCommand ? (
-          <div
-            style={{
-              padding: "6px 16px 0",
-              display: "flex",
-              alignItems: "center",
-              gap: 8,
-              fontSize: 12,
-              color:
-                activeInputCommand === "approval" ? "#fcd34d" : "#c7d2fe",
-            }}
-          >
-            <span>
-              {activeInputCommand === "approval"
-                ? "⏸️ 当前指令：审批（将触发 Interrupt Graph 人工审批）"
-                : "🗺️ 当前指令：计划（将运行 Plan-and-Solve Agent 自动拆解与求解）"}
-            </span>
-          </div>
-        ) : null}
-
-        <form
-          onSubmit={handleSubmit}
+      {authNotice ? (
+        <div
           style={{
-            padding: "12px 16px 14px",
-            borderTop: activeInputCommand ? "none" : "1px solid var(--border)",
+            padding: "8px 20px",
+            borderBottom: "1px solid var(--border)",
+            background:
+              authNotice.kind === "error"
+                ? "var(--error-bg)"
+                : "rgba(16, 185, 129, 0.14)",
+            color: authNotice.kind === "error" ? "#fecaca" : "#6ee7b7",
+            fontSize: 12,
             display: "flex",
-            gap: 10,
-            alignItems: "flex-end",
+            justifyContent: "space-between",
+            alignItems: "center",
           }}
         >
+          <span>{authNotice.text}</span>
           <button
             type="button"
-            title="唤出斜杠指令 (/approval、/plan)"
-            disabled={busy}
-            onClick={handleTriggerSlashButton}
+            onClick={() => setAuthNotice(null)}
             style={{
-              cursor: busy ? "not-allowed" : "pointer",
-              opacity: busy ? 0.5 : 1,
-              border: "1px solid var(--border)",
-              borderRadius: 8,
-              width: 42,
-              height: 42,
-              fontSize: 16,
-              fontWeight: 700,
-              color: "var(--muted)",
-              background: "var(--bg)",
-              flexShrink: 0,
+              cursor: "pointer",
+              background: "transparent",
+              border: "none",
+              color: "inherit",
+              fontSize: 12,
             }}
           >
-            /
+            关闭
           </button>
+        </div>
+      ) : null}
 
-          <textarea
-            ref={textareaRef}
-            rows={1}
-            value={input}
-            onChange={(e) => {
-              setInput(e.target.value);
-              setSlashDismissed(false);
-            }}
-            onKeyDown={handleKeyDown}
-            disabled={busy}
-            placeholder="输入消息，或输入 / 唤出指令（/approval 审批、/plan 计划）..."
+      {showSetupGuide && authState && !authState.configured ? (
+        <div
+          style={{
+            padding: "12px 20px",
+            borderBottom: "1px solid var(--border)",
+            background: "var(--panel-subtle)",
+            fontSize: 12,
+            lineHeight: 1.7,
+            color: "#cbd5e1",
+          }}
+        >
+          <div style={{ fontWeight: 600, color: "#fcd34d", marginBottom: 4 }}>
+            云端持久化与 GitHub App 配置清单（缺少环境变量：
+            {authState.missingVars.join("、")}）
+          </div>
+          <div>
+            1. 前往{" "}
+            <a
+              href="https://github.com/settings/apps/new"
+              target="_blank"
+              rel="noopener noreferrer"
+              style={{ color: "#93c5fd" }}
+            >
+              https://github.com/settings/apps/new
+            </a>{" "}
+            创建 GitHub App：
+          </div>
+          <div
             style={{
-              flex: 1,
-              padding: "10px 12px",
-              borderRadius: 8,
-              border: "1px solid var(--border)",
-              background: "var(--bg)",
-              color: "var(--text)",
-              fontSize: 14,
-              fontFamily: "inherit",
-              lineHeight: 1.5,
-              resize: "none",
-              minHeight: 42,
-              maxHeight: 140,
+              fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
             }}
-          />
+          >
+            • Callback URL: {authState.callbackUrl}
+            <br />• Setup URL: {authState.callbackUrl}（勾选 Redirect on update
+            &amp; Request user authorization during installation）
+            <br />• Repository permissions: Contents = Read and write，Pull
+            requests = Read and write
+          </div>
+          <div style={{ marginTop: 4 }}>
+            2. 在 Neon（或 Vercel Marketplace → Neon）创建 Postgres 数据库获取{" "}
+            <code>DATABASE_URL</code>，连同 <code>GITHUB_APP_ID</code>、
+            <code>GITHUB_APP_SLUG</code>、<code>GITHUB_APP_CLIENT_ID</code>、
+            <code>GITHUB_APP_CLIENT_SECRET</code>、
+            <code>GITHUB_APP_PRIVATE_KEY</code>、
+            <code>APP_ENCRYPTION_SECRET</code> 填入 Vercel 环境变量（或本地{" "}
+            <code>.env.local</code>）即可启用完整持久化与一键登录。
+          </div>
+        </div>
+      ) : null}
 
-          {busy ? (
+      {showHistory && recentTasks.length > 0 ? (
+        <div
+          style={{
+            padding: "10px 20px",
+            borderBottom: "1px solid var(--border)",
+            background: "#0b1220",
+            display: "flex",
+            flexDirection: "column",
+            gap: 6,
+            maxHeight: 180,
+            overflowY: "auto",
+          }}
+        >
+          <div style={{ fontSize: 12, fontWeight: 600, color: "var(--muted)" }}>
+            最近云端编码任务（持久化于 Neon PostgreSQL + Drizzle ORM）
+          </div>
+          {recentTasks.map((t) => (
+            <div
+              key={t.id}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+                fontSize: 12,
+                padding: "5px 8px",
+                borderRadius: 6,
+                background: "var(--panel-subtle)",
+                border: "1px solid var(--border)",
+              }}
+            >
+              <span
+                style={{
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                <strong>{t.repoFullName}</strong> · {t.taskPrompt}
+              </span>
+              <span
+                style={{
+                  flexShrink: 0,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 8,
+                }}
+              >
+                <span style={{ color: "var(--muted)" }}>{t.status}</span>
+                {t.prUrl ? (
+                  <a
+                    href={t.prUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style={{ color: "#6ee7b7" }}
+                  >
+                    PR #{t.prNumber}
+                  </a>
+                ) : null}
+              </span>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {/* 仓库选择栏 */}
+      <div className="agent-config-bar">
+        {authState?.user ? (
+          <div style={{ flex: 1.4, minWidth: 220 }}>
+            <label className="field-label" htmlFor="repo-select">
+              已授权 GitHub App 仓库（{authorizedRepos.length}）
+            </label>
+            {authorizedRepos.length > 0 ? (
+              <div style={{ display: "flex", gap: 6 }}>
+                <select
+                  id="repo-select"
+                  disabled={running || loadingRepos}
+                  value={
+                    authorizedRepos.find((r) => r.htmlUrl === repoUrl)?.htmlUrl ??
+                    ""
+                  }
+                  onChange={(e) => {
+                    const picked = authorizedRepos.find(
+                      (r) => r.htmlUrl === e.target.value
+                    );
+                    if (picked) {
+                      setRepoUrl(picked.htmlUrl);
+                      setBaseBranch(picked.defaultBranch);
+                    }
+                  }}
+                  className="field-input"
+                >
+                  <option value="">-- 选择已授权仓库 --</option>
+                  {authorizedRepos.map((r) => (
+                    <option key={r.id} value={r.htmlUrl}>
+                      {r.private ? "🔒 " : "🌐 "}
+                      {r.fullName} ({r.defaultBranch})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={loadingRepos}
+                  onClick={() => void loadAuthorizedRepos()}
+                  className="nav-pill"
+                  style={{ height: 36, cursor: "pointer", background: "var(--bg)" }}
+                >
+                  {loadingRepos ? "..." : "刷新"}
+                </button>
+              </div>
+            ) : (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  height: 36,
+                }}
+              >
+                {authState.installUrl ? (
+                  <a
+                    href={authState.installUrl}
+                    style={{
+                      textDecoration: "none",
+                      background: "var(--primary)",
+                      color: "#fff",
+                      borderRadius: 8,
+                      padding: "7px 12px",
+                      fontSize: 12,
+                      fontWeight: 600,
+                    }}
+                  >
+                    + 安装 GitHub App 并授权仓库
+                  </a>
+                ) : (
+                  <span style={{ fontSize: 12, color: "var(--muted)" }}>
+                    暂无授权仓库
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        ) : null}
+
+        <div style={{ flex: 1.6, minWidth: 230 }}>
+          <label className="field-label" htmlFor="repo-url">
+            GitHub 仓库地址（云端编码目标仓库）
+          </label>
+          <input
+            id="repo-url"
+            type="text"
+            value={repoUrl}
+            disabled={running}
+            onChange={(e) => setRepoUrl(e.target.value)}
+            placeholder="https://github.com/owner/repo"
+            className="field-input"
+          />
+        </div>
+
+        <div style={{ flex: 0.6, minWidth: 120 }}>
+          <label className="field-label" htmlFor="base-branch">
+            基准分支（可选）
+          </label>
+          <input
+            id="base-branch"
+            type="text"
+            value={baseBranch}
+            disabled={running}
+            onChange={(e) => setBaseBranch(e.target.value)}
+            placeholder="默认分支"
+            className="field-input"
+          />
+        </div>
+
+        {!authState?.user ? (
+          <div style={{ display: "flex", alignItems: "flex-end" }}>
             <button
               type="button"
-              onClick={handleStop}
+              onClick={() => setShowPatFallback((v) => !v)}
+              className="nav-pill"
               style={{
+                height: 36,
                 cursor: "pointer",
-                border: "none",
-                borderRadius: 8,
-                padding: "10px 18px",
-                fontSize: 13,
-                fontWeight: 600,
-                color: "#fff",
-                background: "var(--reject)",
-                height: 42,
+                background: showPatFallback ? "var(--bg)" : "transparent",
               }}
             >
-              停止
+              {showPatFallback ? "隐藏 PAT" : "PAT 兜底"}
             </button>
-          ) : (
-            <button
-              type="submit"
-              disabled={!input.trim()}
+          </div>
+        ) : null}
+      </div>
+
+      {showPatFallback && !authState?.user ? (
+        <div
+          style={{
+            padding: "8px 20px 12px",
+            borderBottom: "1px solid var(--border)",
+            background: "var(--panel-subtle)",
+          }}
+        >
+          <label className="field-label" htmlFor="gh-token">
+            可选兜底 PAT（未配置 GitHub App OAuth 时可临时填入 Fine-grained PAT，仅用于当前请求，绝不落盘）
+          </label>
+          <input
+            id="gh-token"
+            type="password"
+            value={githubToken}
+            onChange={(e) => setGithubToken(e.target.value)}
+            placeholder="github_pat_..."
+            className="field-input"
+          />
+        </div>
+      ) : null}
+
+      <div className="agent-status-strip">
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 10,
+            flexWrap: "wrap",
+          }}
+        >
+          <span>{phaseBanner}</span>
+          {authModeBadge ? (
+            <span
               style={{
-                cursor: !input.trim() ? "not-allowed" : "pointer",
-                opacity: !input.trim() ? 0.5 : 1,
-                border: "none",
-                borderRadius: 8,
-                padding: "10px 18px",
-                fontSize: 13,
-                fontWeight: 600,
-                color: "#fff",
-                background: "var(--primary)",
-                height: 42,
+                fontSize: 11,
+                padding: "2px 8px",
+                borderRadius: 999,
+                background: "var(--panel-subtle)",
+                border: "1px solid var(--border)",
+                color: authMode === "github_app" ? "#6ee7b7" : "#93c5fd",
               }}
             >
-              发送
-            </button>
-          )}
-        </form>
+              {authModeBadge}
+            </span>
+          ) : null}
+        </div>
+        {running ? (
+          <button
+            type="button"
+            onClick={() => void handleStop()}
+            style={{
+              cursor: "pointer",
+              border: "none",
+              borderRadius: 6,
+              padding: "4px 10px",
+              fontSize: 12,
+              fontWeight: 600,
+              color: "#fff",
+              background: "var(--reject)",
+            }}
+          >
+            {activeBranch === "code" ? "停止并销毁沙箱" : "停止生成"}
+          </button>
+        ) : null}
+      </div>
+
+      <div className="agent-grid">
+        {/* 左栏：单图统一会话时间线 */}
+        <section className="agent-pane">
+          <div className="agent-pane-scroll">
+            {timeline.length === 0 ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <div
+                  style={{
+                    fontSize: 13,
+                    color: "var(--muted)",
+                    lineHeight: 1.65,
+                  }}
+                >
+                  所有模式现已合并至 <strong>同一个 LangGraph 状态图</strong>{" "}
+                  并共享同一个 <code>thread_id</code>{" "}
+                  上下文：你可以先在会话里讨论技术方案或用{" "}
+                  <code>/plan</code> 拆解步骤，再直接下达编码需求（或{" "}
+                  <code>/code</code>），Agent 会无缝承接前文记忆在云端 E2B
+                  沙箱修改代码。
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div
+                    style={{
+                      fontSize: 12,
+                      color: "var(--muted)",
+                      fontWeight: 600,
+                    }}
+                  >
+                    快速体验（点击一键运行）：
+                  </div>
+                  {QUICK_EXAMPLES.map((ex) => (
+                    <button
+                      key={ex.label}
+                      type="button"
+                      disabled={running}
+                      onClick={() =>
+                        void handleSubmitUnified(ex.prompt, ex.mode)
+                      }
+                      style={{
+                        cursor: running ? "not-allowed" : "pointer",
+                        textAlign: "left",
+                        padding: "9px 12px",
+                        borderRadius: 8,
+                        border: "1px solid var(--border)",
+                        background: "var(--panel-subtle)",
+                        color: "var(--text)",
+                        fontSize: 13,
+                        lineHeight: 1.5,
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 3,
+                      }}
+                    >
+                      <span
+                        style={{
+                          fontSize: 11,
+                          fontWeight: 600,
+                          color: "#93c5fd",
+                        }}
+                      >
+                        {ex.label}
+                      </span>
+                      <span>{ex.prompt}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            {timeline.map((item) => (
+              <TimelineRow
+                key={item.id}
+                item={item}
+                busy={running}
+                onExecutePlanAsCode={handleExecutePlanAsCode}
+              />
+            ))}
+            <div ref={timelineEndRef} />
+          </div>
+
+          <div
+            style={{
+              position: "relative",
+              borderTop: "1px solid var(--border)",
+            }}
+          >
+            {showSlashMenu ? (
+              <div
+                role="listbox"
+                aria-label="斜杠指令列表"
+                style={{
+                  position: "absolute",
+                  left: 14,
+                  right: 14,
+                  bottom: "calc(100% + 8px)",
+                  background: "var(--panel)",
+                  border: "1px solid var(--primary)",
+                  borderRadius: 12,
+                  padding: 6,
+                  boxShadow: "0 12px 32px rgba(0, 0, 0, 0.45)",
+                  zIndex: 20,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 4,
+                }}
+              >
+                <div
+                  style={{
+                    fontSize: 11,
+                    color: "var(--muted)",
+                    padding: "4px 10px",
+                  }}
+                >
+                  斜杠指令（↑↓ 选择，Enter / Tab 填入，Esc 关闭）
+                </div>
+                {filteredCommands.map((cmd, idx) => {
+                  const active = idx === selectedSlashIndex;
+                  return (
+                    <button
+                      key={cmd.mode}
+                      type="button"
+                      role="option"
+                      aria-selected={active}
+                      onMouseEnter={() => setSelectedSlashIndex(idx)}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        selectSlashCommand(cmd);
+                      }}
+                      style={{
+                        cursor: "pointer",
+                        textAlign: "left",
+                        background: active
+                          ? "var(--panel-subtle)"
+                          : "transparent",
+                        border: active
+                          ? "1px solid var(--primary)"
+                          : "1px solid transparent",
+                        borderRadius: 8,
+                        padding: "7px 10px",
+                        color: "var(--text)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 2,
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                        }}
+                      >
+                        <span style={{ fontSize: 13, fontWeight: 600 }}>
+                          {cmd.label}
+                        </span>
+                        <span
+                          style={{
+                            fontSize: 11,
+                            color: "#93c5fd",
+                            background: "var(--bg)",
+                            border: "1px solid var(--border)",
+                            borderRadius: 999,
+                            padding: "1px 8px",
+                          }}
+                        >
+                          {cmd.badge}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                        {cmd.description}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
+
+            {/* 模式切换胶囊 */}
+            <div
+              style={{
+                padding: "8px 14px 0",
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                flexWrap: "wrap",
+              }}
+            >
+              {(
+                [
+                  { mode: "auto", label: "🤖 智能路由" },
+                  { mode: "code", label: "☁️ 云端编码" },
+                  { mode: "chat", label: "💬 纯对话" },
+                  { mode: "plan", label: "🗺️ 计划求解" },
+                ] as const
+              ).map((tab) => {
+                const active = workMode === tab.mode;
+                return (
+                  <button
+                    key={tab.mode}
+                    type="button"
+                    disabled={running}
+                    onClick={() => setWorkMode(tab.mode)}
+                    style={{
+                      cursor: running ? "not-allowed" : "pointer",
+                      borderRadius: 999,
+                      padding: "4px 10px",
+                      fontSize: 12,
+                      fontWeight: 600,
+                      border: active
+                        ? "1px solid var(--primary)"
+                        : "1px solid var(--border)",
+                      background: active
+                        ? "rgba(59, 130, 246, 0.2)"
+                        : "transparent",
+                      color: active ? "#fff" : "var(--muted)",
+                    }}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (showSlashMenu) {
+                  const selected = filteredCommands[selectedSlashIndex];
+                  if (selected) {
+                    selectSlashCommand(selected);
+                    return;
+                  }
+                }
+                void handleSubmitUnified();
+              }}
+              style={{
+                padding: "10px 14px 12px",
+                display: "flex",
+                gap: 8,
+                alignItems: "flex-end",
+              }}
+            >
+              <button
+                type="button"
+                title="唤出斜杠指令 (/auto、/code、/chat、/plan)"
+                disabled={running || Boolean(pendingInterrupt)}
+                onClick={() => {
+                  setSlashDismissed(false);
+                  if (!inputText.startsWith("/")) setInputText("/");
+                  textareaRef.current?.focus();
+                }}
+                style={{
+                  cursor:
+                    running || Boolean(pendingInterrupt)
+                      ? "not-allowed"
+                      : "pointer",
+                  opacity: running || Boolean(pendingInterrupt) ? 0.5 : 1,
+                  border: "1px solid var(--border)",
+                  borderRadius: 8,
+                  width: 40,
+                  height: 42,
+                  fontSize: 16,
+                  fontWeight: 700,
+                  color: "var(--muted)",
+                  background: "var(--bg)",
+                  flexShrink: 0,
+                }}
+              >
+                /
+              </button>
+
+              <textarea
+                ref={textareaRef}
+                rows={2}
+                value={inputText}
+                disabled={running || Boolean(pendingInterrupt)}
+                onChange={(e) => {
+                  setInputText(e.target.value);
+                  setSlashDismissed(false);
+                }}
+                onKeyDown={handleKeyDown}
+                placeholder={placeholderText}
+                style={{
+                  flex: 1,
+                  padding: "9px 12px",
+                  borderRadius: 8,
+                  border: "1px solid var(--border)",
+                  background: "var(--bg)",
+                  color: "var(--text)",
+                  fontSize: 13,
+                  fontFamily: "inherit",
+                  resize: "none",
+                }}
+              />
+
+              {running ? (
+                <button
+                  type="button"
+                  onClick={() => void handleStop()}
+                  style={{
+                    cursor: "pointer",
+                    border: "none",
+                    borderRadius: 8,
+                    padding: "10px 16px",
+                    fontSize: 13,
+                    fontWeight: 600,
+                    color: "#fff",
+                    background: "var(--reject)",
+                    height: 42,
+                    flexShrink: 0,
+                  }}
+                >
+                  停止
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={!inputText.trim() || Boolean(pendingInterrupt)}
+                  style={{
+                    cursor:
+                      !inputText.trim() || Boolean(pendingInterrupt)
+                        ? "not-allowed"
+                        : "pointer",
+                    opacity:
+                      !inputText.trim() || Boolean(pendingInterrupt) ? 0.5 : 1,
+                    border: "none",
+                    borderRadius: 8,
+                    padding: "10px 16px",
+                    fontSize: 13,
+                    fontWeight: 600,
+                    color: "#fff",
+                    background: "var(--primary)",
+                    height: 42,
+                    flexShrink: 0,
+                  }}
+                >
+                  发送
+                </button>
+              )}
+            </form>
+          </div>
+        </section>
+
+        {/* 右栏：云端工作区 Diff 审阅 + PR 交付面板 */}
+        <section className="agent-pane">
+          <div className="agent-pane-scroll">
+            {pendingInterrupt ? (
+              <div
+                style={{
+                  background: "var(--warn-bg)",
+                  border: "1px solid var(--warn-border)",
+                  borderRadius: 10,
+                  padding: "14px 16px",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 10,
+                }}
+              >
+                <div
+                  style={{ fontWeight: 600, fontSize: 14, color: "#fcd34d" }}
+                >
+                  📦 云端改动已就绪 · 请审阅 Diff 并选择交付方式
+                </div>
+                <div
+                  style={{ fontSize: 12, color: "#fde68a", lineHeight: 1.5 }}
+                >
+                  目标分支：{pendingInterrupt.repoFullName} (
+                  {pendingInterrupt.workBranch} → {pendingInterrupt.baseBranch})
+                </div>
+
+                <input
+                  type="text"
+                  value={prTitle}
+                  disabled={running}
+                  onChange={(e) => setPrTitle(e.target.value)}
+                  placeholder="Pull Request 标题..."
+                  className="field-input"
+                />
+
+                {!hasAnyToken ? (
+                  <div style={{ fontSize: 12, color: "#fde68a" }}>
+                    提示：当前仓库未绑定 GitHub App 授权（且未配置 PAT）。请先使用 GitHub 登录并安装 App 到该仓库，或点顶部「PAT 兜底」填入 Token 后再创建 PR；也可直接复制下方 Diff。
+                  </div>
+                ) : null}
+
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    disabled={running || !canCreatePr}
+                    onClick={() => void handleResume("approve_pr")}
+                    style={{
+                      cursor:
+                        running || !canCreatePr ? "not-allowed" : "pointer",
+                      opacity: running || !canCreatePr ? 0.5 : 1,
+                      border: "none",
+                      borderRadius: 8,
+                      padding: "8px 14px",
+                      fontSize: 12,
+                      fontWeight: 600,
+                      color: "#fff",
+                      background: "var(--approve)",
+                    }}
+                  >
+                    ✅ 推送分支并创建 PR
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={running}
+                    onClick={() => void handleResume("finish")}
+                    style={{
+                      cursor: running ? "not-allowed" : "pointer",
+                      border: "1px solid var(--border)",
+                      borderRadius: 8,
+                      padding: "8px 12px",
+                      fontSize: 12,
+                      fontWeight: 600,
+                      color: "var(--text)",
+                      background: "var(--bg)",
+                    }}
+                  >
+                    仅保留 Diff 并销毁沙箱
+                  </button>
+                </div>
+
+                <div
+                  style={{
+                    borderTop: "1px solid rgba(217, 119, 6, 0.35)",
+                    paddingTop: 10,
+                    display: "flex",
+                    gap: 8,
+                  }}
+                >
+                  <input
+                    type="text"
+                    value={reviseFeedback}
+                    disabled={running}
+                    onChange={(e) => setReviseFeedback(e.target.value)}
+                    placeholder="或输入修改意见，让 Agent 在同一云端沙箱继续修改..."
+                    className="field-input"
+                    style={{ flex: 1 }}
+                  />
+                  <button
+                    type="button"
+                    disabled={running || !reviseFeedback.trim()}
+                    onClick={() => void handleResume("revise")}
+                    style={{
+                      cursor:
+                        running || !reviseFeedback.trim()
+                          ? "not-allowed"
+                          : "pointer",
+                      opacity: running || !reviseFeedback.trim() ? 0.5 : 1,
+                      border: "none",
+                      borderRadius: 8,
+                      padding: "8px 12px",
+                      fontSize: 12,
+                      fontWeight: 600,
+                      color: "#fff",
+                      background: "var(--primary)",
+                      flexShrink: 0,
+                    }}
+                  >
+                    继续修改
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            <DiffViewer changedFiles={changedFiles} diff={diffText} />
+          </div>
+        </section>
       </div>
     </main>
   );
