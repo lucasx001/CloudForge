@@ -5,9 +5,13 @@ import { listRecentAgentTasks } from "@/lib/db";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function GET(req: Request) {
-  const auth = await getAuthenticatedUser(req);
-  const tasks = await listRecentAgentTasks(auth?.user.id ?? null, 12);
+export async function GET() {
+  const auth = await getAuthenticatedUser();
+  if (!auth) {
+    return NextResponse.json({ tasks: [] });
+  }
+
+  const tasks = await listRecentAgentTasks(auth.user.id, 30);
 
   return NextResponse.json({
     tasks: tasks.map((t) => ({
@@ -15,6 +19,7 @@ export async function GET(req: Request) {
       repoFullName: t.repo_full_name,
       baseBranch: t.base_branch,
       workBranch: t.work_branch,
+      sandboxId: t.sandbox_id,
       taskPrompt: t.task_prompt,
       status: t.status,
       prUrl: t.pr_url,

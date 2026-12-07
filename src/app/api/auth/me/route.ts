@@ -21,11 +21,11 @@ export async function GET(req: Request) {
   ];
   const appUrl = getAppUrl(url.origin);
 
-  const auth = dbConfigured ? await getAuthenticatedUser(req) : null;
+  const auth = dbConfigured ? await getAuthenticatedUser() : null;
   const installations = auth ? await listUserInstallations(auth.user.id) : [];
 
   return NextResponse.json({
-    configured: Boolean(config) && dbConfigured,
+    configured: Boolean(config) && dbConfigured && missingVars.length === 0,
     dbConfigured,
     missingVars,
     appUrl,

@@ -29,7 +29,7 @@ export async function upsertUser(params: {
   refreshTokenEnc: string | null;
   tokenExpiresAt: number | null;
 }): Promise<UserRow> {
-  const db = await getDrizzleDb();
+  const db = getDrizzleDb();
   const now = Date.now();
   const id = crypto.randomUUID();
 
@@ -72,7 +72,7 @@ export async function updateUserTokens(params: {
   refreshTokenEnc: string | null;
   tokenExpiresAt: number | null;
 }): Promise<void> {
-  const db = await getDrizzleDb();
+  const db = getDrizzleDb();
   await db
     .update(users)
     .set({
@@ -89,7 +89,7 @@ export async function insertSession(params: {
   userId: string;
   expiresAt: number;
 }): Promise<void> {
-  const db = await getDrizzleDb();
+  const db = getDrizzleDb();
   const now = Date.now();
   await db.delete(sessions).where(lt(sessions.expires_at, now));
   await db.insert(sessions).values({
@@ -104,7 +104,7 @@ export async function getSessionWithUser(
   sessionId: string
 ): Promise<SessionWithUserRow | null> {
   if (!isDatabaseConfigured()) return null;
-  const db = await getDrizzleDb();
+  const db = getDrizzleDb();
 
   const rows = await db
     .select({
@@ -125,7 +125,7 @@ export async function getSessionWithUser(
 
 export async function deleteSessionById(sessionId: string): Promise<void> {
   if (!isDatabaseConfigured()) return;
-  const db = await getDrizzleDb();
+  const db = getDrizzleDb();
   await db.delete(sessions).where(eq(sessions.id, sessionId));
 }
 
@@ -133,7 +133,7 @@ export async function saveOAuthState(
   state: string,
   returnTo = "/"
 ): Promise<void> {
-  const db = await getDrizzleDb();
+  const db = getDrizzleDb();
   const now = Date.now();
   await db.delete(oauthStates).where(lt(oauthStates.expires_at, now));
   await db.insert(oauthStates).values({
@@ -146,7 +146,7 @@ export async function saveOAuthState(
 export async function consumeOAuthState(
   state: string
 ): Promise<{ returnTo: string } | null> {
-  const db = await getDrizzleDb();
+  const db = getDrizzleDb();
   const now = Date.now();
 
   const deleted = await db
@@ -172,7 +172,7 @@ export async function replaceUserInstallations(
     repositorySelection: string;
   }>
 ): Promise<void> {
-  const db = await getDrizzleDb();
+  const db = getDrizzleDb();
   const now = Date.now();
 
   await db.transaction(async (tx) => {
@@ -212,7 +212,7 @@ export async function listUserInstallations(
   userId: string
 ): Promise<InstallationRow[]> {
   if (!isDatabaseConfigured()) return [];
-  const db = await getDrizzleDb();
+  const db = getDrizzleDb();
   return db
     .select()
     .from(githubInstallations)
@@ -224,7 +224,7 @@ export async function deleteInstallationById(
   installationId: number
 ): Promise<void> {
   if (!isDatabaseConfigured()) return;
-  const db = await getDrizzleDb();
+  const db = getDrizzleDb();
   await db
     .delete(githubInstallations)
     .where(eq(githubInstallations.installation_id, installationId));
@@ -243,7 +243,7 @@ export async function upsertAgentTask(params: {
   prNumber?: number | null;
 }): Promise<void> {
   if (!isDatabaseConfigured()) return;
-  const db = await getDrizzleDb();
+  const db = getDrizzleDb();
   const now = Date.now();
 
   await db
@@ -268,6 +268,7 @@ export async function upsertAgentTask(params: {
         base_branch: sql`COALESCE(EXCLUDED.base_branch, ${agentTasks.base_branch})`,
         work_branch: sql`COALESCE(EXCLUDED.work_branch, ${agentTasks.work_branch})`,
         sandbox_id: sql`COALESCE(EXCLUDED.sandbox_id, ${agentTasks.sandbox_id})`,
+        task_prompt: sql`CASE WHEN ${agentTasks.task_prompt} = '' OR ${agentTasks.task_prompt} = '新会话' THEN EXCLUDED.task_prompt ELSE ${agentTasks.task_prompt} END`,
         status: params.status,
         pr_url: sql`COALESCE(EXCLUDED.pr_url, ${agentTasks.pr_url})`,
         pr_number: sql`COALESCE(EXCLUDED.pr_number, ${agentTasks.pr_number})`,
@@ -281,12 +282,13 @@ export async function updateAgentTaskStatus(params: {
   status: string;
   baseBranch?: string;
   workBranch?: string;
-  sandboxId?: string;
+  sandboxId?: string | null;
+  taskPrompt?: string;
   prUrl?: string;
   prNumber?: number;
 }): Promise<void> {
   if (!isDatabaseConfigured()) return;
-  const db = await getDrizzleDb();
+  const db = getDrizzleDb();
 
   await db
     .update(agentTasks)
@@ -301,6 +303,9 @@ export async function updateAgentTaskStatus(params: {
       ...(params.sandboxId !== undefined
         ? { sandbox_id: params.sandboxId }
         : {}),
+      ...(params.taskPrompt !== undefined
+        ? { task_prompt: params.taskPrompt }
+        : {}),
       ...(params.prUrl !== undefined ? { pr_url: params.prUrl } : {}),
       ...(params.prNumber !== undefined ? { pr_number: params.prNumber } : {}),
       updated_at: Date.now(),
@@ -308,9 +313,32 @@ export async function updateAgentTaskStatus(params: {
     .where(eq(agentTasks.id, params.id));
 }
 
+export async function updateAgentTaskPromptIfDefault(
+  id: string,
+  prompt: string
+): Promise<void> {
+  if (!isDatabaseConfigured()) return;
+  const trimmed = prompt.trim();
+  if (!trimmed) return;
+  const db = getDrizzleDb();
+  await db
+    .update(agentTasks)
+    .set({
+      task_prompt: sql`CASE WHEN ${agentTasks.task_prompt} = '' OR ${agentTasks.task_prompt} = '新会话' THEN ${trimmed.slice(0, 120)} ELSE ${agentTasks.task_prompt} END`,
+      updated_at: Date.now(),
+    })
+    .where(eq(agentTasks.id, id));
+}
+
+export async function deleteAgentTaskById(id: string): Promise<void> {
+  if (!isDatabaseConfigured()) return;
+  const db = getDrizzleDb();
+  await db.delete(agentTasks).where(eq(agentTasks.id, id));
+}
+
 export async function getAgentTaskById(id: string): Promise<AgentTaskRow | null> {
   if (!isDatabaseConfigured()) return null;
-  const db = await getDrizzleDb();
+  const db = getDrizzleDb();
   const rows = await db
     .select()
     .from(agentTasks)
@@ -321,23 +349,23 @@ export async function getAgentTaskById(id: string): Promise<AgentTaskRow | null>
 
 export async function listRecentAgentTasks(
   userId?: string | null,
-  limit = 15
+  limit = 30
 ): Promise<AgentTaskRow[]> {
   if (!isDatabaseConfigured()) return [];
-  const db = await getDrizzleDb();
+  const db = getDrizzleDb();
 
   if (userId) {
     return db
       .select()
       .from(agentTasks)
       .where(eq(agentTasks.user_id, userId))
-      .orderBy(desc(agentTasks.created_at))
+      .orderBy(desc(agentTasks.updated_at))
       .limit(limit);
   }
 
   return db
     .select()
     .from(agentTasks)
-    .orderBy(desc(agentTasks.created_at))
+    .orderBy(desc(agentTasks.updated_at))
     .limit(limit);
 }

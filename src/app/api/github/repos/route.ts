@@ -10,7 +10,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function GET(req: Request) {
-  const auth = await getAuthenticatedUser(req);
+  const auth = await getAuthenticatedUser();
   if (!auth) {
     return NextResponse.json({ error: "请先使用 GitHub 登录" }, { status: 401 });
   }

@@ -1,12 +1,14 @@
 import { Command } from "@langchain/langgraph";
 import { NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { parseGitHubRepoUrl, resolveGitHubToken } from "@/lib/code-agent/github";
-import { createUnifiedAgentSseResponse } from "@/lib/code-agent/sse";
+import { parseGitHubRepoUrl } from "@/lib/code-agent/github";
+import { createUnifiedAgentUiStreamResponse } from "@/lib/code-agent/ui-stream";
+import { getAgentTaskById, updateAgentTaskStatus } from "@/lib/db";
 import { mintRepoScopedTokenForUser } from "@/lib/github-app/client";
 import { getDeepSeekApiKey, resolveDeepSeekModel } from "@/lib/llm/deepseek";
 import {
-  type PublishResumePayload,
+  type AgentResumePayload,
+  type ClarificationAnswerItem,
   getUnifiedAgentGraph,
 } from "@/lib/unified-agent/graph";
 
@@ -16,15 +18,41 @@ export const maxDuration = 300;
 
 interface AgentResumeBody {
   threadId?: string;
-  action?: "approve_pr" | "revise" | "finish";
+  action?: AgentResumePayload["action"];
   prTitle?: string;
   prBody?: string;
   feedback?: string;
-  githubToken?: string;
+  answers?: ClarificationAnswerItem[];
+  note?: string;
   model?: string;
 }
 
+const VALID_ACTIONS = new Set<AgentResumePayload["action"]>([
+  "approve_pr",
+  "revise",
+  "finish",
+  "approve_plan",
+  "revise_plan",
+  "cancel_plan",
+  "answer_clarification",
+]);
+
+const LLM_RESUMING_ACTIONS = new Set<AgentResumePayload["action"]>([
+  "revise",
+  "approve_plan",
+  "revise_plan",
+  "answer_clarification",
+]);
+
 export async function POST(req: Request) {
+  const auth = await getAuthenticatedUser();
+  if (!auth) {
+    return NextResponse.json(
+      { error: "请先使用 GitHub 登录" },
+      { status: 401 }
+    );
+  }
+
   let body: AgentResumeBody;
   try {
     body = (await req.json()) as AgentResumeBody;
@@ -38,17 +66,19 @@ export async function POST(req: Request) {
   const threadId = body.threadId?.trim();
   const action = body.action;
 
-  if (
-    !threadId ||
-    (action !== "approve_pr" && action !== "revise" && action !== "finish")
-  ) {
+  if (!threadId || !action || !VALID_ACTIONS.has(action)) {
     return NextResponse.json(
-      { error: "缺少合法的 threadId 或 action (approve_pr | revise | finish)" },
+      { error: "缺少合法的 threadId 或 resume action" },
       { status: 400 }
     );
   }
 
-  if (action === "revise") {
+  const task = await getAgentTaskById(threadId);
+  if (task && task.user_id && task.user_id !== auth.user.id) {
+    return NextResponse.json({ error: "无权操作该会话" }, { status: 403 });
+  }
+
+  if (LLM_RESUMING_ACTIONS.has(action)) {
     try {
       getDeepSeekApiKey();
     } catch (err) {
@@ -60,20 +90,19 @@ export async function POST(req: Request) {
   }
 
   let resolvedToken: string | undefined;
-  let authMode: "github_app" | "pat" | "public" = "public";
-  const auth = await getAuthenticatedUser(req);
+  let authMode: "github_app" | "public" = "public";
 
-  if (auth && action === "approve_pr") {
+  if (action !== "finish" && action !== "cancel_plan") {
     try {
       const unifiedGraph = await getUnifiedAgentGraph();
       const snapshot = await unifiedGraph.getState({
         configurable: { thread_id: threadId },
       });
       const repoUrl =
-        typeof snapshot.values?.repoUrl === "string"
+        typeof snapshot.values?.repoUrl === "string" && snapshot.values.repoUrl
           ? snapshot.values.repoUrl
-          : typeof snapshot.values?.repoFullName === "string"
-            ? snapshot.values.repoFullName
+          : task
+            ? `https://github.com/${task.repo_full_name}`
             : "";
 
       if (repoUrl) {
@@ -90,34 +119,67 @@ export async function POST(req: Request) {
         }
       }
     } catch {
-      // 签发失败时回退 PAT
+      // 签发失败时由下游节点返回清晰提示
     }
   }
 
-  if (!resolvedToken) {
-    const fallbackPat = resolveGitHubToken(body.githubToken);
-    if (fallbackPat) {
-      resolvedToken = fallbackPat;
-      authMode = "pat";
-    }
+  let resumePayload: AgentResumePayload;
+  if (action === "answer_clarification") {
+    const rawAnswers = Array.isArray(body.answers) ? body.answers : [];
+    const answers: ClarificationAnswerItem[] = rawAnswers
+      .filter(
+        (item): item is ClarificationAnswerItem =>
+          Boolean(item) && typeof item.questionId === "string"
+      )
+      .map((item) => ({
+        questionId: item.questionId.trim(),
+        selectedKeys: Array.isArray(item.selectedKeys)
+          ? item.selectedKeys
+              .filter((k): k is string => typeof k === "string" && Boolean(k.trim()))
+              .map((k) => k.trim().toUpperCase())
+          : [],
+        customText:
+          typeof item.customText === "string" && item.customText.trim()
+            ? item.customText.trim()
+            : undefined,
+      }));
+
+    resumePayload = {
+      action: "answer_clarification",
+      answers,
+      note: body.note?.trim() || undefined,
+    };
+  } else if (
+    action === "approve_plan" ||
+    action === "revise_plan" ||
+    action === "cancel_plan"
+  ) {
+    resumePayload = {
+      action,
+      feedback: body.feedback?.trim() || undefined,
+    };
+  } else {
+    resumePayload = {
+      action,
+      prTitle: body.prTitle?.trim() || undefined,
+      prBody: body.prBody?.trim() || undefined,
+      feedback: body.feedback?.trim() || undefined,
+    };
   }
 
-  const resumePayload: PublishResumePayload = {
-    action,
-    prTitle: body.prTitle?.trim(),
-    prBody: body.prBody?.trim(),
-    feedback: body.feedback?.trim(),
-  };
+  await updateAgentTaskStatus({
+    id: threadId,
+    status: "running",
+  }).catch(() => {});
 
   const model = resolveDeepSeekModel(body.model);
 
-  return createUnifiedAgentSseResponse({
+  return createUnifiedAgentUiStreamResponse({
     req,
     threadId,
     model,
     githubToken: resolvedToken,
     authMode,
-    trackTaskInDb: true,
     input: new Command({ resume: resumePayload }),
   });
 }

@@ -4,13 +4,11 @@ const ALGORITHM = "aes-256-gcm";
 const IV_LENGTH = 12;
 
 function getEncryptionKey(): Buffer {
-  const secret =
-    process.env.APP_ENCRYPTION_SECRET?.trim() ||
-    process.env.GITHUB_APP_CLIENT_SECRET?.trim();
+  const secret = process.env.APP_ENCRYPTION_SECRET?.trim();
 
   if (!secret) {
     throw new Error(
-      "未配置 APP_ENCRYPTION_SECRET（或 GITHUB_APP_CLIENT_SECRET），无法安全加密存储 Token。"
+      "未配置 APP_ENCRYPTION_SECRET，无法安全加密存储 Token。"
     );
   }
 

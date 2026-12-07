@@ -27,6 +27,8 @@ export interface SandboxSession {
   listFiles(relativeDir?: string, maxDepth?: number): Promise<string[]>;
   getChangedFiles(): Promise<ChangedFileEntry[]>;
   getGitDiff(): Promise<string>;
+  keepAlive(timeoutMs?: number, opts?: { force?: boolean }): Promise<void>;
+  isAlive(): Promise<boolean>;
   kill(): Promise<void>;
 }
 
@@ -43,6 +45,42 @@ export interface SandboxProvider {
 
 export const DEFAULT_REPO_DIR = "/home/user/repo";
 export const MAX_TOOL_OUTPUT_CHARS = 12_000;
+export const DEFAULT_SANDBOX_TIMEOUT_MS = 30 * 60 * 1000;
+
+/**
+ * 解析云端沙箱单次存活超时时间（默认 30 分钟，可通过 E2B_SANDBOX_TIMEOUT_MS 覆盖，范围 5~60 分钟以兼容 E2B Hobby 账号上限）。
+ */
+export function resolveSandboxTimeoutMs(): number {
+  const raw = process.env.E2B_SANDBOX_TIMEOUT_MS?.trim();
+  if (!raw) return DEFAULT_SANDBOX_TIMEOUT_MS;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed)) return DEFAULT_SANDBOX_TIMEOUT_MS;
+  return Math.min(Math.max(parsed, 5 * 60 * 1000), 60 * 60 * 1000);
+}
+
+/**
+ * 判断异常是否表示远端沙箱已被销毁、超时释放或不存在。
+ */
+export function isSandboxNotFoundError(err: unknown): boolean {
+  const message =
+    err instanceof Error
+      ? `${err.name} ${err.message}`.toLowerCase()
+      : String(err ?? "").toLowerCase();
+
+  return (
+    message.includes("sandbox was not found") ||
+    message.includes("sandbox not found") ||
+    message.includes("was killed or reached its timeout") ||
+    message.includes("reached its timeout") ||
+    message.includes("[unavailable]") ||
+    message.includes("notfounderror") ||
+    message.includes("找不到 threadid=")
+  );
+}
+
+export function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
 
 /**
  * 将相对路径安全解析到沙箱仓库目录内，防止 `../` 路径穿越读取或修改沙箱敏感文件。

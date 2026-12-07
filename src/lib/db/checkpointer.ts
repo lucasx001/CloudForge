@@ -9,9 +9,9 @@ const globalForCheckpointer = globalThis as unknown as {
 
 /**
  * 获取全局 LangGraph Checkpointer：
- * - 配置了 DATABASE_URL / POSTGRES_URL（Neon Postgres）时，使用 PostgresSaver 并自动建表，
+ * - 配置了 DATABASE_URL（Neon Postgres）时，使用 PostgresSaver 并自动初始化检查点表，
  *   支持 Vercel Serverless 跨实例持久化多轮对话与 interrupt/resume 检查点。
- * - 未配置数据库时（本地快速调试或离线单测），平滑降级为 MemorySaver。
+ * - 未配置数据库时（本地快速调试），降级为 MemorySaver。
  */
 export async function getLangGraphCheckpointer(): Promise<BaseCheckpointSaver> {
   const desiredMode = isDatabaseConfigured() ? "postgres" : "memory";

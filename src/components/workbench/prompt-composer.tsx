@@ -1,0 +1,249 @@
+"use client";
+
+import type { ChatStatus } from "ai";
+import React, { useCallback, useMemo, useRef, useState } from "react";
+import { FileText, Slash } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
+import {
+  PromptInput,
+  PromptInputBody,
+  PromptInputButton,
+  PromptInputFooter,
+  PromptInputSubmit,
+  PromptInputTextarea,
+  PromptInputTools,
+} from "@/components/ai-elements/prompt-input";
+import { Badge } from "@/components/ui/badge";
+import { preloadTimelineRow } from "@/components/workbench/conversation-timeline";
+import { SlashCommandMenu } from "@/components/workbench/slash-command-menu";
+import {
+  type SlashCommandOption,
+  detectActiveSlashCommand,
+  filterSlashCommands,
+  getComposerPlaceholder,
+  matchSlashQuery,
+} from "@/lib/workbench/commands";
+import {
+  useWorkbenchStore,
+  useWorkbenchStoreApi,
+} from "@/stores/workbench-store-provider";
+
+export interface PromptComposerProps {
+  status: ChatStatus;
+  running: boolean;
+  onSubmit: (rawText?: string) => void;
+  onStop: () => void;
+}
+
+export const PromptComposer = React.memo(function PromptComposer({
+  status,
+  running,
+  onSubmit,
+  onStop,
+}: PromptComposerProps) {
+  const storeApi = useWorkbenchStoreApi();
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const {
+    inputText,
+    pendingInterrupt,
+    hasActiveSession,
+    isInitializingSandbox,
+    isInitError,
+    diffPanelOpen,
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      inputText: s.inputText,
+      pendingInterrupt: s.pendingInterrupt,
+      hasActiveSession: Boolean(s.threadId),
+      isInitializingSandbox:
+        s.sessionInitStatus === "initializing" ||
+        s.sessionInitStatus === "cloning",
+      isInitError: s.sessionInitStatus === "error",
+      diffPanelOpen: s.diffPanelOpen,
+    }))
+  );
+
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [selectedSlashIndex, setSelectedSlashIndex] = useState(0);
+
+  const inputDisabled =
+    running ||
+    Boolean(pendingInterrupt) ||
+    !hasActiveSession ||
+    isInitializingSandbox ||
+    isInitError;
+
+  const slashQuery =
+    slashDismissed || inputDisabled ? null : matchSlashQuery(inputText);
+
+  const filteredCommands = useMemo(
+    () => filterSlashCommands(slashQuery),
+    [slashQuery]
+  );
+
+  const activeSlashCommand = useMemo(
+    () => detectActiveSlashCommand(inputText),
+    [inputText]
+  );
+
+  const showSlashMenu = filteredCommands.length > 0;
+  const activeSlashIndex = showSlashMenu
+    ? Math.min(selectedSlashIndex, filteredCommands.length - 1)
+    : 0;
+
+  const selectSlashCommand = useCallback(
+    (option: SlashCommandOption) => {
+      storeApi.getState().setInputText(`${option.command} `);
+      setSlashDismissed(false);
+      setSelectedSlashIndex(0);
+      textareaRef.current?.focus();
+    },
+    [storeApi]
+  );
+
+  const handleTextareaChange = useCallback(
+    (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+      storeApi.getState().setInputText(e.target.value);
+      setSlashDismissed(false);
+      setSelectedSlashIndex(0);
+    },
+    [storeApi]
+  );
+
+  const handleKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      if (e.nativeEvent.isComposing || !showSlashMenu) return;
+
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setSelectedSlashIndex((prev) => (prev + 1) % filteredCommands.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSelectedSlashIndex(
+          (prev) =>
+            (prev - 1 + filteredCommands.length) % filteredCommands.length
+        );
+        return;
+      }
+      if (e.key === "Enter" || e.key === "Tab") {
+        e.preventDefault();
+        const selected = filteredCommands[activeSlashIndex];
+        if (selected) selectSlashCommand(selected);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setSlashDismissed(true);
+      }
+    },
+    [activeSlashIndex, filteredCommands, selectSlashCommand, showSlashMenu]
+  );
+
+  const handleTriggerSlash = useCallback(() => {
+    const store = storeApi.getState();
+    setSlashDismissed(false);
+    setSelectedSlashIndex(0);
+    if (!store.inputText.startsWith("/")) {
+      store.setInputText("/");
+    }
+    textareaRef.current?.focus();
+  }, [storeApi]);
+
+  const handlePromptSubmit = useCallback(
+    ({ text }: { text: string }) => {
+      if (showSlashMenu) {
+        const selected = filteredCommands[activeSlashIndex];
+        if (selected) {
+          selectSlashCommand(selected);
+          return;
+        }
+      }
+      preloadTimelineRow();
+      setSlashDismissed(false);
+      setSelectedSlashIndex(0);
+      onSubmit(text || storeApi.getState().inputText);
+    },
+    [
+      activeSlashIndex,
+      filteredCommands,
+      onSubmit,
+      selectSlashCommand,
+      showSlashMenu,
+      storeApi,
+    ]
+  );
+
+  const placeholderText = getComposerPlaceholder(pendingInterrupt, {
+    hasActiveSession,
+    isInitializingSandbox,
+  });
+
+  return (
+    <div className="relative shrink-0 border-t border-border bg-background p-3">
+      <div className={diffPanelOpen ? "w-full" : "mx-auto w-full max-w-4xl"}>
+        {showSlashMenu ? (
+          <SlashCommandMenu
+            commands={filteredCommands}
+            selectedIndex={activeSlashIndex}
+            onSelect={selectSlashCommand}
+            onHoverIndex={setSelectedSlashIndex}
+          />
+        ) : null}
+
+        <PromptInput
+          onSubmit={handlePromptSubmit}
+          className="rounded-lg border-border bg-card shadow-none"
+        >
+          <PromptInputBody>
+            <PromptInputTextarea
+              ref={textareaRef}
+              rows={2}
+              value={inputText}
+              disabled={inputDisabled}
+              onFocus={preloadTimelineRow}
+              onChange={handleTextareaChange}
+              onKeyDown={handleKeyDown}
+              placeholder={placeholderText}
+              className="min-h-14 resize-none px-3 py-2.5 text-[13px]"
+            />
+          </PromptInputBody>
+
+          <PromptInputFooter className="px-2.5 pb-2">
+            <PromptInputTools className="gap-1.5">
+              <PromptInputButton
+                tooltip="唤出内置斜杠命令（/plan）"
+                disabled={inputDisabled}
+                onClick={handleTriggerSlash}
+                className="h-7 gap-1 border border-border bg-transparent px-2 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+              >
+                <Slash className="size-3" />
+                <span>命令</span>
+              </PromptInputButton>
+
+              {activeSlashCommand === "plan" ? (
+                <Badge
+                  variant="outline"
+                  className="h-7 gap-1 rounded-md border-foreground/30 bg-secondary/60 px-2 font-mono text-[11px] font-normal text-foreground"
+                >
+                  <FileText className="size-3" />
+                  <span>Plan 模式 · 输出 implement.md 供审阅</span>
+                </Badge>
+              ) : null}
+            </PromptInputTools>
+
+            <PromptInputSubmit
+              status={status}
+              onStop={onStop}
+              disabled={!running && (!inputText.trim() || inputDisabled)}
+              variant={running ? "outline" : "default"}
+              className="h-8 px-3 shadow-none"
+            />
+          </PromptInputFooter>
+        </PromptInput>
+      </div>
+    </div>
+  );
+});

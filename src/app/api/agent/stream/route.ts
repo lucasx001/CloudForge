@@ -1,9 +1,10 @@
 import { NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { parseGitHubRepoUrl, resolveGitHubToken } from "@/lib/code-agent/github";
-import { createUnifiedAgentSseResponse } from "@/lib/code-agent/sse";
+import { parseGitHubRepoUrl } from "@/lib/code-agent/github";
+import { createUnifiedAgentUiStreamResponse } from "@/lib/code-agent/ui-stream";
 import {
   getAgentTaskById,
+  updateAgentTaskPromptIfDefault,
   updateAgentTaskStatus,
   upsertAgentTask,
 } from "@/lib/db";
@@ -14,10 +15,7 @@ import {
   destroySandboxSession,
   getSandboxProvider,
 } from "@/lib/sandbox/registry";
-import {
-  type RequestedMode,
-  inferAutoMode,
-} from "@/lib/unified-agent/graph";
+import type { SlashCommand } from "@/lib/unified-agent/graph";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -25,16 +23,22 @@ export const maxDuration = 300;
 
 interface UnifiedAgentRequestBody {
   message?: string;
-  task?: string;
-  mode?: RequestedMode;
+  slashCommand?: SlashCommand | null;
   repoUrl?: string;
   baseBranch?: string;
   model?: string;
-  githubToken?: string;
   threadId?: string;
 }
 
 export async function POST(req: Request) {
+  const auth = await getAuthenticatedUser();
+  if (!auth) {
+    return NextResponse.json(
+      { error: "请先通过 GitHub 登录并授权允许访问的仓库" },
+      { status: 401 }
+    );
+  }
+
   let body: UnifiedAgentRequestBody;
   try {
     body = (await req.json()) as UnifiedAgentRequestBody;
@@ -45,7 +49,7 @@ export async function POST(req: Request) {
     );
   }
 
-  const turnInput = (body.message ?? body.task ?? "").trim();
+  const turnInput = (body.message ?? "").trim();
   if (!turnInput) {
     return NextResponse.json({ error: "请输入消息或编码任务" }, { status: 400 });
   }
@@ -59,128 +63,124 @@ export async function POST(req: Request) {
     );
   }
 
-  const requestedMode: RequestedMode =
-    body.mode === "chat" ||
-    body.mode === "plan" ||
-    body.mode === "code" ||
-    body.mode === "auto"
-      ? body.mode
-      : "auto";
-
-  const rawRepoUrl = body.repoUrl?.trim() ?? "";
-  const predictedMode =
-    requestedMode === "auto"
-      ? inferAutoMode(turnInput, Boolean(rawRepoUrl))
-      : requestedMode;
-
-  let parsedRepo: ReturnType<typeof parseGitHubRepoUrl> | null = null;
-  if (predictedMode === "code") {
-    try {
-      parsedRepo = parseGitHubRepoUrl(rawRepoUrl);
-    } catch (err) {
-      return NextResponse.json(
-        { error: err instanceof Error ? err.message : "GitHub 仓库地址无效" },
-        { status: 400 }
-      );
-    }
-
-    try {
-      if (getSandboxProvider().name === "e2b") {
-        getE2BApiKey();
-      }
-    } catch (err) {
-      return NextResponse.json(
-        { error: err instanceof Error ? err.message : "缺少 E2B_API_KEY" },
-        { status: 500 }
-      );
-    }
-  } else if (rawRepoUrl) {
-    try {
-      parsedRepo = parseGitHubRepoUrl(rawRepoUrl);
-    } catch {
-      parsedRepo = null;
-    }
-  }
+  const slashCommand: "none" | "plan" =
+    body.slashCommand === "plan" ? "plan" : "none";
 
   const threadId = body.threadId?.trim() || crypto.randomUUID();
+  const existingTask = await getAgentTaskById(threadId);
+  if (
+    existingTask &&
+    existingTask.user_id &&
+    existingTask.user_id !== auth.user.id
+  ) {
+    return NextResponse.json({ error: "无权访问该会话" }, { status: 403 });
+  }
+
+  const rawRepoInput = existingTask
+    ? `https://github.com/${existingTask.repo_full_name}`
+    : (body.repoUrl?.trim() ?? "");
+
+  if (!rawRepoInput) {
+    return NextResponse.json(
+      { error: "请先在左侧点击「新建会话」并选择一个已授权的 GitHub 仓库" },
+      { status: 400 }
+    );
+  }
+
+  let parsedRepo: ReturnType<typeof parseGitHubRepoUrl>;
+  try {
+    parsedRepo = parseGitHubRepoUrl(rawRepoInput);
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : "GitHub 仓库地址无效" },
+      { status: 400 }
+    );
+  }
+
+  // 严格限制仅允许已通过 GitHub App 授权的仓库
+  const minted = await mintRepoScopedTokenForUser({
+    userId: auth.user.id,
+    userAccessToken: auth.userAccessToken,
+    owner: parsedRepo.owner,
+    repo: parsedRepo.repo,
+  });
+
+  if (!minted) {
+    return NextResponse.json(
+      {
+        error: `仓库 ${parsedRepo.fullName} 未获得 GitHub App 授权，请前往 GitHub 选择授权该仓库后再试`,
+      },
+      { status: 403 }
+    );
+  }
+
+  try {
+    if (getSandboxProvider().name === "e2b") {
+      getE2BApiKey();
+    }
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : "缺少 E2B_API_KEY" },
+      { status: 500 }
+    );
+  }
+
+  const effectiveBaseBranch =
+    existingTask?.base_branch?.trim() || body.baseBranch?.trim() || undefined;
   const model = resolveDeepSeekModel(body.model);
+  const displayPrompt =
+    slashCommand === "plan" ? `/plan ${turnInput}` : turnInput;
 
-  let resolvedToken: string | undefined;
-  let authMode: "github_app" | "pat" | "public" = "public";
-  const auth = await getAuthenticatedUser(req);
-
-  if (parsedRepo && predictedMode === "code") {
-    if (auth) {
-      try {
-        const minted = await mintRepoScopedTokenForUser({
-          userId: auth.user.id,
-          userAccessToken: auth.userAccessToken,
-          owner: parsedRepo.owner,
-          repo: parsedRepo.repo,
-        });
-        if (minted) {
-          resolvedToken = minted.token;
-          authMode = "github_app";
-        }
-      } catch {
-        // GitHub App 签发失败时回退 PAT 或公开库只读
-      }
-    }
-
-    if (!resolvedToken) {
-      const fallbackPat = resolveGitHubToken(body.githubToken);
-      if (fallbackPat) {
-        resolvedToken = fallbackPat;
-        authMode = "pat";
-      }
-    }
-
+  if (existingTask) {
+    await updateAgentTaskPromptIfDefault(threadId, displayPrompt);
+    await updateAgentTaskStatus({
+      id: threadId,
+      status: "running",
+    });
+  } else {
     await upsertAgentTask({
       id: threadId,
-      userId: auth?.user.id ?? null,
+      userId: auth.user.id,
       repoFullName: parsedRepo.fullName,
-      baseBranch: body.baseBranch?.trim() || null,
-      taskPrompt: turnInput,
+      baseBranch: effectiveBaseBranch ?? null,
+      taskPrompt: displayPrompt.slice(0, 120),
       status: "running",
     });
   }
 
-  return createUnifiedAgentSseResponse({
+  return createUnifiedAgentUiStreamResponse({
     req,
     threadId,
     model,
-    githubToken: resolvedToken,
-    authMode,
-    trackTaskInDb: predictedMode === "code",
+    githubToken: minted.token,
+    authMode: "github_app",
     input: {
       turnInput,
-      requestedMode,
-      ...(rawRepoUrl ? { repoUrl: rawRepoUrl } : {}),
-      ...(body.baseBranch?.trim()
-        ? { baseBranch: body.baseBranch.trim() }
-        : {}),
+      slashCommand,
+      repoUrl: parsedRepo.htmlUrl,
+      ...(effectiveBaseBranch ? { baseBranch: effectiveBaseBranch } : {}),
     },
   });
 }
 
 export async function DELETE(req: Request) {
-  const url = new URL(req.url);
-  let threadId = url.searchParams.get("threadId")?.trim();
-
-  if (!threadId) {
-    try {
-      const body = (await req.json()) as { threadId?: string };
-      threadId = body.threadId?.trim();
-    } catch {
-      // 忽略空 body
-    }
+  const auth = await getAuthenticatedUser();
+  if (!auth) {
+    return NextResponse.json({ error: "请先使用 GitHub 登录" }, { status: 401 });
   }
+
+  const url = new URL(req.url);
+  const threadId = url.searchParams.get("threadId")?.trim();
 
   if (!threadId) {
     return NextResponse.json({ error: "缺少 threadId" }, { status: 400 });
   }
 
   const task = await getAgentTaskById(threadId);
+  if (task && task.user_id && task.user_id !== auth.user.id) {
+    return NextResponse.json({ error: "无权操作该会话" }, { status: 403 });
+  }
+
   await destroySandboxSession(threadId, task?.sandbox_id);
   await updateAgentTaskStatus({ id: threadId, status: "stopped" });
   return NextResponse.json({ ok: true, threadId });

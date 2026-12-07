@@ -10,6 +10,8 @@ import {
   exchangeOAuthCodeForTokens,
   fetchGitHubUserProfile,
   getGitHubAppConfig,
+  getGitHubAppInstallUrl,
+  listUserAuthorizedRepositories,
   syncUserGitHubInstallations,
 } from "@/lib/github-app/client";
 
@@ -41,9 +43,10 @@ export async function GET(req: Request) {
   const code = url.searchParams.get("code")?.trim();
   const state = url.searchParams.get("state")?.trim();
   const setupAction = url.searchParams.get("setup_action")?.trim();
+  const installationId = url.searchParams.get("installation_id")?.trim();
 
-  // 场景 1：已登录用户从 GitHub App 安装/更新仓库授权页面回调（不带 code，仅带 installation_id & setup_action）
-  if (!code && setupAction) {
+  // 场景 1：已登录用户从 GitHub App 安装/更新仓库授权页面回调（不带 code，仅带 installation_id / setup_action）
+  if (!code && (setupAction || installationId)) {
     const auth = await getAuthenticatedUser();
     if (auth) {
       try {
@@ -51,9 +54,9 @@ export async function GET(req: Request) {
       } catch {
         // 同步失败时仍返回首页，用户可点击刷新
       }
-      return NextResponse.redirect(
-        new URL("/?github_installed=1", config.appUrl)
-      );
+      const query =
+        setupAction === "request" ? "github_requested=1" : "github_installed=1";
+      return NextResponse.redirect(new URL(`/?${query}`, config.appUrl));
     }
     // 未登录时直接引导走一次 OAuth 登录
     return NextResponse.redirect(
@@ -114,11 +117,48 @@ export async function GET(req: Request) {
       tokenExpiresAt: tokens.expiresAt,
     });
 
-    await syncUserGitHubInstallations(userRow.id, tokens.accessToken);
+    let authorizedRepoCount = 0;
+    let installationCount = 0;
+    try {
+      const synced = await listUserAuthorizedRepositories(
+        userRow.id,
+        tokens.accessToken
+      );
+      installationCount = synced.installations.length;
+      authorizedRepoCount = synced.repositories.length;
+    } catch {
+      const installations = await syncUserGitHubInstallations(
+        userRow.id,
+        tokens.accessToken
+      ).catch(() => []);
+      installationCount = installations.length;
+    }
 
     const { sessionId, expiresAt } = await createSessionRecord(userRow.id);
+    const installUrl = getGitHubAppInstallUrl(config.appSlug);
+
+    // 参考 Codex / Antigravity 云端仓库授权流程：
+    // 登录完成后若尚未安装 GitHub App 或未授权任何仓库，直接无缝跳转到 GitHub 仓库授权选择页（同时写入会话 Cookie）
+    if (
+      !setupAction &&
+      installUrl &&
+      (installationCount === 0 || authorizedRepoCount === 0)
+    ) {
+      const res = NextResponse.redirect(installUrl);
+      res.cookies.set(SESSION_COOKIE_NAME, sessionId, {
+        httpOnly: true,
+        sameSite: "lax",
+        secure: config.appUrl.startsWith("https://"),
+        path: "/",
+        expires: new Date(expiresAt),
+      });
+      return res;
+    }
+
     const targetUrl = new URL(returnTo, config.appUrl);
-    if (setupAction) {
+    if (setupAction === "request") {
+      targetUrl.searchParams.set("github_requested", "1");
+    } else if (setupAction) {
       targetUrl.searchParams.set("github_installed", "1");
     }
 

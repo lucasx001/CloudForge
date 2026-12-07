@@ -1,203 +1,203 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import dynamic from "next/dynamic";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Check,
+  Columns2,
+  Copy,
+  FileDiff as FileDiffIcon,
+  Rows3,
+  WrapText,
+} from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import type {
+  DiffOverflowMode,
+  DiffViewStyle,
+} from "@/components/workbench/pierre-diff-list";
 import type { ChangedFileEntry } from "@/lib/sandbox/types";
+import { cn } from "@/lib/utils";
 
-interface ParsedFileDiff {
-  filePath: string;
-  lines: string[];
-  additions: number;
-  deletions: number;
-}
+const DIFF_LOADING_SKELETON = (
+  <div className="rounded-lg border border-border bg-secondary/40 p-4 text-xs text-muted-foreground">
+    正在加载 Diff 视图...
+  </div>
+);
 
-function splitDiffByFile(diffText: string): ParsedFileDiff[] {
-  if (!diffText.trim()) return [];
-  const rawSections = diffText.split(/(?=^diff --git )/m).filter((s) => s.trim());
+// 按需懒加载 @pierre/diffs（含 Shiki 语法高亮与词级 Diff），避免空态首屏打包开销（bundle-dynamic-imports）
+const PierreDiffList = dynamic(
+  () =>
+    import("@/components/workbench/pierre-diff-list").then(
+      (m) => m.PierreDiffList
+    ),
+  {
+    ssr: false,
+    loading: () => DIFF_LOADING_SKELETON,
+  }
+);
 
-  return rawSections.map((section) => {
-    const lines = section.replace(/\r\n/g, "\n").split("\n");
-    const headerMatch = /^diff --git a\/(.+?) b\/(.+)$/.exec(lines[0] ?? "");
-    const filePath = headerMatch?.[2] ?? "changes.patch";
+const EMPTY_DIFF_STATE = (
+  <div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border p-8 text-center text-xs text-muted-foreground">
+    <FileDiffIcon className="size-5 opacity-50" />
+    <span>暂无代码变更。云端沙箱中的修改会实时汇总到这里。</span>
+  </div>
+);
 
-    let additions = 0;
-    let deletions = 0;
-    for (const line of lines) {
-      if (line.startsWith("+") && !line.startsWith("+++")) additions += 1;
-      else if (line.startsWith("-") && !line.startsWith("---")) deletions += 1;
-    }
-
-    return {
-      filePath,
-      lines,
-      additions,
-      deletions,
-    };
-  });
-}
-
-interface DiffViewerProps {
+export interface DiffViewerProps {
   changedFiles: ChangedFileEntry[];
   diff: string;
+  defaultDiffStyle?: DiffViewStyle;
+  defaultOverflow?: DiffOverflowMode;
 }
 
 export const DiffViewer = React.memo(function DiffViewer({
   changedFiles,
   diff,
+  defaultDiffStyle = "unified",
+  defaultOverflow = "scroll",
 }: DiffViewerProps) {
+  const [diffStyle, setDiffStyle] = useState<DiffViewStyle>(defaultDiffStyle);
+  const [overflow, setOverflow] = useState<DiffOverflowMode>(defaultOverflow);
   const [copied, setCopied] = useState(false);
-  const fileDiffs = useMemo(() => splitDiffByFile(diff), [diff]);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  async function handleCopyPatch() {
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyPatch = useCallback(async () => {
     if (!diff) return;
     try {
       await navigator.clipboard.writeText(diff);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1800);
     } catch {
       // 忽略剪贴板异常
     }
-  }
+  }, [diff]);
 
-  if (changedFiles.length === 0 && !diff.trim()) {
-    return (
-      <div
-        style={{
-          padding: 20,
-          textAlign: "center",
-          fontSize: 13,
-          color: "var(--muted)",
-          border: "1px dashed var(--border)",
-          borderRadius: 10,
-        }}
-      >
-        暂无代码变更。任务启动后，云端沙箱中的修改会实时汇总到这里。
-      </div>
-    );
+  const hasDiffContent = Boolean(diff.trim());
+
+  if (changedFiles.length === 0 && !hasDiffContent) {
+    return EMPTY_DIFF_STATE;
   }
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          flexWrap: "wrap",
-        }}
-      >
-        <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text)" }}>
-          变更文件（{changedFiles.length || fileDiffs.length}）
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-xs font-medium text-foreground">
+          {changedFiles.length > 0
+            ? `变更文件（${changedFiles.length}）`
+            : "代码变更 Diff"}
         </div>
-        {diff ? (
-          <button
-            type="button"
-            className="md-code-copy"
-            onClick={() => void handleCopyPatch()}
-          >
-            {copied ? "✓ 已复制 Patch" : "复制完整 Diff"}
-          </button>
+
+        {hasDiffContent ? (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div
+              role="group"
+              aria-label="Diff 布局模式"
+              className="inline-flex overflow-hidden rounded-md border border-border bg-secondary/50 p-0.5"
+            >
+              <button
+                type="button"
+                onClick={() => setDiffStyle("unified")}
+                className={cn(
+                  "inline-flex h-5 cursor-pointer items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors",
+                  diffStyle === "unified"
+                    ? "bg-primary text-primary-foreground"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                <Rows3 className="size-3" />
+                Unified
+              </button>
+              <button
+                type="button"
+                onClick={() => setDiffStyle("split")}
+                className={cn(
+                  "inline-flex h-5 cursor-pointer items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors",
+                  diffStyle === "split"
+                    ? "bg-primary text-primary-foreground"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                <Columns2 className="size-3" />
+                Split
+              </button>
+            </div>
+
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              onClick={() =>
+                setOverflow((prev) => (prev === "scroll" ? "wrap" : "scroll"))
+              }
+              className={cn(
+                "h-6 border-border bg-transparent px-2 text-[11px] shadow-none hover:bg-accent hover:text-foreground",
+                overflow === "wrap"
+                  ? "border-foreground/50 text-foreground"
+                  : "text-muted-foreground"
+              )}
+              title="切换自动换行"
+            >
+              <WrapText className="size-3" />
+              换行
+            </Button>
+
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              onClick={() => void handleCopyPatch()}
+              className="h-6 border-border bg-transparent px-2.5 text-[11px] text-muted-foreground shadow-none hover:bg-accent hover:text-foreground"
+            >
+              {copied ? (
+                <>
+                  <Check className="size-3 text-foreground" />
+                  已复制
+                </>
+              ) : (
+                <>
+                  <Copy className="size-3" />
+                  复制 Diff
+                </>
+              )}
+            </Button>
+          </div>
         ) : null}
       </div>
 
       {changedFiles.length > 0 ? (
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-          {changedFiles.map((file) => {
-            const isAdded = file.status.includes("?") || file.status.includes("A");
-            const isDeleted = file.status.includes("D");
-            const badgeColor = isAdded
-              ? "#34d399"
-              : isDeleted
-                ? "#f87171"
-                : "#fbbf24";
-            return (
-              <span
-                key={`${file.status}-${file.path}`}
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 6,
-                  fontSize: 12,
-                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-                  background: "var(--panel-subtle)",
-                  border: "1px solid var(--border)",
-                  borderRadius: 6,
-                  padding: "3px 8px",
-                  color: "#e2e8f0",
-                }}
-              >
-                <span style={{ color: badgeColor, fontWeight: 700 }}>
-                  {file.status}
-                </span>
-                <span>{file.path}</span>
+        <div className="flex flex-wrap gap-1.5">
+          {changedFiles.map((file) => (
+            <Badge
+              key={`${file.status}-${file.path}`}
+              variant="outline"
+              className="gap-1.5 rounded-md border-border bg-secondary/50 px-2 py-0.5 font-mono text-[11px] font-normal text-foreground"
+            >
+              <span className="font-semibold text-muted-foreground">
+                {file.status}
               </span>
-            );
-          })}
+              <span>{file.path}</span>
+            </Badge>
+          ))}
         </div>
       ) : null}
 
-      {fileDiffs.length > 0 ? (
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          {fileDiffs.map((file) => (
-            <details
-              key={file.filePath}
-              open
-              style={{
-                border: "1px solid var(--border)",
-                borderRadius: 10,
-                background: "#0d1117",
-                overflow: "hidden",
-              }}
-            >
-              <summary
-                style={{
-                  cursor: "pointer",
-                  padding: "8px 12px",
-                  background: "var(--panel-subtle)",
-                  borderBottom: "1px solid var(--border)",
-                  fontSize: 12,
-                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
-                  userSelect: "none",
-                }}
-              >
-                <span style={{ color: "#f8fafc", fontWeight: 600 }}>
-                  {file.filePath}
-                </span>
-                <span style={{ display: "flex", gap: 8 }}>
-                  <span style={{ color: "#34d399" }}>+{file.additions}</span>
-                  <span style={{ color: "#f87171" }}>-{file.deletions}</span>
-                </span>
-              </summary>
-
-              <div className="diff-code-scroll">
-                {file.lines.map((line, idx) => {
-                  let lineClass = "diff-line";
-                  if (line.startsWith("+++") || line.startsWith("---")) {
-                    lineClass = "diff-line diff-line-meta";
-                  } else if (line.startsWith("+")) {
-                    lineClass = "diff-line diff-line-add";
-                  } else if (line.startsWith("-")) {
-                    lineClass = "diff-line diff-line-del";
-                  } else if (line.startsWith("@@")) {
-                    lineClass = "diff-line diff-line-hunk";
-                  } else if (line.startsWith("diff --git")) {
-                    lineClass = "diff-line diff-line-meta";
-                  }
-
-                  return (
-                    <div key={idx} className={lineClass}>
-                      {line || " "}
-                    </div>
-                  );
-                })}
-              </div>
-            </details>
-          ))}
-        </div>
+      {hasDiffContent ? (
+        <PierreDiffList diff={diff} diffStyle={diffStyle} overflow={overflow} />
       ) : null}
     </div>
   );

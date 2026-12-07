@@ -1,4 +1,8 @@
-import { type SandboxSession, redactSecrets } from "@/lib/sandbox/types";
+import {
+  type SandboxSession,
+  redactSecrets,
+  shellQuote,
+} from "@/lib/sandbox/types";
 
 export interface ParsedGitHubRepo {
   owner: string;
@@ -9,10 +13,6 @@ export interface ParsedGitHubRepo {
 }
 
 const GITHUB_NAME_REGEX = /^[A-Za-z0-9_.-]+$/;
-
-export function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
-}
 
 /**
  * 校验并标准化 GitHub 仓库地址。
@@ -63,11 +63,6 @@ export function parseGitHubRepoUrl(rawInput: string): ParsedGitHubRepo {
     cloneUrl: `https://github.com/${owner}/${repo}.git`,
     htmlUrl: `https://github.com/${owner}/${repo}`,
   };
-}
-
-export function resolveGitHubToken(requestToken?: string): string | undefined {
-  const candidate = requestToken?.trim() || process.env.GITHUB_TOKEN?.trim();
-  return candidate || undefined;
 }
 
 export function buildAuthenticatedCloneUrl(
@@ -173,7 +168,7 @@ export async function pushBranchAndCreatePr(params: {
 
   if (!token) {
     throw new Error(
-      "未配置 GITHUB_TOKEN，无法推送分支与创建 PR。请在 .env.local 配置 GITHUB_TOKEN（或在页面高级设置中临时填入 Fine-grained PAT）。"
+      "当前仓库未获得 GitHub App 写权限授权，无法推送分支与创建 PR。请先使用 GitHub 登录并将 CloudForge GitHub App 安装授权到该仓库。"
     );
   }
 

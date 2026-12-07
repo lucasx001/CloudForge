@@ -1,0 +1,584 @@
+import { createStore } from "zustand/vanilla";
+import { DEFAULT_MODEL_LABEL } from "@/lib/chat/types";
+import type { AuthorizedRepository } from "@/lib/github-app/client";
+import type {
+  AuthMeResponse,
+  SessionInitStatus,
+  SessionItem,
+  WorkbenchState,
+  WorkbenchStore,
+} from "@/stores/types";
+
+const INITIAL_BANNER =
+  "请先在左侧点击「新建会话」，选择一个已授权的 GitHub 仓库并初始化 E2B 沙箱";
+
+function inferInitStatusFromTaskStatus(status: string): SessionInitStatus {
+  if (status === "initializing") return "initializing";
+  if (status === "cloning") return "cloning";
+  if (status === "failed") return "error";
+  return "ready";
+}
+
+function sortSessionsByUpdatedAt(list: SessionItem[]): SessionItem[] {
+  return [...list].sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export const defaultWorkbenchState: WorkbenchState = {
+  // 1. Auth & GitHub App
+  authState: null,
+  authLoaded: false,
+  authNotice: null,
+  toasts: [],
+  showSetupGuide: false,
+  authorizedRepos: [],
+  loadingRepos: false,
+
+  // 2. Sessions & Shell UI
+  sessions: [],
+  loadingSessions: false,
+  loadingSessionDetail: false,
+  deletingSessionIds: {},
+  newSessionDialogOpen: false,
+  diffPanelOpen: false,
+  sidebarOpen: false,
+  previewPlanDoc: null,
+
+  // 3. Composer & Active Session Config
+  activeRepoFullName: null,
+  activeBaseBranch: null,
+  activeModel: DEFAULT_MODEL_LABEL,
+  inputText: "",
+  localHint: null,
+  copiedKey: null,
+
+  // 4. Active Session & Streaming Telemetry
+  threadId: null,
+  authMode: null,
+  sandboxMeta: null,
+  sessionInitStatus: "idle",
+  sessionInitMessage: "",
+  phaseBanner: INITIAL_BANNER,
+  activeTurnMode: null,
+  lastRequestType: "stream",
+  lastResumeAction: null,
+  lastTurnMode: null,
+  hadInterruptInTurn: false,
+
+  // 5. HITL Interrupts
+  changedFiles: [],
+  diffText: "",
+  pendingInterrupt: null,
+  prTitle: "",
+  reviseFeedback: "",
+};
+
+export function createWorkbenchStore(
+  initState: Partial<WorkbenchState> = {}
+) {
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  const toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  return createStore<WorkbenchStore>()((set, get) => ({
+    ...defaultWorkbenchState,
+    ...initState,
+
+    // --- Auth & GitHub async actions ---
+    loadAuthorizedRepos: async () => {
+      set({ loadingRepos: true });
+      try {
+        const res = await fetch("/api/github/repos");
+        if (!res.ok) return [];
+        const data = (await res.json()) as {
+          repositories?: AuthorizedRepository[];
+        };
+        const repos = data.repositories ?? [];
+        set({ authorizedRepos: repos });
+        return repos;
+      } catch {
+        return [];
+      } finally {
+        set({ loadingRepos: false });
+      }
+    },
+
+    loadSessions: async () => {
+      set({ loadingSessions: true });
+      try {
+        const res = await fetch("/api/agent/sessions");
+        if (!res.ok) return [];
+        const data = (await res.json()) as { sessions?: SessionItem[] };
+        const serverSessions = data.sessions ?? [];
+        set((state) => {
+          const serverIds = new Set(serverSessions.map((s) => s.id));
+          const pendingLocal = state.sessions.filter(
+            (s) =>
+              !serverIds.has(s.id) &&
+              (s.status === "initializing" || s.status === "cloning")
+          );
+          return {
+            sessions: sortSessionsByUpdatedAt([
+              ...pendingLocal,
+              ...serverSessions,
+            ]),
+          };
+        });
+        return serverSessions;
+      } catch {
+        return [];
+      } finally {
+        set({ loadingSessions: false });
+      }
+    },
+
+    loadAuthState: async (opts) => {
+      try {
+        const res = await fetch("/api/auth/me");
+        if (!res.ok) return;
+        const data = (await res.json()) as AuthMeResponse;
+        set({ authState: data, authLoaded: true });
+
+        if (data.user) {
+          const [repos] = await Promise.all([
+            get().loadAuthorizedRepos(),
+            get().loadSessions(),
+          ]);
+          if (
+            opts?.autoOpenNewSession &&
+            repos.length > 0 &&
+            !get().threadId
+          ) {
+            set({ newSessionDialogOpen: true });
+          }
+        } else {
+          set({
+            authorizedRepos: [],
+            sessions: [],
+          });
+        }
+      } catch {
+        set({ authLoaded: true });
+      }
+    },
+
+    logout: async () => {
+      await fetch("/api/auth/logout", { method: "POST" });
+      set({
+        authNotice: null,
+        authorizedRepos: [],
+        sessions: [],
+        threadId: null,
+        activeRepoFullName: null,
+        activeBaseBranch: null,
+        sandboxMeta: null,
+        sessionInitStatus: "idle",
+        sessionInitMessage: "",
+        changedFiles: [],
+        diffText: "",
+        pendingInterrupt: null,
+        diffPanelOpen: false,
+        previewPlanDoc: null,
+        phaseBanner: INITIAL_BANNER,
+      });
+      await get().loadAuthState();
+    },
+
+    setAuthNotice: (authNotice) => set({ authNotice }),
+
+    pushToast: ({ kind, text, durationMs = 3600 }) => {
+      const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      set((state) => ({
+        toasts: [...state.toasts.slice(-3), { id, kind, text }],
+      }));
+      if (durationMs > 0) {
+        const timer = setTimeout(() => {
+          toastTimers.delete(id);
+          get().dismissToast(id);
+        }, durationMs);
+        toastTimers.set(id, timer);
+      }
+      return id;
+    },
+
+    dismissToast: (id) => {
+      const timer = toastTimers.get(id);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        toastTimers.delete(id);
+      }
+      set((state) => ({
+        toasts: state.toasts.filter((t) => t.id !== id),
+      }));
+    },
+
+    toggleSetupGuide: () =>
+      set((state) => ({ showSetupGuide: !state.showSetupGuide })),
+
+    // --- Shell & Dialog controls ---
+    setNewSessionDialogOpen: (newSessionDialogOpen) =>
+      set({ newSessionDialogOpen }),
+    setDiffPanelOpen: (diffPanelOpen) => set({ diffPanelOpen }),
+    setSidebarOpen: (sidebarOpen) => set({ sidebarOpen }),
+    openPlanDocPreview: (previewPlanDoc) => set({ previewPlanDoc }),
+    closePlanDocPreview: () => set({ previewPlanDoc: null }),
+    setLoadingSessionDetail: (loadingSessionDetail) =>
+      set({ loadingSessionDetail }),
+    setDeletingSession: (id, deleting) =>
+      set((state) => {
+        const next = { ...state.deletingSessionIds };
+        if (deleting) {
+          next[id] = true;
+        } else {
+          delete next[id];
+        }
+        return { deletingSessionIds: next };
+      }),
+
+    // --- Session list & active session mutations ---
+    upsertLocalSession: (session) =>
+      set((state) => {
+        const filtered = state.sessions.filter((s) => s.id !== session.id);
+        return {
+          sessions: sortSessionsByUpdatedAt([session, ...filtered]),
+        };
+      }),
+
+    patchLocalSession: (id, patch) =>
+      set((state) => ({
+        sessions: sortSessionsByUpdatedAt(
+          state.sessions.map((s) => (s.id === id ? { ...s, ...patch } : s))
+        ),
+      })),
+
+    removeLocalSession: (id) =>
+      set((state) => ({
+        sessions: state.sessions.filter((s) => s.id !== id),
+      })),
+
+    activateNewSession: (session, message) =>
+      set((state) => {
+        const filtered = state.sessions.filter((s) => s.id !== session.id);
+        return {
+          sessions: sortSessionsByUpdatedAt([session, ...filtered]),
+          threadId: session.id,
+          activeRepoFullName: session.repoFullName,
+          activeBaseBranch: session.baseBranch,
+          authMode: "github_app",
+          sandboxMeta: null,
+          sessionInitStatus: "initializing",
+          sessionInitMessage: message,
+          phaseBanner: message,
+          activeTurnMode: null,
+          lastRequestType: "stream",
+          lastResumeAction: null,
+          lastTurnMode: null,
+          hadInterruptInTurn: false,
+          changedFiles: [],
+          diffText: "",
+          pendingInterrupt: null,
+          diffPanelOpen: false,
+          previewPlanDoc: null,
+          localHint: null,
+          inputText: "",
+          prTitle: "",
+          reviseFeedback: "",
+          sidebarOpen: false,
+        };
+      }),
+
+    hydrateActiveSession: ({
+      session,
+      sandboxMeta,
+      changedFiles,
+      diffText,
+      pendingInterrupt,
+    }) => {
+      const initStatus = inferInitStatusFromTaskStatus(session.status);
+      const isPublishInterrupt = pendingInterrupt?.kind === "publish_pr";
+      const hasDiff =
+        isPublishInterrupt ||
+        changedFiles.length > 0 ||
+        Boolean(diffText.trim());
+
+      const banner =
+        pendingInterrupt?.kind === "clarification"
+          ? "Agent 提出了需要确认的问题，请在下方选择选项或补充说明后继续"
+          : pendingInterrupt?.kind === "plan_review"
+            ? "implement.md 规划文档已就绪：请审阅后选择确认实施、修改规划或暂不实施"
+            : isPublishInterrupt
+              ? "云端改动已就绪：请在右侧审阅 Diff，可创建 PR、继续修改或销毁沙箱"
+              : initStatus === "initializing" || initStatus === "cloning"
+                ? `正在为 ${session.repoFullName} 初始化 E2B 云端沙箱...`
+                : initStatus === "error"
+                  ? `${session.repoFullName} 沙箱初始化失败，请删除后重新创建会话`
+                  : sandboxMeta
+                    ? `E2B 沙箱已就绪（${session.repoFullName} · ${sandboxMeta.workBranch}）`
+                    : `已切换至会话 ${session.repoFullName}`;
+
+      set({
+        threadId: session.id,
+        activeRepoFullName: session.repoFullName,
+        activeBaseBranch: session.baseBranch,
+        authMode: "github_app",
+        sandboxMeta,
+        sessionInitStatus: initStatus,
+        sessionInitMessage: banner,
+        phaseBanner: banner,
+        activeTurnMode: null,
+        hadInterruptInTurn: Boolean(pendingInterrupt),
+        changedFiles,
+        diffText,
+        pendingInterrupt,
+        diffPanelOpen: hasDiff,
+        previewPlanDoc: null,
+        localHint: null,
+        prTitle: isPublishInterrupt
+          ? `[CloudForge] ${(session.taskPrompt || "Update").slice(0, 60)}`
+          : "",
+        reviseFeedback: "",
+        sidebarOpen: false,
+      });
+    },
+
+    setSessionInitState: (sessionInitStatus, sessionInitMessage) =>
+      set({
+        sessionInitStatus,
+        sessionInitMessage,
+        phaseBanner: sessionInitMessage,
+      }),
+
+    clearActiveSession: () =>
+      set({
+        threadId: null,
+        activeRepoFullName: null,
+        activeBaseBranch: null,
+        authMode: null,
+        sandboxMeta: null,
+        sessionInitStatus: "idle",
+        sessionInitMessage: "",
+        phaseBanner: INITIAL_BANNER,
+        activeTurnMode: null,
+        lastRequestType: "stream",
+        lastResumeAction: null,
+        lastTurnMode: null,
+        hadInterruptInTurn: false,
+        changedFiles: [],
+        diffText: "",
+        pendingInterrupt: null,
+        diffPanelOpen: false,
+        previewPlanDoc: null,
+        localHint: null,
+        inputText: "",
+        prTitle: "",
+        reviseFeedback: "",
+      }),
+
+    // --- Composer actions ---
+    setInputText: (inputText) => set({ inputText }),
+    setLocalHint: (localHint) => set({ localHint }),
+
+    markCopied: (key, durationMs = 1800) => {
+      if (copyTimer !== null) {
+        clearTimeout(copyTimer);
+      }
+      set({ copiedKey: key });
+      copyTimer = setTimeout(() => {
+        copyTimer = null;
+        if (get().copiedKey === key) {
+          set({ copiedKey: null });
+        }
+      }, durationMs);
+    },
+
+    // --- Streaming lifecycle ---
+    prepareStreamTurn: (slashCommand, content) =>
+      set((state) => {
+        const activeId = state.threadId;
+        const displayPrompt =
+          slashCommand === "plan" ? `/plan ${content}` : content;
+        const nextSessions = activeId
+          ? sortSessionsByUpdatedAt(
+              state.sessions.map((s) =>
+                s.id === activeId
+                  ? {
+                      ...s,
+                      taskPrompt:
+                        !s.taskPrompt || s.taskPrompt === "新会话"
+                          ? displayPrompt.slice(0, 120)
+                          : s.taskPrompt,
+                      status: "running",
+                      updatedAt: Date.now(),
+                    }
+                  : s
+              )
+            )
+          : state.sessions;
+
+        return {
+          sessions: nextSessions,
+          localHint: null,
+          inputText: "",
+          prTitle: `[CloudForge] ${content.slice(0, 60)}`,
+          lastRequestType: "stream",
+          lastResumeAction: null,
+          lastTurnMode: slashCommand === "plan" ? "plan" : "agent",
+          hadInterruptInTurn: false,
+        };
+      }),
+
+    prepareResumeTurn: (action) =>
+      set((state) => {
+        const nextMode =
+          action === "revise_plan"
+            ? "plan"
+            : action === "approve_plan"
+              ? "agent"
+              : state.lastTurnMode ?? "agent";
+        const banner =
+          action === "answer_clarification"
+            ? "已提交你的选择，Agent 正在根据反馈继续执行..."
+            : action === "approve_plan"
+              ? "已批准 implement.md，Agent 正在按规划开始实施代码..."
+              : action === "revise_plan"
+                ? "已提交修改意见，Agent 正在更新 implement.md..."
+                : action === "cancel_plan"
+                  ? "正在保留规划文档并结束本轮..."
+                  : action === "approve_pr"
+                    ? "正在推送分支并创建 Pull Request..."
+                    : action === "revise"
+                      ? "已提交修改意见，Agent 正在继续调整代码..."
+                      : "正在释放云端沙箱资源...";
+
+        return {
+          localHint: null,
+          pendingInterrupt: null,
+          reviseFeedback: action === "revise" ? "" : state.reviseFeedback,
+          lastRequestType: "resume",
+          lastResumeAction: action,
+          lastTurnMode: nextMode,
+          activeTurnMode: nextMode,
+          hadInterruptInTurn: false,
+          phaseBanner: banner,
+        };
+      }),
+
+    applyMeta: ({ threadId, model, authMode }) =>
+      set({ threadId, activeModel: model, authMode }),
+
+    applyTurnMode: (mode) => {
+      const model = get().activeModel;
+      const banner =
+        mode === "plan"
+          ? `Plan 模式：正在探索代码库并规划 implement.md（${model}）...`
+          : `Agent 正在自主分析与执行（${model}）...`;
+      set({
+        activeTurnMode: mode,
+        lastTurnMode: mode,
+        phaseBanner: banner,
+      });
+    },
+
+    setSandboxMeta: (sandboxMeta) => set({ sandboxMeta }),
+    setPhaseBanner: (phaseBanner) => set({ phaseBanner }),
+    setActiveTurnMode: (activeTurnMode) => set({ activeTurnMode }),
+
+    applyDiff: (changedFiles, diffText) =>
+      set({
+        changedFiles,
+        diffText,
+        diffPanelOpen:
+          changedFiles.length > 0 || Boolean(diffText.trim()),
+      }),
+
+    applyInterrupt: (payload) => {
+      if (payload.kind === "clarification") {
+        set({
+          hadInterruptInTurn: true,
+          pendingInterrupt: payload,
+          phaseBanner:
+            "Agent 提出了需要确认的问题，请选择 A/B/C 选项或补充说明后继续",
+        });
+        return;
+      }
+
+      if (payload.kind === "plan_review") {
+        set({
+          hadInterruptInTurn: true,
+          pendingInterrupt: payload,
+          phaseBanner:
+            "implement.md 已生成：请审阅方案后点击「确认并开始实施」或提出修改意见",
+        });
+        return;
+      }
+
+      set({
+        hadInterruptInTurn: true,
+        pendingInterrupt: payload,
+        changedFiles: payload.changedFiles ?? [],
+        diffText: payload.diff ?? "",
+        diffPanelOpen: true,
+        phaseBanner:
+          "云端改动已就绪：请在右侧审阅 Diff，可创建 PR、继续修改或销毁沙箱",
+      });
+    },
+
+    finishTurn: ({ isAbort, isError }) => {
+      const {
+        hadInterruptInTurn,
+        lastRequestType,
+        lastResumeAction,
+        lastTurnMode,
+      } = get();
+
+      if (isAbort || isError) {
+        set({ activeTurnMode: null });
+        return;
+      }
+
+      if (hadInterruptInTurn) {
+        set({ activeTurnMode: null });
+        return;
+      }
+
+      if (
+        lastRequestType === "resume" &&
+        (lastResumeAction === "approve_pr" || lastResumeAction === "finish")
+      ) {
+        set({
+          activeTurnMode: null,
+          pendingInterrupt: null,
+          sandboxMeta: null,
+          phaseBanner: "云端交付流程已结束并释放沙箱，可继续在当前会话提问或开启新改动",
+        });
+        return;
+      }
+
+      if (lastResumeAction === "cancel_plan" || lastTurnMode === "plan") {
+        set({
+          activeTurnMode: null,
+          pendingInterrupt: null,
+          phaseBanner:
+            "implement.md 规划已保留在当前会话中，随时可继续讨论或要求按方案实施",
+        });
+        return;
+      }
+
+      set({
+        activeTurnMode: null,
+        pendingInterrupt: null,
+        phaseBanner: "已完成，可继续提问、输入 /plan 规划或直接要求改代码",
+      });
+    },
+
+    handleStopCleanup: () =>
+      set({
+        activeTurnMode: null,
+        phaseBanner: "已手动停止生成（当前会话的 E2B 沙箱保持运行）",
+      }),
+
+    // --- HITL form inputs ---
+    setPrTitle: (prTitle) => set({ prTitle }),
+    setReviseFeedback: (reviseFeedback) => set({ reviseFeedback }),
+  }));
+}
+
+export type WorkbenchStoreApi = ReturnType<typeof createWorkbenchStore>;

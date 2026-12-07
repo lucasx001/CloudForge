@@ -1,8 +1,10 @@
 import { E2BSandboxProvider } from "@/lib/sandbox/e2b-provider";
-import type {
-  CreateSandboxOptions,
-  SandboxProvider,
-  SandboxSession,
+import {
+  type CreateSandboxOptions,
+  type SandboxProvider,
+  type SandboxSession,
+  isSandboxNotFoundError,
+  resolveSandboxTimeoutMs,
 } from "@/lib/sandbox/types";
 
 interface ManagedSession {
@@ -10,7 +12,9 @@ interface ManagedSession {
   cleanupTimer: ReturnType<typeof setTimeout>;
 }
 
-const SESSION_IDLE_TTL_MS = 14 * 60 * 1000;
+function resolveSessionIdleTtlMs(): number {
+  return Math.max(4 * 60 * 1000, resolveSandboxTimeoutMs() - 2 * 60 * 1000);
+}
 
 const globalForSandbox = globalThis as unknown as {
   __codeAgentProvider?: SandboxProvider;
@@ -31,13 +35,6 @@ export function getSandboxProvider(): SandboxProvider {
   return globalForSandbox.__codeAgentProvider;
 }
 
-/**
- * 供自动化测试或未来切换 Daytona / Docker Provider 使用。
- */
-export function setSandboxProvider(provider: SandboxProvider): void {
-  globalForSandbox.__codeAgentProvider = provider;
-}
-
 function registerSession(threadId: string, session: SandboxSession): void {
   const map = getSessionsMap();
   const existing = map.get(threadId);
@@ -47,9 +44,20 @@ function registerSession(threadId: string, session: SandboxSession): void {
 
   const cleanupTimer = setTimeout(() => {
     void destroySandboxSession(threadId);
-  }, SESSION_IDLE_TTL_MS);
+  }, resolveSessionIdleTtlMs());
 
   map.set(threadId, { session, cleanupTimer });
+}
+
+/**
+ * 仅从当前进程内存缓存中移除已失效的沙箱句柄（不重复触发远端 kill）。
+ */
+export function evictSandboxSession(threadId: string): void {
+  const map = getSessionsMap();
+  const entry = map.get(threadId);
+  if (!entry) return;
+  clearTimeout(entry.cleanupTimer);
+  map.delete(threadId);
 }
 
 export async function createSandboxSession(
@@ -71,12 +79,28 @@ export async function createSandboxSession(
 
 export async function getOrConnectSandboxSession(
   threadId: string,
-  sandboxId?: string
+  sandboxId?: string,
+  opts?: { forceKeepAlive?: boolean }
 ): Promise<SandboxSession> {
   const existing = getSessionsMap().get(threadId);
-  if (existing) {
-    registerSession(threadId, existing.session);
-    return existing.session;
+  if (existing && (!sandboxId || existing.session.id === sandboxId)) {
+    try {
+      // 顺延远端 E2B 沙箱超时（内部节流，默认每 2 分钟最多续期一次），同时探测沙箱是否仍存活
+      await existing.session.keepAlive(undefined, {
+        force: opts?.forceKeepAlive,
+      });
+      registerSession(threadId, existing.session);
+      return existing.session;
+    } catch (err) {
+      if (isSandboxNotFoundError(err)) {
+        evictSandboxSession(threadId);
+      }
+      throw err;
+    }
+  }
+
+  if (existing && sandboxId && existing.session.id !== sandboxId) {
+    evictSandboxSession(threadId);
   }
 
   if (!sandboxId) {
@@ -92,7 +116,7 @@ export async function getOrConnectSandboxSession(
 
 export async function destroySandboxSession(
   threadId: string,
-  fallbackSandboxId?: string | null
+  persistedSandboxId?: string | null
 ): Promise<void> {
   const map = getSessionsMap();
   const entry = map.get(threadId);
@@ -104,10 +128,10 @@ export async function destroySandboxSession(
   }
 
   // Serverless 跨实例销毁：若当前实例内存里没有，但 DB 中记录了 sandboxId，则远程重连并销毁
-  if (fallbackSandboxId) {
+  if (persistedSandboxId) {
     try {
       const provider = getSandboxProvider();
-      const remote = await provider.connect(fallbackSandboxId);
+      const remote = await provider.connect(persistedSandboxId);
       await remote.kill();
     } catch {
       // 沙箱可能已超时自动销毁

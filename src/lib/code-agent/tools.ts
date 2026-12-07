@@ -1,13 +1,93 @@
 import { tool } from "@langchain/core/tools";
 import { z } from "zod";
-import { shellQuote } from "@/lib/code-agent/github";
 import {
   type SandboxSession,
   resolveRepoPath,
+  shellQuote,
   truncateOutput,
 } from "@/lib/sandbox/types";
 
-export function createSandboxTools(session: SandboxSession) {
+export const ClarificationOptionSchema = z.object({
+  key: z
+    .string()
+    .min(1)
+    .max(4)
+    .describe("选项标识，按顺序使用 A、B、C、D 等大写字母"),
+  label: z.string().min(1).describe("简洁明确的选项标题"),
+  description: z
+    .string()
+    .optional()
+    .describe("该选项的核心实现思路、优缺点或影响说明"),
+});
+
+export const ClarificationQuestionSchema = z.object({
+  id: z.string().min(1).describe("问题唯一标识，如 q1、q2"),
+  question: z.string().min(1).describe("需要用户决策的具体问题"),
+  options: z
+    .array(ClarificationOptionSchema)
+    .min(2)
+    .max(5)
+    .describe("供用户选择的 A/B/C 等候选方案（至少 2 个）"),
+  allowMultiple: z
+    .boolean()
+    .optional()
+    .default(false)
+    .describe("是否允许用户多选，默认 false（单选）"),
+});
+
+export const AskUserQuestionArgsSchema = z.object({
+  title: z
+    .string()
+    .optional()
+    .describe("本次澄清提问的简短主题，例如：确认认证方案与交互细节"),
+  context: z
+    .string()
+    .optional()
+    .describe("简短说明为什么需要用户确认这些决策（可选）"),
+  questions: z
+    .array(ClarificationQuestionSchema)
+    .min(1)
+    .max(4)
+    .describe("1 到 4 个需要用户选择的澄清问题"),
+});
+
+export type AskUserQuestionArgs = z.infer<typeof AskUserQuestionArgsSchema>;
+
+export const UpdatePlanStepSchema = z.object({
+  title: z.string().min(1).describe("步骤简述"),
+  status: z
+    .enum(["pending", "in_progress", "completed"])
+    .describe("步骤状态：pending / in_progress / completed"),
+});
+
+export const UpdatePlanArgsSchema = z.object({
+  title: z.string().optional().describe("计划标题（可选）"),
+  steps: z
+    .array(UpdatePlanStepSchema)
+    .min(1)
+    .max(8)
+    .describe("当前任务的有序执行步骤及最新状态"),
+});
+
+export type UpdatePlanArgs = z.infer<typeof UpdatePlanArgsSchema>;
+
+export const SubmitPlanArgsSchema = z.object({
+  title: z.string().min(1).describe("规划方案标题"),
+  summary: z
+    .string()
+    .min(1)
+    .describe("一两句话概述本方案的核心思路与改动范围"),
+  content: z
+    .string()
+    .min(1)
+    .describe(
+      "完整的 implement.md Markdown 文档内容（包含背景目标、代码现状分析、架构与详细改动方案、涉及文件清单、验证计划、风险与权衡）"
+    ),
+});
+
+export type SubmitPlanArgs = z.infer<typeof SubmitPlanArgsSchema>;
+
+export function createReadOnlySandboxTools(session: SandboxSession) {
   const listFilesTool = tool(
     async ({ directory, maxDepth }) => {
       const files = await session.listFiles(directory ?? ".", maxDepth ?? 4);
@@ -112,6 +192,10 @@ export function createSandboxTools(session: SandboxSession) {
     }
   );
 
+  return [listFilesTool, searchCodeTool, readFileTool];
+}
+
+export function createWriteSandboxTools(session: SandboxSession) {
   const editFileTool = tool(
     async ({ path, oldText, newText }) => {
       const current = await session.readFile(path);
@@ -210,13 +294,69 @@ export function createSandboxTools(session: SandboxSession) {
     }
   );
 
+  return [editFileTool, writeFileTool, runCommandTool, gitDiffTool];
+}
+
+export function createAskUserQuestionTool() {
+  return tool(
+    async () => "等待用户回答中...",
+    {
+      name: "ask_user_question",
+      description:
+        "当规划或写代码遇到需求不明确、存在多种技术/交互方案需要用户拍板时，主动暂停并向用户提问，给出清晰的 A/B/C 等候选选项。收到用户反馈后再继续规划或实施。",
+      schema: AskUserQuestionArgsSchema,
+    }
+  );
+}
+
+export function createUpdatePlanTool() {
+  return tool(
+    async ({ steps }) =>
+      `已更新任务执行计划（共 ${steps.length} 步，已完成 ${steps.filter((s) => s.status === "completed").length} 步）。`,
+    {
+      name: "update_plan",
+      description:
+        "当遇到较复杂的多文件改动或新功能开发时，用于制定并实时更新分步执行计划（pending / in_progress / completed），让用户清晰看到你的规划与推进进度。",
+      schema: UpdatePlanArgsSchema,
+    }
+  );
+}
+
+export function createSubmitPlanTool() {
+  return tool(
+    async ({ title }) =>
+      `已生成 implement.md 规划文档（${title}），等待用户审阅确认。`,
+    {
+      name: "submit_plan",
+      description:
+        "在 /plan 规划模式下，完成代码探索和必要澄清后，提交完整的 implement.md 实施规划文档供用户审阅。调用此工具后将暂停等待用户决定确认实施或继续修改规划。",
+      schema: SubmitPlanArgsSchema,
+    }
+  );
+}
+
+export function createSandboxTools(session: SandboxSession) {
   return [
-    listFilesTool,
-    searchCodeTool,
-    readFileTool,
-    editFileTool,
-    writeFileTool,
-    runCommandTool,
-    gitDiffTool,
+    ...createReadOnlySandboxTools(session),
+    ...createWriteSandboxTools(session),
+  ];
+}
+
+export function createAgentTools(
+  session: SandboxSession,
+  mode: "agent" | "plan"
+) {
+  const readOnly = createReadOnlySandboxTools(session);
+  const askUser = createAskUserQuestionTool();
+
+  if (mode === "plan") {
+    return [...readOnly, askUser, createSubmitPlanTool()];
+  }
+
+  return [
+    ...readOnly,
+    ...createWriteSandboxTools(session),
+    createUpdatePlanTool(),
+    askUser,
   ];
 }

@@ -28,12 +28,6 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 .cache
 *.tsbuildinfo
 
-# local sqlite database
-data/
-*.db
-*.db-wal
-*.db-shm
-
 # IntelliJ based IDEs
 .idea
 

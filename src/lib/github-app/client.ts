@@ -42,6 +42,12 @@ export interface AuthorizedRepository {
   updatedAt: string;
 }
 
+export interface RepositoryBranch {
+  name: string;
+  protected: boolean;
+  sha: string;
+}
+
 function normalizePrivateKeyPem(raw: string): string {
   const trimmed = raw.trim().replace(/^["']|["']$/g, "");
   // 支持单行转义 \n 的 PEM，或 Base64 编码的 PEM
@@ -87,6 +93,7 @@ export function getGitHubAppConfig(requestOrigin?: string): GitHubAppConfig | nu
 
 export function getGitHubAppMissingVars(): string[] {
   const required = [
+    "APP_ENCRYPTION_SECRET",
     "GITHUB_APP_ID",
     "GITHUB_APP_SLUG",
     "GITHUB_APP_CLIENT_ID",
@@ -249,7 +256,7 @@ export async function fetchGitHubUserProfile(
 }
 
 /**
- * 同步当前登录用户对本 GitHub App 的全部安装记录到 SQLite 数据库。
+ * 同步当前登录用户对本 GitHub App 的全部安装记录到 Neon PostgreSQL 数据库。
  */
 export async function syncUserGitHubInstallations(
   userId: string,
@@ -452,6 +459,38 @@ export async function mintRepoScopedTokenForUser(params: {
     token: minted.token,
     installationId,
   };
+}
+
+/**
+ * 列出指定授权仓库的远端分支列表（使用单仓库作用域 Installation Token）。
+ */
+export async function listRepositoryBranches(params: {
+  owner: string;
+  repo: string;
+  token: string;
+}): Promise<RepositoryBranch[]> {
+  const res = await fetch(
+    `${GITHUB_API_BASE}/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/branches?per_page=100`,
+    { headers: githubHeaders(params.token) }
+  );
+
+  if (!res.ok) {
+    throw new Error(`获取仓库分支列表失败 (HTTP ${res.status})`);
+  }
+
+  const data = (await res.json()) as Array<{
+    name?: string;
+    protected?: boolean;
+    commit?: { sha?: string };
+  }>;
+
+  return data
+    .filter((b): b is { name: string; protected?: boolean; commit?: { sha?: string } } => Boolean(b.name))
+    .map((b) => ({
+      name: b.name,
+      protected: Boolean(b.protected),
+      sha: b.commit?.sha ?? "",
+    }));
 }
 
 /**

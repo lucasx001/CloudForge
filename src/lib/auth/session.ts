@@ -45,35 +45,13 @@ export async function deleteSessionRecord(sessionId: string): Promise<void> {
   await deleteSessionById(sessionId);
 }
 
-function extractSessionIdFromCookieHeader(
-  cookieHeader: string | null
-): string | null {
-  if (!cookieHeader) return null;
-  for (const part of cookieHeader.split(";")) {
-    const idx = part.indexOf("=");
-    if (idx === -1) continue;
-    const key = part.slice(0, idx).trim();
-    if (key === SESSION_COOKIE_NAME) {
-      const value = part.slice(idx + 1).trim();
-      return value ? decodeURIComponent(value) : null;
-    }
-  }
-  return null;
-}
-
-export async function getAuthenticatedUser(
-  req?: Request
-): Promise<AuthenticatedContext | null> {
+export async function getAuthenticatedUser(): Promise<AuthenticatedContext | null> {
   let sessionId: string | null = null;
-  if (req) {
-    sessionId = extractSessionIdFromCookieHeader(req.headers.get("cookie"));
-  } else {
-    try {
-      const cookieStore = await cookies();
-      sessionId = cookieStore.get(SESSION_COOKIE_NAME)?.value?.trim() ?? null;
-    } catch {
-      sessionId = null;
-    }
+  try {
+    const cookieStore = await cookies();
+    sessionId = cookieStore.get(SESSION_COOKIE_NAME)?.value?.trim() ?? null;
+  } catch {
+    sessionId = null;
   }
   if (!sessionId) return null;
 

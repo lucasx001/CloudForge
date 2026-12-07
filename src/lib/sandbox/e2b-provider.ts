@@ -8,11 +8,13 @@ import {
   type SandboxProvider,
   type SandboxSession,
   resolveRepoPath,
+  resolveSandboxTimeoutMs,
+  shellQuote,
   truncateOutput,
 } from "@/lib/sandbox/types";
 
-const DEFAULT_SANDBOX_TIMEOUT_MS = 15 * 60 * 1000;
 const DEFAULT_COMMAND_TIMEOUT_MS = 60 * 1000;
+const KEEPALIVE_THROTTLE_MS = 2 * 60 * 1000;
 
 export function getE2BApiKey(): string {
   const apiKey = process.env.E2B_API_KEY?.trim();
@@ -24,15 +26,12 @@ export function getE2BApiKey(): string {
   return apiKey;
 }
 
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
-}
-
 class E2BSandboxSession implements SandboxSession {
   readonly id: string;
   readonly repoDir: string;
   private readonly sandbox: Sandbox;
   private killed = false;
+  private lastKeepAliveAt = Date.now();
 
   constructor(sandbox: Sandbox, repoDir = DEFAULT_REPO_DIR) {
     this.sandbox = sandbox;
@@ -131,6 +130,32 @@ class E2BSandboxSession implements SandboxSession {
     return diffRes.stdout.trim();
   }
 
+  async keepAlive(
+    timeoutMs?: number,
+    opts?: { force?: boolean }
+  ): Promise<void> {
+    if (this.killed) {
+      throw new Error("The sandbox was killed or reached its timeout.");
+    }
+    const now = Date.now();
+    if (!opts?.force && now - this.lastKeepAliveAt < KEEPALIVE_THROTTLE_MS) {
+      return;
+    }
+    await this.sandbox.setTimeout(timeoutMs ?? resolveSandboxTimeoutMs(), {
+      requestTimeoutMs: 10_000,
+    });
+    this.lastKeepAliveAt = Date.now();
+  }
+
+  async isAlive(): Promise<boolean> {
+    if (this.killed) return false;
+    try {
+      return await this.sandbox.isRunning({ requestTimeoutMs: 8_000 });
+    } catch {
+      return false;
+    }
+  }
+
   async kill(): Promise<void> {
     if (this.killed) return;
     this.killed = true;
@@ -149,7 +174,7 @@ export class E2BSandboxProvider implements SandboxProvider {
     const apiKey = getE2BApiKey();
     const sandbox = await Sandbox.create({
       apiKey,
-      timeoutMs: opts?.timeoutMs ?? DEFAULT_SANDBOX_TIMEOUT_MS,
+      timeoutMs: opts?.timeoutMs ?? resolveSandboxTimeoutMs(),
       metadata: opts?.metadata,
     });
     return new E2BSandboxSession(sandbox, DEFAULT_REPO_DIR);
@@ -157,7 +182,10 @@ export class E2BSandboxProvider implements SandboxProvider {
 
   async connect(sandboxId: string): Promise<SandboxSession> {
     const apiKey = getE2BApiKey();
-    const sandbox = await Sandbox.connect(sandboxId, { apiKey });
+    const sandbox = await Sandbox.connect(sandboxId, {
+      apiKey,
+      timeoutMs: resolveSandboxTimeoutMs(),
+    });
     return new E2BSandboxSession(sandbox, DEFAULT_REPO_DIR);
   }
 }

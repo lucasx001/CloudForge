@@ -45,7 +45,7 @@ START ──► router ──────┼──("plan")──► planner ─�
 | 层级 | 选型 |
 | :--- | :--- |
 | **前端与全栈框架** | Next.js 16 (App Router) · React 19 · TypeScript · Bun |
-| **Agent 编排引擎** | LangGraph (`StateGraph` / `interrupt` / `Command`) · DeepSeek (`deepseek-1017-flash`) |
+| **Agent 编排引擎** | LangGraph (`StateGraph` / `interrupt` / `Command`) · DeepSeek (`deepseek-flash`) |
 | **云端代码执行沙箱** | E2B (`e2b` Firecracker MicroVM) · 抽象 `SandboxProvider` |
 | **数据库与 ORM** | Neon PostgreSQL · Drizzle ORM (`drizzle-orm` / `drizzle-kit`) · `PostgresSaver` |
 | **代码托管与鉴权** | GitHub App OAuth · RS256 JWT · 单仓库短期 Installation Token · AES-256-GCM |
@@ -65,10 +65,10 @@ cp .env.example .env.local
 ### 2. 配置环境变量（`.env.local` 或 Vercel 环境变量）
 
 ```env
-# 1. DeepSeek API（默认统一使用 deepseek-1017-flash）
+# 1. DeepSeek API（默认统一使用 deepseek-flash）
 DEEPSEEK_API_KEY=sk-your-deepseek-api-key
 DEEPSEEK_BASE_URL=https://api.deepseek.com
-DEEPSEEK_MODEL=deepseek-1017-flash
+DEEPSEEK_MODEL=deepseek-flash
 
 # 2. E2B 云端沙箱（https://e2b.dev/dashboard 免费注册送 $100 额度）
 E2B_API_KEY=e2b_your_api_key
@@ -129,7 +129,7 @@ src/
     ├── db/{pool,schema,drizzle,checkpointer,index}.ts # Neon + Drizzle ORM + PostgresSaver
     ├── github-app/client.ts              # RS256 JWT、Installation Token 与 Webhook 验签
     ├── auth/{crypto,session}.ts          # AES-256-GCM 加密与 HttpOnly 会话管理
-    └── llm/deepseek.ts                   # DeepSeek 模型封装 (deepseek-1017-flash)
+    └── llm/deepseek.ts                   # DeepSeek 模型封装 (deepseek-flash)
 ```
 
 ---

@@ -1,0 +1,738 @@
+"use client";
+
+import { useChat } from "@ai-sdk/react";
+import { DefaultChatTransport } from "ai";
+import { useCallback, useMemo, useRef } from "react";
+import type { CloudForgeUIMessage } from "@/lib/chat/types";
+import type { AuthorizedRepository } from "@/lib/github-app/client";
+import type { ChangedFileEntry } from "@/lib/sandbox/types";
+import type {
+  AgentInterruptPayload,
+  ClarificationAnswerItem,
+} from "@/lib/unified-agent/graph";
+import { parseSlashCommand } from "@/lib/workbench/commands";
+import { formatChatError } from "@/lib/workbench/errors";
+import type { SandboxMeta, SessionItem } from "@/stores/types";
+import { useWorkbenchStoreApi } from "@/stores/workbench-store-provider";
+
+export type PublishResumeAction = "approve_pr" | "revise" | "finish";
+export type PlanReviewResumeAction =
+  | "approve_plan"
+  | "revise_plan"
+  | "cancel_plan";
+
+interface SessionStreamEvent {
+  type: "created" | "status" | "ready" | "error";
+  session?: SessionItem;
+  phase?: "creating_sandbox" | "cloning";
+  sandboxId?: string;
+  message?: string;
+  sandboxMeta?: SandboxMeta;
+  error?: string;
+}
+
+interface SessionDetailResponse {
+  session: SessionItem;
+  messages: CloudForgeUIMessage[];
+  changedFiles: ChangedFileEntry[];
+  diff: string;
+  pendingInterrupt: AgentInterruptPayload | null;
+  sandboxMeta: SandboxMeta | null;
+}
+
+function createWorkbenchTransport() {
+  return new DefaultChatTransport<CloudForgeUIMessage>({
+    api: "/api/agent/stream",
+    prepareSendMessagesRequest: ({ body }) => {
+      const payload = (body ?? {}) as Record<string, unknown>;
+      if (payload.requestType === "resume") {
+        const { requestType: _r, ...resumeBody } = payload;
+        return {
+          api: "/api/agent/resume",
+          body: resumeBody,
+        };
+      }
+      const { requestType: _r, ...streamBody } = payload;
+      return {
+        api: "/api/agent/stream",
+        body: streamBody,
+      };
+    },
+  });
+}
+
+function formatClarificationUserDisplay(
+  interrupt: Extract<AgentInterruptPayload, { kind: "clarification" }>,
+  answers: ClarificationAnswerItem[],
+  note?: string
+): string {
+  const answerMap = new Map(answers.map((a) => [a.questionId, a]));
+  const lines: string[] = [];
+
+  for (let i = 0; i < interrupt.questions.length; i += 1) {
+    const q = interrupt.questions[i];
+    const ans = answerMap.get(q.id);
+    if (!ans || (ans.selectedKeys.length === 0 && !ans.customText?.trim())) {
+      lines.push(`${i + 1}. ${q.question} → 由 Agent 按推荐方案决定`);
+      continue;
+    }
+
+    const parts: string[] = [];
+    if (ans.selectedKeys.length > 0) {
+      const labels = ans.selectedKeys.map((k) => {
+        const found = q.options.find(
+          (o) => o.key.toUpperCase() === k.toUpperCase()
+        );
+        return found ? `${found.key}. ${found.label}` : k;
+      });
+      parts.push(labels.join("、"));
+    }
+    if (ans.customText?.trim()) {
+      parts.push(ans.customText.trim());
+    }
+    lines.push(`${i + 1}. ${q.question} → ${parts.join("（补充：")}${ans.selectedKeys.length > 0 && ans.customText?.trim() ? "）" : ""}`);
+  }
+
+  if (note?.trim()) {
+    lines.push(`补充说明：${note.trim()}`);
+  }
+
+  return lines.join("\n");
+}
+
+/**
+ * 封装 AI SDK `useChat` 传输层、会话创建/E2B 沙箱预初始化、会话切换与删除销毁：
+ * - 不直接订阅 Zustand 响应式状态，仅在回调中按需 `storeApi.getState()`（rerender-defer-reads）
+ * - 通过 ref 保持回调引用稳定，避免流式状态变化导致子组件无效重渲染（advanced-use-latest）
+ */
+export function useWorkbenchChat() {
+  const storeApi = useWorkbenchStoreApi();
+  const transport = useMemo(createWorkbenchTransport, []);
+
+  // 按会话缓存前端富文本消息（保留 data-plan / data-plan-doc / reasoning 等流式富结构）
+  const messagesCacheRef = useRef<Map<string, CloudForgeUIMessage[]>>(
+    new Map()
+  );
+  const initControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const activeSelectReqRef = useRef(0);
+
+  const {
+    messages,
+    status,
+    error,
+    sendMessage,
+    stop,
+    setMessages,
+    clearError,
+  } = useChat<CloudForgeUIMessage>({
+    transport,
+    throttle: 50,
+    onData: (part) => {
+      const store = storeApi.getState();
+
+      if (part.type === "data-meta") {
+        store.applyMeta(part.data);
+        return;
+      }
+
+      if (part.type === "data-turn-mode") {
+        store.applyTurnMode(part.data.mode);
+        return;
+      }
+
+      if (part.type === "data-status") {
+        if (part.data.message) {
+          store.setPhaseBanner(part.data.message);
+        }
+        return;
+      }
+
+      if (part.type === "data-sandbox") {
+        store.setSandboxMeta(part.data);
+        if (store.threadId) {
+          store.patchLocalSession(store.threadId, {
+            sandboxId: part.data.sandboxId,
+            baseBranch: part.data.baseBranch,
+            workBranch: part.data.workBranch,
+          });
+        }
+        return;
+      }
+
+      if (part.type === "data-diff") {
+        store.applyDiff(part.data.changedFiles ?? [], part.data.diff ?? "");
+        return;
+      }
+
+      if (part.type === "data-interrupt") {
+        store.applyInterrupt(part.data.payload);
+        void store.loadSessions();
+        return;
+      }
+
+      if (part.type === "data-plan-doc") {
+        if (store.previewPlanDoc) {
+          store.openPlanDocPreview(part.data);
+        }
+        return;
+      }
+
+      if (part.type === "data-pr") {
+        void store.loadSessions();
+      }
+    },
+    onFinish: ({ isAbort, isError }) => {
+      const store = storeApi.getState();
+      store.finishTurn({ isAbort, isError });
+      void store.loadSessions();
+    },
+    onError: (err) => {
+      const store = storeApi.getState();
+      store.setActiveTurnMode(null);
+      store.setPhaseBanner(`执行出错：${formatChatError(err)}`);
+      void store.loadSessions();
+    },
+  });
+
+  const running = status === "submitted" || status === "streaming";
+  const runningRef = useRef(running);
+  runningRef.current = running;
+
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+
+  const cacheCurrentMessages = useCallback(() => {
+    const currentId = storeApi.getState().threadId;
+    if (currentId) {
+      messagesCacheRef.current.set(currentId, messagesRef.current);
+    }
+  }, [storeApi]);
+
+  const createSession = useCallback(
+    async (repo: AuthorizedRepository, customBaseBranch?: string) => {
+      const store = storeApi.getState();
+      cacheCurrentMessages();
+      if (runningRef.current) {
+        await stop();
+      }
+
+      const threadId = crypto.randomUUID();
+      const shortId =
+        threadId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 8) || "task";
+      const baseBranch = customBaseBranch?.trim() || repo.defaultBranch;
+      const now = Date.now();
+
+      const optimisticSession: SessionItem = {
+        id: threadId,
+        repoFullName: repo.fullName,
+        baseBranch,
+        workBranch: `codex/${shortId}`,
+        sandboxId: null,
+        taskPrompt: "新会话",
+        status: "initializing",
+        prUrl: null,
+        prNumber: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      store.setNewSessionDialogOpen(false);
+      clearError();
+      setMessages([]);
+      messagesCacheRef.current.set(threadId, []);
+      store.activateNewSession(
+        optimisticSession,
+        `正在为 ${repo.fullName} 分配 E2B Firecracker 云端沙箱...`
+      );
+
+      const controller = new AbortController();
+      initControllersRef.current.set(threadId, controller);
+
+      try {
+        const res = await fetch("/api/agent/sessions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            id: threadId,
+            repoFullName: repo.fullName,
+            baseBranch,
+          }),
+          signal: controller.signal,
+        });
+
+        if (!res.ok) {
+          const payload = (await res.json().catch(() => ({}))) as {
+            error?: string;
+          };
+          throw new Error(payload.error || `创建会话失败 (HTTP ${res.status})`);
+        }
+
+        const reader = res.body?.getReader();
+        if (!reader) {
+          throw new Error("服务端未返回初始化进度流");
+        }
+
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        const handleEvent = (ev: SessionStreamEvent) => {
+          const latest = storeApi.getState();
+          const isActive = latest.threadId === threadId;
+
+          if (ev.type === "created" && ev.session) {
+            latest.upsertLocalSession(ev.session);
+            return;
+          }
+
+          if (ev.type === "status") {
+            const nextStatus =
+              ev.phase === "cloning" ? "cloning" : "initializing";
+            latest.patchLocalSession(threadId, {
+              status: nextStatus,
+              ...(ev.sandboxId ? { sandboxId: ev.sandboxId } : {}),
+              updatedAt: Date.now(),
+            });
+            if (isActive && ev.message) {
+              latest.setSessionInitState(nextStatus, ev.message);
+            }
+            return;
+          }
+
+          if (ev.type === "ready" && ev.session) {
+            latest.upsertLocalSession(ev.session);
+            if (isActive) {
+              if (ev.sandboxMeta) {
+                latest.setSandboxMeta(ev.sandboxMeta);
+              }
+              latest.setSessionInitState(
+                "ready",
+                `E2B 沙箱已就绪（${ev.session.repoFullName} · ${ev.session.workBranch ?? ""}），可直接提问、使用 /plan 规划或改代码`
+              );
+            }
+            return;
+          }
+
+          if (ev.type === "error") {
+            const errMsg = ev.error || "初始化 E2B 云端沙箱失败";
+            latest.patchLocalSession(threadId, {
+              status: "failed",
+              updatedAt: Date.now(),
+            });
+            if (isActive) {
+              latest.setSessionInitState("error", errMsg);
+            }
+          }
+        };
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            try {
+              handleEvent(JSON.parse(trimmed) as SessionStreamEvent);
+            } catch {
+              // 忽略非 JSON 行
+            }
+          }
+        }
+
+        if (buffer.trim()) {
+          try {
+            handleEvent(JSON.parse(buffer.trim()) as SessionStreamEvent);
+          } catch {
+            // 忽略尾部残片
+          }
+        }
+      } catch (err) {
+        if (controller.signal.aborted) {
+          return;
+        }
+        const msg =
+          err instanceof Error ? err.message : "初始化 E2B 云端沙箱失败";
+        const latest = storeApi.getState();
+        latest.patchLocalSession(threadId, {
+          status: "failed",
+          updatedAt: Date.now(),
+        });
+        if (latest.threadId === threadId) {
+          latest.setSessionInitState("error", msg);
+        }
+      } finally {
+        initControllersRef.current.delete(threadId);
+      }
+    },
+    [cacheCurrentMessages, clearError, setMessages, stop, storeApi]
+  );
+
+  const selectSession = useCallback(
+    async (sessionId: string) => {
+      const store = storeApi.getState();
+      if (store.threadId === sessionId) {
+        store.setSidebarOpen(false);
+        return;
+      }
+
+      cacheCurrentMessages();
+      if (runningRef.current) {
+        await stop();
+      }
+      clearError();
+
+      const localMeta = store.sessions.find((s) => s.id === sessionId);
+      const cachedMessages = messagesCacheRef.current.get(sessionId);
+
+      if (localMeta) {
+        const localSandboxMeta =
+          localMeta.sandboxId && localMeta.workBranch
+            ? {
+                sandboxId: localMeta.sandboxId,
+                repoFullName: localMeta.repoFullName,
+                baseBranch: localMeta.baseBranch || "main",
+                workBranch: localMeta.workBranch,
+              }
+            : null;
+        store.hydrateActiveSession({
+          session: localMeta,
+          sandboxMeta: localSandboxMeta,
+          changedFiles: [],
+          diffText: "",
+          pendingInterrupt: null,
+        });
+        setMessages(cachedMessages ?? []);
+      }
+
+      if (
+        localMeta &&
+        (localMeta.status === "initializing" || localMeta.status === "cloning") &&
+        initControllersRef.current.has(sessionId)
+      ) {
+        return;
+      }
+
+      const reqToken = ++activeSelectReqRef.current;
+      store.setLoadingSessionDetail(true);
+
+      try {
+        const res = await fetch(
+          `/api/agent/sessions/${encodeURIComponent(sessionId)}`
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as SessionDetailResponse;
+        if (activeSelectReqRef.current !== reqToken) return;
+
+        const latest = storeApi.getState();
+        latest.upsertLocalSession(data.session);
+        latest.hydrateActiveSession({
+          session: data.session,
+          sandboxMeta: data.sandboxMeta,
+          changedFiles: data.changedFiles ?? [],
+          diffText: data.diff ?? "",
+          pendingInterrupt: data.pendingInterrupt ?? null,
+        });
+
+        const existingCache = messagesCacheRef.current.get(sessionId);
+        if (existingCache && existingCache.length >= data.messages.length) {
+          setMessages(existingCache);
+        } else {
+          messagesCacheRef.current.set(sessionId, data.messages);
+          setMessages(data.messages);
+        }
+      } catch {
+        // 忽略读取历史详情失败
+      } finally {
+        if (activeSelectReqRef.current === reqToken) {
+          storeApi.getState().setLoadingSessionDetail(false);
+        }
+      }
+    },
+    [cacheCurrentMessages, clearError, setMessages, stop, storeApi]
+  );
+
+  const deleteSession = useCallback(
+    async (sessionId: string) => {
+      const store = storeApi.getState();
+      if (store.deletingSessionIds[sessionId]) return;
+
+      store.setDeletingSession(sessionId, true);
+
+      const initController = initControllersRef.current.get(sessionId);
+      if (initController) {
+        initController.abort();
+        initControllersRef.current.delete(sessionId);
+      }
+
+      const isActive = store.threadId === sessionId;
+      if (isActive && runningRef.current) {
+        await stop();
+      }
+
+      try {
+        const res = await fetch(
+          `/api/agent/sessions/${encodeURIComponent(sessionId)}`,
+          { method: "DELETE" }
+        );
+        if (!res.ok && res.status !== 404) {
+          const payload = (await res.json().catch(() => ({}))) as {
+            error?: string;
+          };
+          throw new Error(payload.error || "删除会话失败");
+        }
+
+        messagesCacheRef.current.delete(sessionId);
+        const latest = storeApi.getState();
+        latest.removeLocalSession(sessionId);
+
+        if (latest.threadId === sessionId) {
+          setMessages([]);
+          clearError();
+          latest.clearActiveSession();
+        }
+        latest.pushToast({
+          kind: "success",
+          text: "已删除会话并销毁对应的 E2B 云端沙箱。",
+        });
+      } catch (err) {
+        storeApi.getState().pushToast({
+          kind: "error",
+          text: err instanceof Error ? err.message : "删除会话失败",
+        });
+      } finally {
+        storeApi.getState().setDeletingSession(sessionId, false);
+      }
+    },
+    [clearError, setMessages, stop, storeApi]
+  );
+
+  const submitMessage = useCallback(
+    async (rawText?: string) => {
+      const store = storeApi.getState();
+      const raw = (rawText ?? store.inputText).trim();
+      if (!raw || runningRef.current) return;
+
+      if (!store.threadId || !store.activeRepoFullName) {
+        store.setNewSessionDialogOpen(true);
+        store.setLocalHint("请先选择一个已授权的 GitHub 仓库并新建会话。");
+        return;
+      }
+
+      if (
+        store.sessionInitStatus === "initializing" ||
+        store.sessionInitStatus === "cloning"
+      ) {
+        store.setLocalHint(
+          "当前会话的 E2B 云端沙箱正在初始化中，请稍候几秒待沙箱就绪后再发送。"
+        );
+        return;
+      }
+
+      if (store.sessionInitStatus === "error") {
+        store.setLocalHint(
+          "当前会话沙箱初始化失败，请删除该会话后重新新建会话。"
+        );
+        return;
+      }
+
+      if (store.pendingInterrupt) {
+        const hint =
+          store.pendingInterrupt.kind === "clarification"
+            ? "Agent 正在等待你回答上方的澄清问题，请先选择选项并提交。"
+            : store.pendingInterrupt.kind === "plan_review"
+              ? "implement.md 规划文档正在等待审阅，请先确认实施、提出修改意见或暂不实施。"
+              : "当前存在等待审阅的云端代码改动，请先在右侧点击「推送分支并创建 PR」「继续修改」或「仅保留 Diff 并销毁沙箱」。";
+        store.setLocalHint(hint);
+        return;
+      }
+
+      const parsed = parseSlashCommand(raw);
+      if (parsed.slashCommand && !parsed.content) {
+        store.setLocalHint(
+          `请在 /${parsed.slashCommand} 后输入具体的任务目标或需求描述。`
+        );
+        return;
+      }
+
+      clearError();
+      store.prepareStreamTurn(parsed.slashCommand, parsed.content);
+
+      await sendMessage(
+        {
+          text: parsed.content,
+          metadata: {
+            ...(parsed.slashCommand
+              ? { slashCommand: parsed.slashCommand }
+              : {}),
+            model: store.activeModel,
+          },
+        },
+        {
+          body: {
+            requestType: "stream",
+            message: parsed.content,
+            slashCommand: parsed.slashCommand,
+            threadId: store.threadId,
+            repoUrl: `https://github.com/${store.activeRepoFullName}`,
+            baseBranch: store.activeBaseBranch || undefined,
+          },
+        }
+      );
+    },
+    [clearError, sendMessage, storeApi]
+  );
+
+  const resumePublishInterrupt = useCallback(
+    async (action: PublishResumeAction) => {
+      const store = storeApi.getState();
+      if (!store.threadId || runningRef.current) return;
+      if (action === "revise" && !store.reviseFeedback.trim()) return;
+
+      const feedback = store.reviseFeedback.trim();
+      const currentThreadId = store.threadId;
+      const currentPrTitle = store.prTitle.trim() || undefined;
+      const currentModel = store.activeModel;
+
+      clearError();
+      store.prepareResumeTurn(action);
+
+      const displayText =
+        action === "revise"
+          ? feedback
+          : action === "approve_pr"
+            ? "已批准 Diff，正在推送分支并创建 Pull Request..."
+            : "已选择仅保留 Diff 并销毁云端沙箱...";
+
+      await sendMessage(
+        {
+          text: displayText,
+          metadata: {
+            turnMode: "agent",
+            model: currentModel,
+            isResumeAction: action !== "revise",
+            resumeAction: action,
+          },
+        },
+        {
+          body: {
+            requestType: "resume",
+            threadId: currentThreadId,
+            action,
+            prTitle: currentPrTitle,
+            feedback: action === "revise" ? feedback : undefined,
+          },
+        }
+      );
+    },
+    [clearError, sendMessage, storeApi]
+  );
+
+  const resumePlanReview = useCallback(
+    async (action: PlanReviewResumeAction, feedback?: string) => {
+      const store = storeApi.getState();
+      if (!store.threadId || runningRef.current) return;
+      const trimmedFeedback = feedback?.trim() ?? "";
+      if (action === "revise_plan" && !trimmedFeedback) return;
+
+      const currentThreadId = store.threadId;
+      const currentModel = store.activeModel;
+
+      clearError();
+      store.prepareResumeTurn(action);
+
+      const displayText =
+        action === "approve_plan"
+          ? "已审阅并确认 implement.md，开始按方案实施代码改动..."
+          : action === "revise_plan"
+            ? trimmedFeedback
+            : "已选择仅保留 implement.md 文档，暂不实施代码改动。";
+
+      await sendMessage(
+        {
+          text: displayText,
+          metadata: {
+            turnMode: action === "revise_plan" ? "plan" : "agent",
+            model: currentModel,
+            isResumeAction: action !== "revise_plan",
+            resumeAction: action,
+          },
+        },
+        {
+          body: {
+            requestType: "resume",
+            threadId: currentThreadId,
+            action,
+            feedback: action === "revise_plan" ? trimmedFeedback : undefined,
+          },
+        }
+      );
+    },
+    [clearError, sendMessage, storeApi]
+  );
+
+  const resumeClarification = useCallback(
+    async (answers: ClarificationAnswerItem[], note?: string) => {
+      const store = storeApi.getState();
+      if (!store.threadId || runningRef.current) return;
+      const currentInterrupt = store.pendingInterrupt;
+      if (!currentInterrupt || currentInterrupt.kind !== "clarification") {
+        return;
+      }
+
+      const currentThreadId = store.threadId;
+      const currentModel = store.activeModel;
+      const displayText = formatClarificationUserDisplay(
+        currentInterrupt,
+        answers,
+        note
+      );
+
+      clearError();
+      store.prepareResumeTurn("answer_clarification");
+
+      await sendMessage(
+        {
+          text: displayText,
+          metadata: {
+            turnMode: currentInterrupt.mode,
+            model: currentModel,
+            resumeAction: "answer_clarification",
+          },
+        },
+        {
+          body: {
+            requestType: "resume",
+            threadId: currentThreadId,
+            action: "answer_clarification",
+            answers,
+            note: note?.trim() || undefined,
+          },
+        }
+      );
+    },
+    [clearError, sendMessage, storeApi]
+  );
+
+  const stopGeneration = useCallback(async () => {
+    const store = storeApi.getState();
+    await stop();
+    store.handleStopCleanup();
+  }, [stop, storeApi]);
+
+  return {
+    messages,
+    status,
+    running,
+    error,
+    createSession,
+    selectSession,
+    deleteSession,
+    submitMessage,
+    resumePublishInterrupt,
+    resumePlanReview,
+    resumeClarification,
+    stopGeneration,
+  };
+}
