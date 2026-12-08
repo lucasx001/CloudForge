@@ -35,6 +35,7 @@ export interface SessionRecordDto {
   sandboxId: string | null;
   taskPrompt: string;
   status: string;
+  activeRunId: string | null;
   prUrl: string | null;
   prNumber: number | null;
   createdAt: number;
@@ -52,6 +53,7 @@ function serializeTask(
     sandboxId: row.sandbox_id,
     taskPrompt: row.task_prompt,
     status: row.status,
+    activeRunId: row.active_run_id ?? null,
     prUrl: row.pr_url,
     prNumber: row.pr_number,
     createdAt: row.created_at,
@@ -197,6 +199,7 @@ export async function POST(req: Request) {
           sandboxId: null,
           taskPrompt: "新会话",
           status: "initializing",
+          activeRunId: null,
           prUrl: null,
           prNumber: null,
           createdAt: now,

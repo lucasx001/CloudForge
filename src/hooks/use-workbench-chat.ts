@@ -1,7 +1,6 @@
 "use client";
 
 import { useChat } from "@ai-sdk/react";
-import { DefaultChatTransport } from "ai";
 import { useCallback, useMemo, useRef } from "react";
 import type { CloudForgeUIMessage } from "@/lib/chat/types";
 import type { AuthorizedRepository } from "@/lib/github-app/client";
@@ -12,6 +11,10 @@ import type {
 } from "@/lib/unified-agent/graph";
 import { parseSlashCommand } from "@/lib/workbench/commands";
 import { formatChatError } from "@/lib/workbench/errors";
+import {
+  type ActiveTriggerRunHandle,
+  TriggerChatTransport,
+} from "@/lib/workbench/trigger-chat-transport";
 import type { SandboxMeta, SessionItem } from "@/stores/types";
 import { useWorkbenchStoreApi } from "@/stores/workbench-store-provider";
 
@@ -38,27 +41,7 @@ interface SessionDetailResponse {
   diff: string;
   pendingInterrupt: AgentInterruptPayload | null;
   sandboxMeta: SandboxMeta | null;
-}
-
-function createWorkbenchTransport() {
-  return new DefaultChatTransport<CloudForgeUIMessage>({
-    api: "/api/agent/stream",
-    prepareSendMessagesRequest: ({ body }) => {
-      const payload = (body ?? {}) as Record<string, unknown>;
-      if (payload.requestType === "resume") {
-        const { requestType: _r, ...resumeBody } = payload;
-        return {
-          api: "/api/agent/resume",
-          body: resumeBody,
-        };
-      }
-      const { requestType: _r, ...streamBody } = payload;
-      return {
-        api: "/api/agent/stream",
-        body: streamBody,
-      };
-    },
-  });
+  activeRun: ActiveTriggerRunHandle | null;
 }
 
 function formatClarificationUserDisplay(
@@ -107,7 +90,46 @@ function formatClarificationUserDisplay(
  */
 export function useWorkbenchChat() {
   const storeApi = useWorkbenchStoreApi();
-  const transport = useMemo(createWorkbenchTransport, []);
+  const isDetachingStreamRef = useRef(false);
+
+  const transport = useMemo(
+    () =>
+      new TriggerChatTransport({
+        onRunStarted: ({ threadId, runId }) => {
+          const store = storeApi.getState();
+          if (threadId) {
+            store.patchLocalSession(threadId, {
+              status: "running",
+              activeRunId: runId,
+              updatedAt: Date.now(),
+            });
+          }
+          if (store.threadId === threadId) {
+            store.setActiveRunId(runId);
+          }
+        },
+        onRunStatusChange: ({ threadId, status: runStatus }) => {
+          const store = storeApi.getState();
+          if (store.threadId !== threadId) return;
+          if (
+            runStatus === "QUEUED" ||
+            runStatus === "PENDING_VERSION" ||
+            runStatus === "DEQUEUED"
+          ) {
+            store.setPhaseBanner(
+              "云端任务已入队，正在启动 Trigger.dev Worker..."
+            );
+          }
+        },
+        onRunClosed: ({ threadId, runId }) => {
+          const store = storeApi.getState();
+          if (store.threadId === threadId && store.activeRunId === runId) {
+            store.setActiveRunId(null);
+          }
+        },
+      }),
+    [storeApi]
+  );
 
   // 按会话缓存前端富文本消息（保留 data-plan / data-plan-doc / reasoning 等流式富结构）
   const messagesCacheRef = useRef<Map<string, CloudForgeUIMessage[]>>(
@@ -121,6 +143,7 @@ export function useWorkbenchChat() {
     status,
     error,
     sendMessage,
+    resumeStream,
     stop,
     setMessages,
     clearError,
@@ -182,13 +205,22 @@ export function useWorkbenchChat() {
       }
     },
     onFinish: ({ isAbort, isError }) => {
+      if (isDetachingStreamRef.current) {
+        isDetachingStreamRef.current = false;
+        return;
+      }
       const store = storeApi.getState();
       store.finishTurn({ isAbort, isError });
       void store.loadSessions();
     },
     onError: (err) => {
+      if (isDetachingStreamRef.current) {
+        isDetachingStreamRef.current = false;
+        return;
+      }
       const store = storeApi.getState();
       store.setActiveTurnMode(null);
+      store.setActiveRunId(null);
       store.setPhaseBanner(`执行出错：${formatChatError(err)}`);
       void store.loadSessions();
     },
@@ -213,7 +245,10 @@ export function useWorkbenchChat() {
       const store = storeApi.getState();
       cacheCurrentMessages();
       if (runningRef.current) {
+        // 切换/新建会话仅断开前端实时流订阅，不取消原会话在 Trigger.dev 的后台执行
+        isDetachingStreamRef.current = true;
         await stop();
+        isDetachingStreamRef.current = false;
       }
 
       const threadId = crypto.randomUUID();
@@ -379,7 +414,10 @@ export function useWorkbenchChat() {
 
       cacheCurrentMessages();
       if (runningRef.current) {
+        // 切换会话仅断开当前前端流订阅，不取消旧会话在 Trigger.dev 的后台执行
+        isDetachingStreamRef.current = true;
         await stop();
+        isDetachingStreamRef.current = false;
       }
       clearError();
 
@@ -435,12 +473,24 @@ export function useWorkbenchChat() {
           pendingInterrupt: data.pendingInterrupt ?? null,
         });
 
-        const existingCache = messagesCacheRef.current.get(sessionId);
-        if (existingCache && existingCache.length >= data.messages.length) {
-          setMessages(existingCache);
-        } else {
+        if (data.activeRun) {
           messagesCacheRef.current.set(sessionId, data.messages);
           setMessages(data.messages);
+          transport.setReconnectRun(sessionId, data.activeRun);
+          latest.setActiveRunId(data.activeRun.runId);
+          latest.setPhaseBanner(
+            "检测到后台任务仍在运行，正在重新连接 Trigger.dev 实时流..."
+          );
+          void resumeStream({ body: { threadId: sessionId } });
+        } else {
+          transport.setReconnectRun(sessionId, null);
+          const existingCache = messagesCacheRef.current.get(sessionId);
+          if (existingCache && existingCache.length >= data.messages.length) {
+            setMessages(existingCache);
+          } else {
+            messagesCacheRef.current.set(sessionId, data.messages);
+            setMessages(data.messages);
+          }
         }
       } catch {
         // 忽略读取历史详情失败
@@ -450,7 +500,15 @@ export function useWorkbenchChat() {
         }
       }
     },
-    [cacheCurrentMessages, clearError, setMessages, stop, storeApi]
+    [
+      cacheCurrentMessages,
+      clearError,
+      resumeStream,
+      setMessages,
+      stop,
+      storeApi,
+      transport,
+    ]
   );
 
   const deleteSession = useCallback(
@@ -468,8 +526,11 @@ export function useWorkbenchChat() {
 
       const isActive = store.threadId === sessionId;
       if (isActive && runningRef.current) {
+        isDetachingStreamRef.current = true;
         await stop();
+        isDetachingStreamRef.current = false;
       }
+      transport.setReconnectRun(sessionId, null);
 
       try {
         const res = await fetch(
@@ -505,7 +566,7 @@ export function useWorkbenchChat() {
         storeApi.getState().setDeletingSession(sessionId, false);
       }
     },
-    [clearError, setMessages, stop, storeApi]
+    [clearError, setMessages, stop, storeApi, transport]
   );
 
   const submitMessage = useCallback(
@@ -622,6 +683,7 @@ export function useWorkbenchChat() {
             action,
             prTitle: currentPrTitle,
             feedback: action === "revise" ? feedback : undefined,
+            displayText,
           },
         }
       );
@@ -665,6 +727,7 @@ export function useWorkbenchChat() {
             threadId: currentThreadId,
             action,
             feedback: action === "revise_plan" ? trimmedFeedback : undefined,
+            displayText,
           },
         }
       );
@@ -708,6 +771,7 @@ export function useWorkbenchChat() {
             action: "answer_clarification",
             answers,
             note: note?.trim() || undefined,
+            displayText,
           },
         }
       );
@@ -717,9 +781,44 @@ export function useWorkbenchChat() {
 
   const stopGeneration = useCallback(async () => {
     const store = storeApi.getState();
+    const threadId = store.threadId;
+    const activeRunId =
+      store.activeRunId ??
+      (threadId ? transport.getActiveRunId(threadId) : null);
+
+    isDetachingStreamRef.current = true;
     await stop();
+    isDetachingStreamRef.current = false;
+
+    if (threadId) {
+      transport.setReconnectRun(threadId, null);
+    }
+
+    if (activeRunId) {
+      try {
+        await fetch(
+          `/api/agent/runs/${encodeURIComponent(activeRunId)}/cancel`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ threadId }),
+          }
+        );
+      } catch {
+        // 忽略网络异常，由服务端兜底清理
+      }
+    }
+
     store.handleStopCleanup();
-  }, [stop, storeApi]);
+    if (threadId) {
+      store.patchLocalSession(threadId, {
+        status: "stopped",
+        activeRunId: null,
+        updatedAt: Date.now(),
+      });
+    }
+    void store.loadSessions();
+  }, [stop, storeApi, transport]);
 
   return {
     messages,

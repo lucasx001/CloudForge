@@ -53,6 +53,7 @@ export const defaultWorkbenchState: WorkbenchState = {
 
   // 4. Active Session & Streaming Telemetry
   threadId: null,
+  activeRunId: null,
   authMode: null,
   sandboxMeta: null,
   sessionInitStatus: "idle",
@@ -167,6 +168,7 @@ export function createWorkbenchStore(
         authorizedRepos: [],
         sessions: [],
         threadId: null,
+        activeRunId: null,
         activeRepoFullName: null,
         activeBaseBranch: null,
         sandboxMeta: null,
@@ -260,6 +262,7 @@ export function createWorkbenchStore(
         return {
           sessions: sortSessionsByUpdatedAt([session, ...filtered]),
           threadId: session.id,
+          activeRunId: null,
           activeRepoFullName: session.repoFullName,
           activeBaseBranch: session.baseBranch,
           authMode: "github_app",
@@ -316,6 +319,7 @@ export function createWorkbenchStore(
 
       set({
         threadId: session.id,
+        activeRunId: session.activeRunId ?? null,
         activeRepoFullName: session.repoFullName,
         activeBaseBranch: session.baseBranch,
         authMode: "github_app",
@@ -349,6 +353,7 @@ export function createWorkbenchStore(
     clearActiveSession: () =>
       set({
         threadId: null,
+        activeRunId: null,
         activeRepoFullName: null,
         activeBaseBranch: null,
         authMode: null,
@@ -478,6 +483,7 @@ export function createWorkbenchStore(
     },
 
     setSandboxMeta: (sandboxMeta) => set({ sandboxMeta }),
+    setActiveRunId: (activeRunId) => set({ activeRunId }),
     setPhaseBanner: (phaseBanner) => set({ phaseBanner }),
     setActiveTurnMode: (activeTurnMode) => set({ activeTurnMode }),
 
@@ -530,12 +536,12 @@ export function createWorkbenchStore(
       } = get();
 
       if (isAbort || isError) {
-        set({ activeTurnMode: null });
+        set({ activeTurnMode: null, activeRunId: null });
         return;
       }
 
       if (hadInterruptInTurn) {
-        set({ activeTurnMode: null });
+        set({ activeTurnMode: null, activeRunId: null });
         return;
       }
 
@@ -545,6 +551,7 @@ export function createWorkbenchStore(
       ) {
         set({
           activeTurnMode: null,
+          activeRunId: null,
           pendingInterrupt: null,
           sandboxMeta: null,
           phaseBanner: "云端交付流程已结束并释放沙箱，可继续在当前会话提问或开启新改动",
@@ -555,6 +562,7 @@ export function createWorkbenchStore(
       if (lastResumeAction === "cancel_plan" || lastTurnMode === "plan") {
         set({
           activeTurnMode: null,
+          activeRunId: null,
           pendingInterrupt: null,
           phaseBanner:
             "implement.md 规划已保留在当前会话中，随时可继续讨论或要求按方案实施",
@@ -564,6 +572,7 @@ export function createWorkbenchStore(
 
       set({
         activeTurnMode: null,
+        activeRunId: null,
         pendingInterrupt: null,
         phaseBanner: "已完成，可继续提问、输入 /plan 规划或直接要求改代码",
       });
@@ -572,7 +581,8 @@ export function createWorkbenchStore(
     handleStopCleanup: () =>
       set({
         activeTurnMode: null,
-        phaseBanner: "已手动停止生成（当前会话的 E2B 沙箱保持运行）",
+        activeRunId: null,
+        phaseBanner: "已停止云端后台任务（当前会话的 E2B 沙箱保持运行）",
       }),
 
     // --- HITL form inputs ---

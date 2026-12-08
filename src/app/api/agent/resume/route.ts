@@ -1,20 +1,25 @@
-import { Command } from "@langchain/langgraph";
 import { NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { parseGitHubRepoUrl } from "@/lib/code-agent/github";
-import { createUnifiedAgentUiStreamResponse } from "@/lib/code-agent/ui-stream";
-import { getAgentTaskById, updateAgentTaskStatus } from "@/lib/db";
-import { mintRepoScopedTokenForUser } from "@/lib/github-app/client";
+import {
+  clearAgentTaskActiveRun,
+  getAgentTaskById,
+  setAgentTaskActiveRun,
+  updateAgentTaskStatus,
+} from "@/lib/db";
 import { getDeepSeekApiKey, resolveDeepSeekModel } from "@/lib/llm/deepseek";
 import {
-  type AgentResumePayload,
-  type ClarificationAnswerItem,
-  getUnifiedAgentGraph,
+  assertTriggerConfigured,
+  countHydratedMessagesForThread,
+  inspectTriggerRun,
+  triggerAgentTurnRun,
+} from "@/lib/trigger/server";
+import type {
+  AgentResumePayload,
+  ClarificationAnswerItem,
 } from "@/lib/unified-agent/graph";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export const maxDuration = 300;
 
 interface AgentResumeBody {
   threadId?: string;
@@ -25,6 +30,7 @@ interface AgentResumeBody {
   answers?: ClarificationAnswerItem[];
   note?: string;
   model?: string;
+  displayText?: string;
 }
 
 const VALID_ACTIONS = new Set<AgentResumePayload["action"]>([
@@ -78,49 +84,33 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "无权操作该会话" }, { status: 403 });
   }
 
-  if (LLM_RESUMING_ACTIONS.has(action)) {
-    try {
+  try {
+    assertTriggerConfigured();
+    if (LLM_RESUMING_ACTIONS.has(action)) {
       getDeepSeekApiKey();
-    } catch (err) {
-      return NextResponse.json(
-        { error: err instanceof Error ? err.message : "缺少 DEEPSEEK_API_KEY" },
-        { status: 500 }
-      );
     }
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : "服务端缺少必需配置" },
+      { status: 500 }
+    );
   }
 
-  let resolvedToken: string | undefined;
-  let authMode: "github_app" | "public" = "public";
-
-  if (action !== "finish" && action !== "cancel_plan") {
-    try {
-      const unifiedGraph = await getUnifiedAgentGraph();
-      const snapshot = await unifiedGraph.getState({
-        configurable: { thread_id: threadId },
-      });
-      const repoUrl =
-        typeof snapshot.values?.repoUrl === "string" && snapshot.values.repoUrl
-          ? snapshot.values.repoUrl
-          : task
-            ? `https://github.com/${task.repo_full_name}`
-            : "";
-
-      if (repoUrl) {
-        const parsed = parseGitHubRepoUrl(repoUrl);
-        const minted = await mintRepoScopedTokenForUser({
-          userId: auth.user.id,
-          userAccessToken: auth.userAccessToken,
-          owner: parsed.owner,
-          repo: parsed.repo,
-        });
-        if (minted) {
-          resolvedToken = minted.token;
-          authMode = "github_app";
-        }
-      }
-    } catch {
-      // 签发失败时由下游节点返回清晰提示
+  if (task?.active_run_id) {
+    const inspected = await inspectTriggerRun(task.active_run_id);
+    if (inspected?.isActive) {
+      return NextResponse.json(
+        {
+          error: "当前会话已有后台任务正在运行，请等待完成或先点击「停止生成」",
+          activeRunId: task.active_run_id,
+        },
+        { status: 409 }
+      );
     }
+    await clearAgentTaskActiveRun({
+      id: threadId,
+      expectedRunId: task.active_run_id,
+    }).catch(() => {});
   }
 
   let resumePayload: AgentResumePayload;
@@ -135,7 +125,9 @@ export async function POST(req: Request) {
         questionId: item.questionId.trim(),
         selectedKeys: Array.isArray(item.selectedKeys)
           ? item.selectedKeys
-              .filter((k): k is string => typeof k === "string" && Boolean(k.trim()))
+              .filter(
+                (k): k is string => typeof k === "string" && Boolean(k.trim())
+              )
               .map((k) => k.trim().toUpperCase())
           : [],
         customText:
@@ -167,19 +159,51 @@ export async function POST(req: Request) {
     };
   }
 
+  const baseMsgCount = await countHydratedMessagesForThread(threadId);
+  const model = resolveDeepSeekModel(body.model);
+
   await updateAgentTaskStatus({
     id: threadId,
     status: "running",
   }).catch(() => {});
 
-  const model = resolveDeepSeekModel(body.model);
+  try {
+    const dispatched = await triggerAgentTurnRun({
+      kind: "resume",
+      threadId,
+      userId: auth.user.id,
+      model,
+      resumePayload,
+    });
 
-  return createUnifiedAgentUiStreamResponse({
-    req,
-    threadId,
-    model,
-    githubToken: resolvedToken,
-    authMode,
-    input: new Command({ resume: resumePayload }),
-  });
+    await setAgentTaskActiveRun({
+      id: threadId,
+      runId: dispatched.runId,
+      baseMsgCount,
+      userPrompt: body.displayText?.trim() || null,
+      status: "running",
+    });
+
+    return NextResponse.json({
+      threadId,
+      runId: dispatched.runId,
+      publicAccessToken: dispatched.publicAccessToken,
+      apiUrl: dispatched.apiUrl,
+    });
+  } catch (err) {
+    await clearAgentTaskActiveRun({
+      id: threadId,
+      status: "failed",
+    }).catch(() => {});
+
+    return NextResponse.json(
+      {
+        error:
+          err instanceof Error
+            ? `派发 Trigger.dev 恢复任务失败：${err.message}`
+            : "派发 Trigger.dev 恢复任务失败",
+      },
+      { status: 502 }
+    );
+  }
 }

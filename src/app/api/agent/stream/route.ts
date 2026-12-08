@@ -1,9 +1,10 @@
 import { NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
 import { parseGitHubRepoUrl } from "@/lib/code-agent/github";
-import { createUnifiedAgentUiStreamResponse } from "@/lib/code-agent/ui-stream";
 import {
+  clearAgentTaskActiveRun,
   getAgentTaskById,
+  setAgentTaskActiveRun,
   updateAgentTaskPromptIfDefault,
   updateAgentTaskStatus,
   upsertAgentTask,
@@ -15,11 +16,17 @@ import {
   destroySandboxSession,
   getSandboxProvider,
 } from "@/lib/sandbox/registry";
+import {
+  assertTriggerConfigured,
+  cancelTriggerRunSafe,
+  countHydratedMessagesForThread,
+  inspectTriggerRun,
+  triggerAgentTurnRun,
+} from "@/lib/trigger/server";
 import type { SlashCommand } from "@/lib/unified-agent/graph";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export const maxDuration = 300;
 
 interface UnifiedAgentRequestBody {
   message?: string;
@@ -55,10 +62,14 @@ export async function POST(req: Request) {
   }
 
   try {
+    assertTriggerConfigured();
     getDeepSeekApiKey();
+    if (getSandboxProvider().name === "e2b") {
+      getE2BApiKey();
+    }
   } catch (err) {
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : "缺少 DEEPSEEK_API_KEY" },
+      { error: err instanceof Error ? err.message : "服务端缺少必需配置" },
       { status: 500 }
     );
   }
@@ -74,6 +85,23 @@ export async function POST(req: Request) {
     existingTask.user_id !== auth.user.id
   ) {
     return NextResponse.json({ error: "无权访问该会话" }, { status: 403 });
+  }
+
+  if (existingTask?.active_run_id) {
+    const inspected = await inspectTriggerRun(existingTask.active_run_id);
+    if (inspected?.isActive) {
+      return NextResponse.json(
+        {
+          error: "当前会话已有后台任务正在运行，请等待完成或先点击「停止生成」",
+          activeRunId: existingTask.active_run_id,
+        },
+        { status: 409 }
+      );
+    }
+    await clearAgentTaskActiveRun({
+      id: threadId,
+      expectedRunId: existingTask.active_run_id,
+    }).catch(() => {});
   }
 
   const rawRepoInput = existingTask
@@ -97,7 +125,7 @@ export async function POST(req: Request) {
     );
   }
 
-  // 严格限制仅允许已通过 GitHub App 授权的仓库
+  // 严格校验当前用户有权访问目标 GitHub App 仓库（仅做权限预检，绝不将 Token 放进 Trigger.dev payload）
   const minted = await mintRepoScopedTokenForUser({
     userId: auth.user.id,
     userAccessToken: auth.userAccessToken,
@@ -114,22 +142,13 @@ export async function POST(req: Request) {
     );
   }
 
-  try {
-    if (getSandboxProvider().name === "e2b") {
-      getE2BApiKey();
-    }
-  } catch (err) {
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : "缺少 E2B_API_KEY" },
-      { status: 500 }
-    );
-  }
-
   const effectiveBaseBranch =
     existingTask?.base_branch?.trim() || body.baseBranch?.trim() || undefined;
   const model = resolveDeepSeekModel(body.model);
   const displayPrompt =
     slashCommand === "plan" ? `/plan ${turnInput}` : turnInput;
+
+  const baseMsgCount = await countHydratedMessagesForThread(threadId);
 
   if (existingTask) {
     await updateAgentTaskPromptIfDefault(threadId, displayPrompt);
@@ -148,19 +167,48 @@ export async function POST(req: Request) {
     });
   }
 
-  return createUnifiedAgentUiStreamResponse({
-    req,
-    threadId,
-    model,
-    githubToken: minted.token,
-    authMode: "github_app",
-    input: {
+  try {
+    const dispatched = await triggerAgentTurnRun({
+      kind: "stream",
+      threadId,
+      userId: auth.user.id,
+      model,
       turnInput,
       slashCommand,
       repoUrl: parsedRepo.htmlUrl,
       ...(effectiveBaseBranch ? { baseBranch: effectiveBaseBranch } : {}),
-    },
-  });
+    });
+
+    await setAgentTaskActiveRun({
+      id: threadId,
+      runId: dispatched.runId,
+      baseMsgCount,
+      userPrompt: displayPrompt,
+      status: "running",
+    });
+
+    return NextResponse.json({
+      threadId,
+      runId: dispatched.runId,
+      publicAccessToken: dispatched.publicAccessToken,
+      apiUrl: dispatched.apiUrl,
+    });
+  } catch (err) {
+    await clearAgentTaskActiveRun({
+      id: threadId,
+      status: "failed",
+    }).catch(() => {});
+
+    return NextResponse.json(
+      {
+        error:
+          err instanceof Error
+            ? `派发 Trigger.dev 任务失败：${err.message}`
+            : "派发 Trigger.dev 任务失败",
+      },
+      { status: 502 }
+    );
+  }
 }
 
 export async function DELETE(req: Request) {
@@ -181,7 +229,10 @@ export async function DELETE(req: Request) {
     return NextResponse.json({ error: "无权操作该会话" }, { status: 403 });
   }
 
+  if (task?.active_run_id) {
+    await cancelTriggerRunSafe(task.active_run_id);
+  }
   await destroySandboxSession(threadId, task?.sandbox_id);
-  await updateAgentTaskStatus({ id: threadId, status: "stopped" });
+  await clearAgentTaskActiveRun({ id: threadId, status: "stopped" });
   return NextResponse.json({ ok: true, threadId });
 }

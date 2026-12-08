@@ -40,11 +40,11 @@ function renderSessionStatusBadge(session: SessionItem) {
       </span>
     );
   }
-  if (session.status === "running") {
+  if (session.status === "running" || session.activeRunId) {
     return (
       <span className="inline-flex items-center gap-1 text-[10px] text-foreground">
         <span className="size-1.5 animate-pulse rounded-full bg-foreground" />
-        执行中
+        后台运行中
       </span>
     );
   }

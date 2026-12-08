@@ -1,4 +1,4 @@
-import type { UIMessage } from "ai";
+import type { UIMessage, UIMessageChunk } from "ai";
 import type { ChangedFileEntry } from "@/lib/sandbox/types";
 import type {
   AgentInterruptPayload,
@@ -90,6 +90,13 @@ export type CloudForgeUIMessage = UIMessage<
   CloudForgeMessageMetadata,
   CloudForgeDataParts
 >;
+
+export type CloudForgeUIMessageChunk = UIMessageChunk<
+  CloudForgeMessageMetadata,
+  CloudForgeDataParts
+>;
+
+export const AGENT_UI_STREAM_KEY = "cloudforge-agent-ui" as const;
 
 function normalizeInlineText(value: string): string {
   return value.replace(/\s+/g, " ").trim();

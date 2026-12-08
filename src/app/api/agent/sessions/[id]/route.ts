@@ -2,10 +2,21 @@ import type { BaseMessage } from "@langchain/core/messages";
 import { NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
 import { hydrateCheckpointMessages } from "@/lib/chat/hydrate";
-import { deleteAgentTaskById, getAgentTaskById } from "@/lib/db";
+import type { CloudForgeUIMessage } from "@/lib/chat/types";
+import {
+  clearAgentTaskActiveRun,
+  deleteAgentTaskById,
+  getAgentTaskById,
+} from "@/lib/db";
 import { getLangGraphCheckpointer } from "@/lib/db/checkpointer";
 import { destroySandboxSession } from "@/lib/sandbox/registry";
 import type { ChangedFileEntry } from "@/lib/sandbox/types";
+import {
+  cancelTriggerRunSafe,
+  createRunReadPublicToken,
+  getTriggerApiUrl,
+  inspectTriggerRun,
+} from "@/lib/trigger/server";
 import {
   type AgentInterruptPayload,
   getUnifiedAgentGraph,
@@ -40,7 +51,7 @@ export async function GET(_req: Request, context: RouteContext) {
     return NextResponse.json({ error: "无权访问该会话" }, { status: 403 });
   }
 
-  let messages: ReturnType<typeof hydrateCheckpointMessages> = [];
+  let messages: CloudForgeUIMessage[] = [];
   let changedFiles: ChangedFileEntry[] = [];
   let diff = "";
   let pendingInterrupt: AgentInterruptPayload | null = null;
@@ -90,6 +101,86 @@ export async function GET(_req: Request, context: RouteContext) {
     // 忽略读取检查点异常，仍返回基础会话元数据
   }
 
+  // 检查关联的 Trigger.dev 后台任务是否仍在运行；若活跃则签发临时只读 Token 供浏览器直连重连
+  let activeRun: {
+    runId: string;
+    publicAccessToken: string;
+    apiUrl: string;
+    status: string;
+  } | null = null;
+  let effectiveStatus = task.status;
+  let effectiveActiveRunId = task.active_run_id ?? null;
+
+  if (task.active_run_id) {
+    const inspected = await inspectTriggerRun(task.active_run_id);
+    if (inspected?.isActive) {
+      try {
+        const publicAccessToken = await createRunReadPublicToken(
+          task.active_run_id
+        );
+        activeRun = {
+          runId: task.active_run_id,
+          publicAccessToken,
+          apiUrl: getTriggerApiUrl(),
+          status: inspected.status,
+        };
+        effectiveStatus = "running";
+
+        // 裁剪检查点里本轮尚未完成的半成品 assistant 消息，避免与 Trigger.dev 流从 index 0 重放冲突
+        const baseCount =
+          typeof task.active_run_base_msg_count === "number" &&
+          task.active_run_base_msg_count >= 0
+            ? task.active_run_base_msg_count
+            : messages.length;
+        const baseMessages = messages.slice(0, baseCount);
+        const pendingPrompt = task.active_run_user_prompt?.trim();
+        if (pendingPrompt) {
+          const isPlanCmd = pendingPrompt.startsWith("/plan ");
+          baseMessages.push({
+            id: `pending-user-${task.active_run_id}`,
+            role: "user",
+            metadata: {
+              threadId,
+              ...(isPlanCmd ? { slashCommand: "plan" as const } : {}),
+            },
+            parts: [
+              {
+                type: "text",
+                text: isPlanCmd ? pendingPrompt.slice(6).trim() : pendingPrompt,
+              },
+            ],
+          });
+        }
+        messages = baseMessages;
+        // 正在运行的任务由实时流决定新的 interrupt，不展示旧的挂起态
+        pendingInterrupt = null;
+      } catch {
+        // 签发只读 token 失败时退回展示检查点快照
+      }
+    } else if (inspected) {
+      // Run 已结束但数据库尚未清理（例如外部取消/超时/崩溃）：自动自愈
+      effectiveActiveRunId = null;
+      if (effectiveStatus === "running") {
+        effectiveStatus = inspected.isCancelled
+          ? "stopped"
+          : inspected.isFailed
+            ? "failed"
+            : pendingInterrupt
+              ? pendingInterrupt.kind === "clarification"
+                ? "awaiting_clarification"
+                : pendingInterrupt.kind === "plan_review"
+                  ? "awaiting_plan_review"
+                  : "awaiting_approval"
+              : "ready";
+      }
+      await clearAgentTaskActiveRun({
+        id: threadId,
+        expectedRunId: task.active_run_id,
+        status: effectiveStatus,
+      }).catch(() => {});
+    }
+  }
+
   const sandboxMeta =
     stateSandboxId && stateWorkBranch
       ? {
@@ -108,7 +199,8 @@ export async function GET(_req: Request, context: RouteContext) {
       workBranch: stateWorkBranch || task.work_branch,
       sandboxId: stateSandboxId || task.sandbox_id,
       taskPrompt: task.task_prompt,
-      status: task.status,
+      status: effectiveStatus,
+      activeRunId: effectiveActiveRunId,
       prUrl: task.pr_url,
       prNumber: task.pr_number,
       createdAt: task.created_at,
@@ -119,6 +211,7 @@ export async function GET(_req: Request, context: RouteContext) {
     diff,
     pendingInterrupt,
     sandboxMeta,
+    activeRun,
   });
 }
 
@@ -137,6 +230,11 @@ export async function DELETE(_req: Request, context: RouteContext) {
   const task = await getAgentTaskById(threadId);
   if (task && task.user_id && task.user_id !== auth.user.id) {
     return NextResponse.json({ error: "无权删除该会话" }, { status: 403 });
+  }
+
+  // 先取消该会话正在后台执行的 Trigger.dev Run
+  if (task?.active_run_id) {
+    await cancelTriggerRunSafe(task.active_run_id);
   }
 
   let sandboxId = task?.sandbox_id ?? null;

@@ -66,6 +66,17 @@ export async function upsertUser(params: {
   return row;
 }
 
+export async function getUserById(userId: string): Promise<UserRow | null> {
+  if (!isDatabaseConfigured()) return null;
+  const db = getDrizzleDb();
+  const rows = await db
+    .select()
+    .from(users)
+    .where(eq(users.id, userId))
+    .limit(1);
+  return rows[0] ?? null;
+}
+
 export async function updateUserTokens(params: {
   userId: string;
   accessTokenEnc: string;
@@ -284,6 +295,9 @@ export async function updateAgentTaskStatus(params: {
   workBranch?: string;
   sandboxId?: string | null;
   taskPrompt?: string;
+  activeRunId?: string | null;
+  activeRunBaseMsgCount?: number | null;
+  activeRunUserPrompt?: string | null;
   prUrl?: string;
   prNumber?: number;
 }): Promise<void> {
@@ -306,11 +320,81 @@ export async function updateAgentTaskStatus(params: {
       ...(params.taskPrompt !== undefined
         ? { task_prompt: params.taskPrompt }
         : {}),
+      ...(params.activeRunId !== undefined
+        ? { active_run_id: params.activeRunId }
+        : {}),
+      ...(params.activeRunBaseMsgCount !== undefined
+        ? { active_run_base_msg_count: params.activeRunBaseMsgCount }
+        : {}),
+      ...(params.activeRunUserPrompt !== undefined
+        ? { active_run_user_prompt: params.activeRunUserPrompt }
+        : {}),
       ...(params.prUrl !== undefined ? { pr_url: params.prUrl } : {}),
       ...(params.prNumber !== undefined ? { pr_number: params.prNumber } : {}),
       updated_at: Date.now(),
     })
     .where(eq(agentTasks.id, params.id));
+}
+
+export async function setAgentTaskActiveRun(params: {
+  id: string;
+  runId: string;
+  baseMsgCount?: number | null;
+  userPrompt?: string | null;
+  status?: string;
+}): Promise<void> {
+  if (!isDatabaseConfigured()) return;
+  const db = getDrizzleDb();
+  await db
+    .update(agentTasks)
+    .set({
+      active_run_id: params.runId,
+      ...(params.baseMsgCount !== undefined
+        ? { active_run_base_msg_count: params.baseMsgCount }
+        : {}),
+      ...(params.userPrompt !== undefined
+        ? { active_run_user_prompt: params.userPrompt }
+        : {}),
+      ...(params.status !== undefined ? { status: params.status } : {}),
+      updated_at: Date.now(),
+    })
+    .where(eq(agentTasks.id, params.id));
+}
+
+export async function clearAgentTaskActiveRun(params: {
+  id: string;
+  expectedRunId?: string;
+  status?: string;
+}): Promise<void> {
+  if (!isDatabaseConfigured()) return;
+  const db = getDrizzleDb();
+  const condition = params.expectedRunId
+    ? sql`${agentTasks.id} = ${params.id} AND (${agentTasks.active_run_id} = ${params.expectedRunId} OR ${agentTasks.active_run_id} IS NULL)`
+    : eq(agentTasks.id, params.id);
+
+  await db
+    .update(agentTasks)
+    .set({
+      active_run_id: null,
+      active_run_base_msg_count: null,
+      active_run_user_prompt: null,
+      ...(params.status !== undefined ? { status: params.status } : {}),
+      updated_at: Date.now(),
+    })
+    .where(condition);
+}
+
+export async function getAgentTaskByActiveRunId(
+  runId: string
+): Promise<AgentTaskRow | null> {
+  if (!isDatabaseConfigured()) return null;
+  const db = getDrizzleDb();
+  const rows = await db
+    .select()
+    .from(agentTasks)
+    .where(eq(agentTasks.active_run_id, runId))
+    .limit(1);
+  return rows[0] ?? null;
 }
 
 export async function updateAgentTaskPromptIfDefault(

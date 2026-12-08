@@ -53,6 +53,7 @@ export interface SessionItem {
   sandboxId: string | null;
   taskPrompt: string;
   status: string;
+  activeRunId?: string | null;
   prUrl: string | null;
   prNumber: number | null;
   createdAt: number;
@@ -103,6 +104,7 @@ export interface WorkbenchState {
 
   // 4. Active Session & Streaming Telemetry
   threadId: string | null;
+  activeRunId: string | null;
   authMode: string | null;
   sandboxMeta: SandboxMeta | null;
   sessionInitStatus: SessionInitStatus;
@@ -175,6 +177,7 @@ export interface WorkbenchActions {
   }) => void;
   applyTurnMode: (mode: AgentTurnMode) => void;
   setSandboxMeta: (meta: SandboxMeta | null) => void;
+  setActiveRunId: (runId: string | null) => void;
   setPhaseBanner: (banner: string) => void;
   setActiveTurnMode: (mode: AgentTurnMode | null) => void;
   applyDiff: (changedFiles: ChangedFileEntry[], diff: string) => void;

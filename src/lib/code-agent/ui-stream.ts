@@ -3,10 +3,11 @@ import type { Command } from "@langchain/langgraph";
 import { createUIMessageStream, createUIMessageStreamResponse } from "ai";
 import {
   type CloudForgeUIMessage,
+  type CloudForgeUIMessageChunk,
   type UsageInfo,
   summarizeToolArgs,
 } from "@/lib/chat/types";
-import { updateAgentTaskStatus } from "@/lib/db";
+import { clearAgentTaskActiveRun, updateAgentTaskStatus } from "@/lib/db";
 import { extractChunkText, extractReasoningText } from "@/lib/llm/deepseek";
 import { createDsmlStreamFilter } from "@/lib/llm/dsml";
 import { redactSecrets } from "@/lib/sandbox/types";
@@ -33,8 +34,9 @@ function isAbortError(err: unknown): boolean {
   );
 }
 
-export interface StreamUnifiedAgentParams {
-  req: Request;
+export interface CreateUnifiedAgentUiStreamParams {
+  signal?: AbortSignal;
+  runId?: string;
   threadId: string;
   model: string;
   githubToken?: string;
@@ -47,16 +49,24 @@ export interface StreamUnifiedAgentParams {
         baseBranch?: string;
       }
     | Command;
+  onFatalError?: (err: Error) => void;
 }
 
-export function createUnifiedAgentUiStreamResponse({
-  req,
+export interface StreamUnifiedAgentParams
+  extends Omit<CreateUnifiedAgentUiStreamParams, "signal"> {
+  req: Request;
+}
+
+export function createUnifiedAgentUiStream({
+  signal,
+  runId,
   threadId,
   model,
   githubToken,
   authMode = "public",
   input,
-}: StreamUnifiedAgentParams): Response {
+  onFatalError,
+}: CreateUnifiedAgentUiStreamParams): ReadableStream<CloudForgeUIMessageChunk> {
   const effectiveToken = githubToken?.trim() || undefined;
   const secrets = [
     effectiveToken,
@@ -64,9 +74,10 @@ export function createUnifiedAgentUiStreamResponse({
     process.env.E2B_API_KEY,
     process.env.DEEPSEEK_API_KEY,
     process.env.GITHUB_APP_CLIENT_SECRET,
+    process.env.TRIGGER_SECRET_KEY,
   ];
 
-  const stream = createUIMessageStream<CloudForgeUIMessage>({
+  return createUIMessageStream<CloudForgeUIMessage>({
     onError: (err) => {
       const rawMessage =
         err instanceof Error ? err.message : "Agent 执行失败";
@@ -182,11 +193,11 @@ export function createUnifiedAgentUiStreamResponse({
           },
           recursionLimit: resolveGraphRecursionLimit(),
           streamMode: ["custom", "messages", "updates"],
-          signal: req.signal,
+          ...(signal ? { signal } : {}),
         });
 
         for await (const [mode, payload] of graphStream) {
-          if (req.signal.aborted) break;
+          if (signal?.aborted) break;
 
           if (mode === "custom") {
             const customEvent = payload as UnifiedAgentCustomEvent;
@@ -447,8 +458,9 @@ export function createUnifiedAgentUiStreamResponse({
                       ? "awaiting_plan_review"
                       : "awaiting_approval";
 
-                await updateAgentTaskStatus({
+                await clearAgentTaskActiveRun({
                   id: threadId,
+                  expectedRunId: runId,
                   status: nextDbStatus,
                 });
 
@@ -465,51 +477,81 @@ export function createUnifiedAgentUiStreamResponse({
           }
         }
 
-        if (!req.signal.aborted) {
-          closeActiveSegments();
-
-          if (!interrupted) {
-            if (cleanedUpSandbox) {
-              await updateAgentTaskStatus({
-                id: threadId,
-                status: createdPr ? "pr_created" : "completed",
-                sandboxId: null,
-              });
-            } else {
-              await updateAgentTaskStatus({
-                id: threadId,
-                status: "ready",
-              });
-            }
-          }
-
-          writer.write({
-            type: "finish",
-            finishReason: "stop",
-            messageMetadata: {
-              model,
-              threadId,
-              ...(turnMode ? { turnMode } : {}),
-              ...(usage ? { usage } : {}),
-            },
-          });
+        if (signal?.aborted) {
+          await clearAgentTaskActiveRun({
+            id: threadId,
+            expectedRunId: runId,
+            status: "stopped",
+          }).catch(() => {});
+          return;
         }
+
+        closeActiveSegments();
+
+        if (!interrupted) {
+          if (cleanedUpSandbox) {
+            await updateAgentTaskStatus({
+              id: threadId,
+              status: createdPr ? "pr_created" : "completed",
+              sandboxId: null,
+            });
+            await clearAgentTaskActiveRun({
+              id: threadId,
+              expectedRunId: runId,
+            });
+          } else {
+            await clearAgentTaskActiveRun({
+              id: threadId,
+              expectedRunId: runId,
+              status: "ready",
+            });
+          }
+        }
+
+        writer.write({
+          type: "finish",
+          finishReason: "stop",
+          messageMetadata: {
+            model,
+            threadId,
+            ...(turnMode ? { turnMode } : {}),
+            ...(usage ? { usage } : {}),
+          },
+        });
       } catch (err) {
-        if (req.signal.aborted || isAbortError(err)) {
+        if (signal?.aborted || isAbortError(err)) {
+          await clearAgentTaskActiveRun({
+            id: threadId,
+            expectedRunId: runId,
+            status: "stopped",
+          }).catch(() => {});
           return;
         }
         closeActiveSegments();
-        await updateAgentTaskStatus({
+        await clearAgentTaskActiveRun({
           id: threadId,
+          expectedRunId: runId,
           status: "failed",
         }).catch(() => {});
         const safeErr = redactSecrets(
           err instanceof Error ? err.message : "Agent 执行失败",
           secrets
         );
-        throw new Error(safeErr);
+        const safeError = new Error(safeErr);
+        onFatalError?.(safeError);
+        throw safeError;
       }
     },
+  });
+}
+
+export function createUnifiedAgentUiStreamResponse({
+  req,
+  ...rest
+}: StreamUnifiedAgentParams): Response {
+  const stream = createUnifiedAgentUiStream({
+    ...rest,
+    signal: req.signal,
   });
 
   return createUIMessageStreamResponse({
