@@ -3,6 +3,11 @@ import path from "node:path";
 export interface ExecOptions {
   cwd?: string;
   timeoutMs?: number;
+  /**
+   * 限制 stdout / stderr 的截断字符数；默认使用 MAX_TOOL_OUTPUT_CHARS（12,000）。
+   * 传 `Infinity` 或 `0` 表示不截断（用于 git diff 等结构化输出）。
+   */
+  maxOutputChars?: number;
   onStdout?: (chunk: string) => void;
   onStderr?: (chunk: string) => void;
 }
@@ -45,6 +50,8 @@ export interface SandboxProvider {
 
 export const DEFAULT_REPO_DIR = "/home/user/repo";
 export const MAX_TOOL_OUTPUT_CHARS = 12_000;
+// Unified Diff 上限 400KB（远低于 Trigger.dev Realtime Stream 单条记录限制，且按文件边界截断不破坏 patch 结构）
+export const MAX_GIT_DIFF_CHARS = 400_000;
 export const DEFAULT_SANDBOX_TIMEOUT_MS = 30 * 60 * 1000;
 
 /**
@@ -113,11 +120,46 @@ export function truncateOutput(
   text: string,
   maxChars = MAX_TOOL_OUTPUT_CHARS
 ): string {
-  if (text.length <= maxChars) return text;
+  if (!Number.isFinite(maxChars) || maxChars <= 0 || text.length <= maxChars) {
+    return text;
+  }
   const headSize = Math.floor(maxChars * 0.6);
   const tailSize = maxChars - headSize;
   const omitted = text.length - maxChars;
   return `${text.slice(0, headSize)}\n\n... [已省略 ${omitted} 个字符] ...\n\n${text.slice(-tailSize)}`;
+}
+
+/**
+ * 按 `diff --git ` 文件边界裁剪超大 Unified Diff，避免从补丁中间切断导致 `@pierre/diffs` 解析丢文件或 `git apply` 失败。
+ */
+export function truncateUnifiedDiffByFile(
+  diff: string,
+  maxChars = MAX_GIT_DIFF_CHARS
+): string {
+  if (!diff || diff.length <= maxChars) {
+    return diff;
+  }
+
+  const sections = diff.split(/(?=^diff --git )/m).filter(Boolean);
+  if (sections.length <= 1) {
+    return diff.slice(0, maxChars);
+  }
+
+  const kept: string[] = [];
+  let total = 0;
+  for (const section of sections) {
+    if (total + section.length > maxChars && kept.length > 0) {
+      break;
+    }
+    if (section.length > maxChars && kept.length === 0) {
+      kept.push(section.slice(0, maxChars));
+      break;
+    }
+    kept.push(section);
+    total += section.length;
+  }
+
+  return kept.join("").trimEnd();
 }
 
 /**

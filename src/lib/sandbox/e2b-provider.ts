@@ -5,12 +5,15 @@ import {
   DEFAULT_REPO_DIR,
   type ExecOptions,
   type ExecResult,
+  MAX_GIT_DIFF_CHARS,
+  MAX_TOOL_OUTPUT_CHARS,
   type SandboxProvider,
   type SandboxSession,
   resolveRepoPath,
   resolveSandboxTimeoutMs,
   shellQuote,
   truncateOutput,
+  truncateUnifiedDiffByFile,
 } from "@/lib/sandbox/types";
 
 const DEFAULT_COMMAND_TIMEOUT_MS = 60 * 1000;
@@ -24,6 +27,15 @@ export function getE2BApiKey(): string {
     );
   }
   return apiKey;
+}
+
+/**
+ * 可选：自定义 E2B 沙箱模板名称或 ID（如 `cloudforge-sandbox`）。
+ * E2B 默认 base 模板仅 512MB 内存，运行 tsc / next build 等容易 OOM；
+ * 可通过 `bun run e2b:build-template` 构建 4GB+ 内存模板并在 Vercel 与 Trigger.dev 同时配置 E2B_TEMPLATE。
+ */
+export function getE2BTemplate(): string | undefined {
+  return process.env.E2B_TEMPLATE?.trim() || undefined;
 }
 
 class E2BSandboxSession implements SandboxSession {
@@ -42,6 +54,7 @@ class E2BSandboxSession implements SandboxSession {
   async exec(command: string, opts?: ExecOptions): Promise<ExecResult> {
     const cwd = opts?.cwd ?? this.repoDir;
     const timeoutMs = opts?.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
+    const maxOutputChars = opts?.maxOutputChars ?? MAX_TOOL_OUTPUT_CHARS;
 
     try {
       const result = await this.sandbox.commands.run(command, {
@@ -52,16 +65,16 @@ class E2BSandboxSession implements SandboxSession {
       });
 
       return {
-        stdout: truncateOutput(result.stdout ?? ""),
-        stderr: truncateOutput(result.stderr ?? ""),
+        stdout: truncateOutput(result.stdout ?? "", maxOutputChars),
+        stderr: truncateOutput(result.stderr ?? "", maxOutputChars),
         exitCode: result.exitCode ?? 0,
       };
     } catch (err) {
       // E2B 在命令退出码非 0 时会抛出 CommandExitError，将其转为结构化结果供 Agent 自我纠错
       if (err instanceof CommandExitError) {
         return {
-          stdout: truncateOutput(err.stdout ?? ""),
-          stderr: truncateOutput(err.stderr ?? err.message ?? ""),
+          stdout: truncateOutput(err.stdout ?? "", maxOutputChars),
+          stderr: truncateOutput(err.stderr ?? err.message ?? "", maxOutputChars),
           exitCode: err.exitCode ?? 1,
         };
       }
@@ -106,6 +119,7 @@ class E2BSandboxSession implements SandboxSession {
     const result = await this.exec("git status --porcelain", {
       cwd: this.repoDir,
       timeoutMs: 15_000,
+      maxOutputChars: 100_000,
     });
     if (result.exitCode !== 0 || !result.stdout.trim()) {
       return [];
@@ -123,11 +137,20 @@ class E2BSandboxSession implements SandboxSession {
   async getGitDiff(): Promise<string> {
     // 使用 git add -N 暂存新文件的路径意图（不修改内容），使新建文件也能包含在 unified diff 中
     await this.exec("git add -N .", { cwd: this.repoDir, timeoutMs: 15_000 });
-    const diffRes = await this.exec("git diff --no-color", {
+    // 优先使用 `git diff HEAD` 同时覆盖已暂存、未暂存与新文件变更；空仓库无 HEAD 时回退到 `git diff`
+    let diffRes = await this.exec("git diff HEAD --no-color", {
       cwd: this.repoDir,
       timeoutMs: 20_000,
+      maxOutputChars: Infinity,
     });
-    return diffRes.stdout.trim();
+    if (diffRes.exitCode !== 0) {
+      diffRes = await this.exec("git diff --no-color", {
+        cwd: this.repoDir,
+        timeoutMs: 20_000,
+        maxOutputChars: Infinity,
+      });
+    }
+    return truncateUnifiedDiffByFile(diffRes.stdout.trim(), MAX_GIT_DIFF_CHARS);
   }
 
   async keepAlive(
@@ -172,11 +195,15 @@ export class E2BSandboxProvider implements SandboxProvider {
 
   async create(opts?: CreateSandboxOptions): Promise<SandboxSession> {
     const apiKey = getE2BApiKey();
-    const sandbox = await Sandbox.create({
+    const template = getE2BTemplate();
+    const createOpts = {
       apiKey,
       timeoutMs: opts?.timeoutMs ?? resolveSandboxTimeoutMs(),
       metadata: opts?.metadata,
-    });
+    };
+    const sandbox = template
+      ? await Sandbox.create(template, createOpts)
+      : await Sandbox.create(createOpts);
     return new E2BSandboxSession(sandbox, DEFAULT_REPO_DIR);
   }
 

@@ -1,0 +1,67 @@
+name: Build E2B Sandbox Template (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      template_name:
+        description: "E2B template alias/name"
+        required: false
+        type: string
+        default: "cloudforge-sandbox"
+      cpu_count:
+        description: "vCPU count for the E2B sandbox template"
+        required: false
+        type: choice
+        default: "4"
+        options:
+          - "2"
+          - "4"
+          - "8"
+      memory_mb:
+        description: "RAM in MiB for the E2B sandbox template"
+        required: false
+        type: choice
+        default: "4096"
+        options:
+          - "2048"
+          - "4096"
+          - "8192"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-e2b-template
+  cancel-in-progress: false
+
+jobs:
+  build-template:
+    name: Build & Publish E2B Custom Template
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Validate E2B_API_KEY secret
+        env:
+          E2B_API_KEY: ${{ secrets.E2B_API_KEY }}
+        run: |
+          if [ -z "$E2B_API_KEY" ]; then
+            echo "::error::Missing required GitHub secret: E2B_API_KEY"
+            exit 1
+          fi
+
+      - name: Build E2B template in cloud
+        env:
+          E2B_API_KEY: ${{ secrets.E2B_API_KEY }}
+          E2B_TEMPLATE_NAME: ${{ inputs.template_name }}
+          E2B_TEMPLATE_CPU: ${{ inputs.cpu_count }}
+          E2B_TEMPLATE_MEMORY_MB: ${{ inputs.memory_mb }}
+        run: bun run e2b:build-template

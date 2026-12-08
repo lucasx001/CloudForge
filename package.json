@@ -13,7 +13,8 @@
     "db:push": "drizzle-kit push",
     "db:studio": "drizzle-kit studio",
     "trigger:dev": "trigger dev",
-    "trigger:deploy": "trigger deploy"
+    "trigger:deploy": "trigger deploy",
+    "e2b:build-template": "bun scripts/build-e2b-template.ts"
   },
   "dependencies": {
     "@ai-sdk/react": "^4.0.196",

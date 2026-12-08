@@ -101,7 +101,9 @@ export const PierreDiffList = React.memo(function PierreDiffList({
   const fileDiffs = useMemo<FileDiffMetadata[]>(() => {
     if (!diff.trim()) return [];
     const patches = parsePatchFiles(diff);
-    return patches.flatMap((patch) => patch.files);
+    return patches
+      .flatMap((patch) => patch.files)
+      .filter((file) => Boolean(file.name || file.prevName));
   }, [diff]);
 
   const baseOptions = useMemo<FileDiffOptions<undefined, undefined>>(
