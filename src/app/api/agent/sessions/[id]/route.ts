@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
 import { hydrateCheckpointMessages } from "@/lib/chat/hydrate";
 import type { CloudForgeUIMessage } from "@/lib/chat/types";
+import { syncSessionPrState } from "@/lib/code-agent/pr-lifecycle";
 import {
   clearAgentTaskActiveRun,
   deleteAgentTaskById,
@@ -111,15 +112,33 @@ export async function GET(_req: Request, context: RouteContext) {
   let effectiveStatus = task.status;
   let effectiveActiveRunId = task.active_run_id ?? null;
 
-  if (task.active_run_id) {
-    const inspected = await inspectTriggerRun(task.active_run_id);
+  // 若会话已关联 PR，打开会话时实时同步 GitHub PR 状态（merged / closed 时立即销毁对应沙箱）
+  const prSync = await syncSessionPrState({
+    task,
+    userId: auth.user.id,
+    userAccessToken: auth.userAccessToken,
+    sandboxIdHint: stateSandboxId || null,
+  });
+
+  if (prSync.prState === "merged" || prSync.prState === "closed") {
+    effectiveStatus = prSync.updatedStatus;
+    effectiveActiveRunId = null;
+    stateSandboxId = "";
+    pendingInterrupt = null;
+  } else if (prSync.updatedStatus !== task.status) {
+    effectiveStatus = prSync.updatedStatus;
+  }
+
+  if (effectiveActiveRunId) {
+    const activeRunIdToInspect = effectiveActiveRunId;
+    const inspected = await inspectTriggerRun(activeRunIdToInspect);
     if (inspected?.isActive) {
       try {
         const publicAccessToken = await createRunReadPublicToken(
-          task.active_run_id
+          activeRunIdToInspect
         );
         activeRun = {
-          runId: task.active_run_id,
+          runId: activeRunIdToInspect,
           publicAccessToken,
           apiUrl: getTriggerApiUrl(),
           status: inspected.status,
@@ -137,7 +156,7 @@ export async function GET(_req: Request, context: RouteContext) {
         if (pendingPrompt) {
           const isPlanCmd = pendingPrompt.startsWith("/plan ");
           baseMessages.push({
-            id: `pending-user-${task.active_run_id}`,
+            id: `pending-user-${activeRunIdToInspect}`,
             role: "user",
             metadata: {
               threadId,
@@ -171,11 +190,13 @@ export async function GET(_req: Request, context: RouteContext) {
                 : pendingInterrupt.kind === "plan_review"
                   ? "awaiting_plan_review"
                   : "awaiting_approval"
-              : "ready";
+              : prSync.prState === "open"
+                ? "pr_open"
+                : "ready";
       }
       await clearAgentTaskActiveRun({
         id: threadId,
-        expectedRunId: task.active_run_id,
+        expectedRunId: activeRunIdToInspect,
         status: effectiveStatus,
       }).catch(() => {});
     }
@@ -197,12 +218,16 @@ export async function GET(_req: Request, context: RouteContext) {
       repoFullName: task.repo_full_name,
       baseBranch: stateBaseBranch || task.base_branch,
       workBranch: stateWorkBranch || task.work_branch,
-      sandboxId: stateSandboxId || task.sandbox_id,
+      sandboxId:
+        prSync.prState === "merged" || prSync.prState === "closed"
+          ? null
+          : stateSandboxId || task.sandbox_id,
       taskPrompt: task.task_prompt,
       status: effectiveStatus,
       activeRunId: effectiveActiveRunId,
-      prUrl: task.pr_url,
-      prNumber: task.pr_number,
+      prUrl: prSync.prUrl ?? task.pr_url,
+      prNumber: prSync.prNumber ?? task.pr_number,
+      prState: prSync.prState,
       createdAt: task.created_at,
       updatedAt: task.updated_at,
     },
@@ -212,6 +237,7 @@ export async function GET(_req: Request, context: RouteContext) {
     pendingInterrupt,
     sandboxMeta,
     activeRun,
+    prState: prSync.prState,
   });
 }
 

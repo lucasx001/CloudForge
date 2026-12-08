@@ -1,10 +1,12 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import React, { useCallback } from "react";
+import React, { useCallback, useEffect, useRef } from "react";
+import { ClosedPrReopenDialog } from "@/components/workbench/closed-pr-reopen-dialog";
 import { ConversationTimeline } from "@/components/workbench/conversation-timeline";
 import { NewSessionDialog } from "@/components/workbench/new-session-dialog";
 import { PromptComposer } from "@/components/workbench/prompt-composer";
+import { ResizeHandle } from "@/components/workbench/resize-handle";
 import { ReviewDiffPanel } from "@/components/workbench/review-diff-panel";
 import { WorkbenchBanners } from "@/components/workbench/workbench-banners";
 import { WorkbenchHeader } from "@/components/workbench/workbench-header";
@@ -19,8 +21,26 @@ import {
 } from "@/hooks/use-workbench-chat";
 import type { AuthorizedRepository } from "@/lib/github-app/client";
 import type { ClarificationAnswerItem } from "@/lib/unified-agent/graph";
-import { cn } from "@/lib/utils";
-import { useWorkbenchStore } from "@/stores/workbench-store-provider";
+import {
+  useWorkbenchStore,
+  useWorkbenchStoreApi,
+} from "@/stores/workbench-store-provider";
+
+const DEFAULT_SIDEBAR_WIDTH = 272;
+const MIN_SIDEBAR_WIDTH = 210;
+const MAX_SIDEBAR_WIDTH = 440;
+
+const DEFAULT_DIFF_PANEL_WIDTH = 560;
+const MIN_DIFF_PANEL_WIDTH = 340;
+const MIN_CONVERSATION_WIDTH = 320;
+
+const SIDEBAR_WIDTH_STORAGE_KEY = "cloudforge.sidebarWidth";
+const SIDEBAR_COLLAPSED_STORAGE_KEY = "cloudforge.sidebarCollapsed";
+const DIFF_WIDTH_STORAGE_KEY = "cloudforge.diffPanelWidth";
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(Math.max(Math.round(value), min), Math.max(min, max));
+}
 
 const PlanDocPreviewSheet = dynamic(
   () =>
@@ -38,8 +58,117 @@ const PlanDocPreviewSheet = dynamic(
 export function WorkbenchShell() {
   useAuthBootstrap();
 
+  const storeApi = useWorkbenchStoreApi();
+  const mainRef = useRef<HTMLElement | null>(null);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const sidebarWidthRef = useRef(DEFAULT_SIDEBAR_WIDTH);
+  const diffPanelWidthRef = useRef(DEFAULT_DIFF_PANEL_WIDTH);
+
   const diffPanelOpen = useWorkbenchStore((s) => s.diffPanelOpen);
+  const desktopSidebarCollapsed = useWorkbenchStore(
+    (s) => s.desktopSidebarCollapsed
+  );
   const hasPreviewPlanDoc = useWorkbenchStore((s) => Boolean(s.previewPlanDoc));
+
+  const applySidebarWidth = useCallback((rawWidth: number) => {
+    const clamped = clamp(rawWidth, MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+    sidebarWidthRef.current = clamped;
+    mainRef.current?.style.setProperty("--sidebar-width", `${clamped}px`);
+    return clamped;
+  }, []);
+
+  const applyDiffPanelWidth = useCallback((rawWidth: number) => {
+    const containerWidth = splitContainerRef.current?.clientWidth ?? 1200;
+    const maxAllowed = Math.max(
+      MIN_DIFF_PANEL_WIDTH,
+      Math.min(containerWidth - MIN_CONVERSATION_WIDTH, Math.floor(containerWidth * 0.72))
+    );
+    const clamped = clamp(rawWidth, MIN_DIFF_PANEL_WIDTH, maxAllowed);
+    diffPanelWidthRef.current = clamped;
+    mainRef.current?.style.setProperty("--diff-panel-width", `${clamped}px`);
+    return clamped;
+  }, []);
+
+  // 客户端首次挂载时恢复用户上次拖拽的面板宽度与侧边栏折叠状态（SSR 安全，不产生 hydration mismatch）
+  useEffect(() => {
+    try {
+      const savedSidebarWidth = Number.parseInt(
+        window.localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY) ?? "",
+        10
+      );
+      if (Number.isFinite(savedSidebarWidth)) {
+        applySidebarWidth(savedSidebarWidth);
+      }
+
+      const savedDiffWidth = Number.parseInt(
+        window.localStorage.getItem(DIFF_WIDTH_STORAGE_KEY) ?? "",
+        10
+      );
+      if (Number.isFinite(savedDiffWidth)) {
+        applyDiffPanelWidth(savedDiffWidth);
+      }
+
+      if (window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === "1") {
+        storeApi.getState().setDesktopSidebarCollapsed(true);
+      }
+    } catch {
+      // 忽略隐私模式 localStorage 异常
+    }
+  }, [applyDiffPanelWidth, applySidebarWidth, storeApi]);
+
+  const getSidebarWidth = useCallback(() => sidebarWidthRef.current, []);
+  const handleSidebarResize = useCallback(
+    (nextWidth: number) => {
+      applySidebarWidth(nextWidth);
+    },
+    [applySidebarWidth]
+  );
+  const handleSidebarResizeEnd = useCallback(
+    (finalWidth: number) => {
+      const clamped = applySidebarWidth(finalWidth);
+      try {
+        window.localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(clamped));
+      } catch {
+        // ignore
+      }
+    },
+    [applySidebarWidth]
+  );
+  const handleSidebarWidthReset = useCallback(() => {
+    const clamped = applySidebarWidth(DEFAULT_SIDEBAR_WIDTH);
+    try {
+      window.localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(clamped));
+    } catch {
+      // ignore
+    }
+  }, [applySidebarWidth]);
+
+  const getDiffPanelWidth = useCallback(() => diffPanelWidthRef.current, []);
+  const handleDiffResize = useCallback(
+    (nextWidth: number) => {
+      applyDiffPanelWidth(nextWidth);
+    },
+    [applyDiffPanelWidth]
+  );
+  const handleDiffResizeEnd = useCallback(
+    (finalWidth: number) => {
+      const clamped = applyDiffPanelWidth(finalWidth);
+      try {
+        window.localStorage.setItem(DIFF_WIDTH_STORAGE_KEY, String(clamped));
+      } catch {
+        // ignore
+      }
+    },
+    [applyDiffPanelWidth]
+  );
+  const handleDiffWidthReset = useCallback(() => {
+    const clamped = applyDiffPanelWidth(DEFAULT_DIFF_PANEL_WIDTH);
+    try {
+      window.localStorage.setItem(DIFF_WIDTH_STORAGE_KEY, String(clamped));
+    } catch {
+      // ignore
+    }
+  }, [applyDiffPanelWidth]);
 
   const {
     messages,
@@ -53,6 +182,7 @@ export function WorkbenchShell() {
     resumePublishInterrupt,
     resumePlanReview,
     resumeClarification,
+    reopenClosedPr,
     stopGeneration,
   } = useWorkbenchChat();
 
@@ -105,16 +235,34 @@ export function WorkbenchShell() {
     [resumeClarification]
   );
 
+  const handleReopenPr = useCallback(() => {
+    void reopenClosedPr();
+  }, [reopenClosedPr]);
+
   const handleStop = useCallback(() => {
     void stopGeneration();
   }, [stopGeneration]);
 
   return (
-    <main className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
+    <main
+      ref={mainRef}
+      className="flex h-screen w-screen overflow-hidden bg-background text-foreground"
+    >
       <WorkbenchSidebar
         onSelectSession={handleSelectSession}
         onDeleteSession={handleDeleteSession}
       />
+
+      {!desktopSidebarCollapsed ? (
+        <ResizeHandle
+          direction="right"
+          label="拖拽调整左侧边栏宽度"
+          getCurrentWidth={getSidebarWidth}
+          onResize={handleSidebarResize}
+          onResizeEnd={handleSidebarResizeEnd}
+          onReset={handleSidebarWidthReset}
+        />
+      ) : null}
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <WorkbenchHeader />
@@ -122,14 +270,10 @@ export function WorkbenchShell() {
         <WorkbenchStatusBar running={running} onStop={handleStop} />
 
         <div
-          className={cn(
-            "grid min-h-0 flex-1",
-            diffPanelOpen
-              ? "grid-cols-1 lg:grid-cols-[minmax(0,1.05fr)_minmax(0,0.95fr)]"
-              : "grid-cols-1"
-          )}
+          ref={splitContainerRef}
+          className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row"
         >
-          <section className="flex min-h-0 flex-col overflow-hidden">
+          <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
             <ConversationTimeline
               messages={messages}
               running={running}
@@ -147,11 +291,23 @@ export function WorkbenchShell() {
             />
           </section>
 
+          {diffPanelOpen ? (
+            <ResizeHandle
+              direction="left"
+              label="拖拽调整右侧 Diff 面板宽度"
+              getCurrentWidth={getDiffPanelWidth}
+              onResize={handleDiffResize}
+              onResizeEnd={handleDiffResizeEnd}
+              onReset={handleDiffWidthReset}
+            />
+          ) : null}
+
           <ReviewDiffPanel running={running} onResume={handleResumePublish} />
         </div>
       </div>
 
       <NewSessionDialog onCreateSession={handleCreateSession} />
+      <ClosedPrReopenDialog onReopenPr={handleReopenPr} />
       {hasPreviewPlanDoc ? (
         <PlanDocPreviewSheet
           running={running}

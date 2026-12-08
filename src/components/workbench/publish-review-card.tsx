@@ -1,7 +1,7 @@
 "use client";
 
 import React from "react";
-import { GitPullRequest } from "lucide-react";
+import { ExternalLink, GitPullRequest } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type { PublishResumeAction } from "@/hooks/use-workbench-chat";
@@ -30,13 +30,31 @@ export const PublishReviewCard = React.memo(function PublishReviewCard({
 }: PublishReviewCardProps) {
   const canCreatePr =
     interrupt.changedFiles.length > 0 || Boolean(interrupt.diff.trim());
+  const isUpdatingExistingPr = Boolean(interrupt.existingPrNumber);
 
   return (
     <div className="flex flex-col gap-3 rounded-lg border border-foreground/25 bg-secondary/40 p-4">
       <div className="space-y-1">
-        <div className="flex items-center gap-2 text-xs font-semibold tracking-tight text-foreground">
-          <GitPullRequest className="size-3.5" />
-          <span>云端改动已就绪 · 请审阅 Diff 并选择交付方式</span>
+        <div className="flex items-center justify-between gap-2 text-xs font-semibold tracking-tight text-foreground">
+          <span className="flex items-center gap-2">
+            <GitPullRequest className="size-3.5" />
+            <span>
+              {isUpdatingExistingPr
+                ? `新改动已就绪 · 审阅后可推送更新到 PR #${interrupt.existingPrNumber}`
+                : "云端改动已就绪 · 请审阅 Diff 并选择交付方式"}
+            </span>
+          </span>
+          {interrupt.existingPrUrl && interrupt.existingPrNumber ? (
+            <a
+              href={interrupt.existingPrUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] font-normal text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+            >
+              PR #{interrupt.existingPrNumber}
+              <ExternalLink className="size-3" />
+            </a>
+          ) : null}
         </div>
         <div className="font-mono text-[11px] text-muted-foreground">
           {interrupt.repoFullName} ({interrupt.workBranch} →{" "}
@@ -49,14 +67,18 @@ export const PublishReviewCard = React.memo(function PublishReviewCard({
         value={prTitle}
         disabled={running}
         onChange={(e) => onPrTitleChange(e.target.value)}
-        placeholder="Pull Request 标题..."
+        placeholder={
+          isUpdatingExistingPr
+            ? "本次提交说明（Commit Message）..."
+            : "Pull Request 标题..."
+        }
         className="h-9 bg-background text-xs shadow-none"
       />
 
       {!hasWriteAccess ? (
         <div className="text-xs text-muted-foreground">
           提示：当前仓库未获得 GitHub App
-          写权限授权，请先授权后再创建 PR；也可直接复制下方 Diff。
+          写权限授权，请先授权后再推送 PR；也可直接复制下方 Diff。
         </div>
       ) : null}
 
@@ -69,7 +91,9 @@ export const PublishReviewCard = React.memo(function PublishReviewCard({
           className="h-8 gap-1.5 text-xs font-medium shadow-none"
         >
           <GitPullRequest className="size-3.5" />
-          推送分支并创建 PR
+          {isUpdatingExistingPr
+            ? `推送新提交更新 PR #${interrupt.existingPrNumber}`
+            : "推送分支并创建 PR"}
         </Button>
 
         <Button
@@ -80,7 +104,7 @@ export const PublishReviewCard = React.memo(function PublishReviewCard({
           onClick={() => onAction("finish")}
           className="h-8 border-border bg-background text-xs font-medium text-foreground shadow-none hover:bg-accent"
         >
-          仅保留 Diff 并销毁沙箱
+          暂不推送（保留沙箱）
         </Button>
       </div>
 

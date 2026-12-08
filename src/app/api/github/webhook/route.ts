@@ -1,5 +1,10 @@
 import { NextResponse } from "next/server";
-import { deleteInstallationById } from "@/lib/db";
+import { finalizeCompletedPrSession } from "@/lib/code-agent/pr-lifecycle";
+import {
+  deleteInstallationById,
+  findAgentTasksByPr,
+  updateAgentTaskStatus,
+} from "@/lib/db";
 import { verifyGitHubWebhookSignature } from "@/lib/github-app/client";
 
 export const runtime = "nodejs";
@@ -28,6 +33,13 @@ export async function POST(req: Request) {
   let payload: {
     action?: string;
     installation?: { id?: number };
+    repository?: { full_name?: string };
+    pull_request?: {
+      number?: number;
+      merged?: boolean;
+      merged_at?: string | null;
+      state?: string;
+    };
   };
   try {
     payload = JSON.parse(rawBody) as typeof payload;
@@ -41,6 +53,41 @@ export async function POST(req: Request) {
     typeof payload.installation?.id === "number"
   ) {
     await deleteInstallationById(payload.installation.id);
+  }
+
+  // PR 合并或关闭即视为会话完成：立即销毁对应 E2B 沙箱并更新会话状态
+  if (
+    event === "pull_request" &&
+    typeof payload.repository?.full_name === "string" &&
+    typeof payload.pull_request?.number === "number"
+  ) {
+    const repoFullName = payload.repository.full_name;
+    const prNumber = payload.pull_request.number;
+    const matchedTasks = await findAgentTasksByPr(repoFullName, prNumber);
+
+    if (payload.action === "closed") {
+      const prState: "merged" | "closed" =
+        payload.pull_request.merged || Boolean(payload.pull_request.merged_at)
+          ? "merged"
+          : "closed";
+      await Promise.all(
+        matchedTasks.map((task) =>
+          finalizeCompletedPrSession({
+            task,
+            prState,
+          })
+        )
+      );
+    } else if (payload.action === "reopened") {
+      await Promise.all(
+        matchedTasks.map((task) =>
+          updateAgentTaskStatus({
+            id: task.id,
+            status: "pr_open",
+          })
+        )
+      );
+    }
   }
 
   return NextResponse.json({ ok: true, event });

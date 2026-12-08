@@ -3,6 +3,7 @@
 import { useChat } from "@ai-sdk/react";
 import { useCallback, useMemo, useRef } from "react";
 import type { CloudForgeUIMessage } from "@/lib/chat/types";
+import type { GitHubPullRequestState } from "@/lib/code-agent/github";
 import type { AuthorizedRepository } from "@/lib/github-app/client";
 import type { ChangedFileEntry } from "@/lib/sandbox/types";
 import type {
@@ -42,6 +43,7 @@ interface SessionDetailResponse {
   pendingInterrupt: AgentInterruptPayload | null;
   sandboxMeta: SandboxMeta | null;
   activeRun: ActiveTriggerRunHandle | null;
+  prState?: GitHubPullRequestState | null;
 }
 
 function formatClarificationUserDisplay(
@@ -127,6 +129,44 @@ export function useWorkbenchChat() {
             store.setActiveRunId(null);
           }
         },
+        onPrBlocked: ({ threadId, code, prUrl, prNumber, message }) => {
+          const store = storeApi.getState();
+          const nextStatus = code === "PR_MERGED" ? "pr_merged" : "pr_closed";
+          const nextPrState = code === "PR_MERGED" ? "merged" : "closed";
+
+          if (threadId) {
+            store.patchLocalSession(threadId, {
+              status: nextStatus,
+              prState: nextPrState,
+              sandboxId: null,
+              activeRunId: null,
+              ...(prUrl ? { prUrl } : {}),
+              ...(prNumber ? { prNumber } : {}),
+            });
+          }
+
+          if (store.threadId === threadId) {
+            store.setSandboxMeta(null);
+            store.setActivePrInfo({
+              prUrl: prUrl ?? store.activePrUrl,
+              prNumber: prNumber ?? store.activePrNumber,
+              prState: nextPrState,
+            });
+            store.setPhaseBanner(message);
+            if (code === "PR_MERGED") {
+              store.pushToast({
+                kind: "info",
+                position: "top-center",
+                durationMs: 6000,
+                text: prNumber
+                  ? `PR #${prNumber} 已合并，当前会话已完成并销毁沙箱，无法继续修改。`
+                  : "该会话关联的 PR 已合并，当前会话已完成，无法继续修改。",
+              });
+            } else {
+              store.setClosedPrDialogOpen(true);
+            }
+          }
+        },
       }),
     [storeApi]
   );
@@ -201,6 +241,19 @@ export function useWorkbenchChat() {
       }
 
       if (part.type === "data-pr") {
+        store.setActivePrInfo({
+          prUrl: part.data.prUrl,
+          prNumber: part.data.prNumber,
+          prState: "open",
+        });
+        if (store.threadId) {
+          store.patchLocalSession(store.threadId, {
+            status: "pr_open",
+            prUrl: part.data.prUrl,
+            prNumber: part.data.prNumber,
+            prState: "open",
+          });
+        }
         void store.loadSessions();
       }
     },
@@ -473,6 +526,18 @@ export function useWorkbenchChat() {
           pendingInterrupt: data.pendingInterrupt ?? null,
         });
 
+        const resolvedPrState = data.prState ?? data.session.prState ?? null;
+        if (resolvedPrState === "merged") {
+          latest.pushToast({
+            kind: "info",
+            position: "top-center",
+            durationMs: 6000,
+            text: data.session.prNumber
+              ? `PR #${data.session.prNumber} 已合并，当前会话已完成并销毁沙箱，禁止继续修改。`
+              : "该会话关联的 PR 已合并，当前会话已完成，禁止继续修改。",
+          });
+        }
+
         if (data.activeRun) {
           messagesCacheRef.current.set(sessionId, data.messages);
           setMessages(data.messages);
@@ -598,13 +663,30 @@ export function useWorkbenchChat() {
         return;
       }
 
+      if (store.activePrState === "merged") {
+        store.pushToast({
+          kind: "info",
+          position: "top-center",
+          durationMs: 5000,
+          text: store.activePrNumber
+            ? `PR #${store.activePrNumber} 已合并，当前会话已完成，禁止继续修改。`
+            : "该会话关联的 PR 已合并，当前会话已完成，禁止继续修改。",
+        });
+        return;
+      }
+
+      if (store.activePrState === "closed") {
+        store.setClosedPrDialogOpen(true);
+        return;
+      }
+
       if (store.pendingInterrupt) {
         const hint =
           store.pendingInterrupt.kind === "clarification"
             ? "Agent 正在等待你回答上方的澄清问题，请先选择选项并提交。"
             : store.pendingInterrupt.kind === "plan_review"
               ? "implement.md 规划文档正在等待审阅，请先确认实施、提出修改意见或暂不实施。"
-              : "当前存在等待审阅的云端代码改动，请先在右侧点击「推送分支并创建 PR」「继续修改」或「仅保留 Diff 并销毁沙箱」。";
+              : "当前存在等待审阅的云端代码改动，请先在右侧推送 PR、继续修改或暂不推送。";
         store.setLocalHint(hint);
         return;
       }
@@ -663,8 +745,10 @@ export function useWorkbenchChat() {
         action === "revise"
           ? feedback
           : action === "approve_pr"
-            ? "已批准 Diff，正在推送分支并创建 Pull Request..."
-            : "已选择仅保留 Diff 并销毁云端沙箱...";
+            ? store.activePrNumber
+              ? `已批准 Diff，正在推送新提交并更新 PR #${store.activePrNumber}...`
+              : "已批准 Diff，正在推送分支并创建 Pull Request..."
+            : "已选择暂不推送（继续保留云端沙箱）...";
 
       await sendMessage(
         {
@@ -820,6 +904,109 @@ export function useWorkbenchChat() {
     void store.loadSessions();
   }, [stop, storeApi, transport]);
 
+  const reopenClosedPr = useCallback(async () => {
+    const store = storeApi.getState();
+    const threadId = store.threadId;
+    if (!threadId || store.reopeningPr) return;
+
+    store.setReopeningPr(true);
+    store.setPhaseBanner(
+      store.activePrNumber
+        ? `正在重新打开 PR #${store.activePrNumber} 并分配新的 E2B 云端沙箱...`
+        : "正在重新打开 PR 并分配新的 E2B 云端沙箱..."
+    );
+
+    try {
+      const res = await fetch(
+        `/api/agent/sessions/${encodeURIComponent(threadId)}/reopen-pr`,
+        { method: "POST" }
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        code?: "PR_MERGED";
+        prState?: GitHubPullRequestState;
+        prUrl?: string | null;
+        prNumber?: number | null;
+        session?: SessionItem;
+        sandboxMeta?: SandboxMeta;
+        error?: string;
+      };
+
+      const latest = storeApi.getState();
+
+      if (!res.ok) {
+        if (data.code === "PR_MERGED") {
+          latest.setClosedPrDialogOpen(false);
+          latest.patchLocalSession(threadId, {
+            status: "pr_merged",
+            prState: "merged",
+            sandboxId: null,
+          });
+          if (latest.threadId === threadId) {
+            latest.setSandboxMeta(null);
+            latest.setActivePrInfo({
+              prUrl: data.prUrl ?? latest.activePrUrl,
+              prNumber: data.prNumber ?? latest.activePrNumber,
+              prState: "merged",
+            });
+            latest.setPhaseBanner(
+              data.error || "该 PR 已合并，当前会话已完成，禁止继续修改。"
+            );
+          }
+          latest.pushToast({
+            kind: "info",
+            position: "top-center",
+            durationMs: 6000,
+            text:
+              data.error ||
+              "该 PR 已合并，当前会话已完成并销毁沙箱，禁止继续修改。",
+          });
+          return;
+        }
+        throw new Error(data.error || `Reopen PR 失败 (HTTP ${res.status})`);
+      }
+
+      if (data.session) {
+        latest.upsertLocalSession(data.session);
+      }
+      if (latest.threadId === threadId) {
+        if (data.sandboxMeta) {
+          latest.setSandboxMeta(data.sandboxMeta);
+        }
+        latest.setActivePrInfo({
+          prUrl: data.session?.prUrl ?? latest.activePrUrl,
+          prNumber: data.session?.prNumber ?? latest.activePrNumber,
+          prState: "open",
+        });
+        latest.setClosedPrDialogOpen(false);
+        latest.setSessionInitState(
+          "ready",
+          data.session?.prNumber
+            ? `PR #${data.session.prNumber} 已重新打开，E2B 沙箱已就绪，可继续修改该 PR`
+            : "PR 已重新打开，E2B 沙箱已就绪，可继续修改"
+        );
+      }
+
+      latest.pushToast({
+        kind: "success",
+        position: "top-center",
+        durationMs: 4500,
+        text: data.session?.prNumber
+          ? `PR #${data.session.prNumber} 已重新打开，已重新分配 E2B 沙箱并检出工作分支。`
+          : "PR 已重新打开，新的 E2B 云端沙箱已就绪。",
+      });
+    } catch (err) {
+      storeApi.getState().pushToast({
+        kind: "error",
+        position: "top-center",
+        durationMs: 5000,
+        text: err instanceof Error ? err.message : "Reopen PR 失败",
+      });
+    } finally {
+      storeApi.getState().setReopeningPr(false);
+    }
+  }, [storeApi]);
+
   return {
     messages,
     status,
@@ -832,6 +1019,7 @@ export function useWorkbenchChat() {
     resumePublishInterrupt,
     resumePlanReview,
     resumeClarification,
+    reopenClosedPr,
     stopGeneration,
   };
 }

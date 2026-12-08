@@ -12,6 +12,23 @@ export interface ParsedGitHubRepo {
   htmlUrl: string;
 }
 
+export type GitHubPullRequestState = "open" | "merged" | "closed";
+
+export interface GitHubPullRequestInfo {
+  state: GitHubPullRequestState;
+  htmlUrl: string;
+  number: number;
+  title: string;
+  headRef: string;
+  baseRef: string;
+}
+
+const GITHUB_API_HEADERS_BASE = {
+  Accept: "application/vnd.github+json",
+  "X-GitHub-Api-Version": "2022-11-28",
+  "User-Agent": "cloudforge-agent",
+} as const;
+
 const GITHUB_NAME_REGEX = /^[A-Za-z0-9_.-]+$/;
 
 /**
@@ -74,19 +91,175 @@ export function buildAuthenticatedCloneUrl(
 }
 
 /**
+ * 查询指定 Pull Request 的实时状态（open / merged / closed）。
+ */
+export async function getPullRequestStatus(params: {
+  repo: ParsedGitHubRepo;
+  prNumber: number;
+  token?: string;
+}): Promise<GitHubPullRequestInfo> {
+  const { repo, prNumber, token } = params;
+  const secrets = [token, token ? encodeURIComponent(token) : undefined];
+
+  const headers: Record<string, string> = {
+    ...GITHUB_API_HEADERS_BASE,
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
+
+  const res = await fetch(
+    `https://api.github.com/repos/${repo.owner}/${repo.repo}/pulls/${prNumber}`,
+    { headers, cache: "no-store" }
+  );
+
+  const data = (await res.json().catch(() => ({}))) as {
+    state?: string;
+    merged?: boolean;
+    merged_at?: string | null;
+    html_url?: string;
+    number?: number;
+    title?: string;
+    head?: { ref?: string };
+    base?: { ref?: string };
+    message?: string;
+  };
+
+  if (!res.ok) {
+    const detail = data.message || `HTTP ${res.status}`;
+    throw new Error(
+      `查询 PR #${prNumber} 状态失败：${redactSecrets(detail, secrets)}`
+    );
+  }
+
+  const state: GitHubPullRequestState =
+    data.merged || Boolean(data.merged_at)
+      ? "merged"
+      : data.state === "closed"
+        ? "closed"
+        : "open";
+
+  return {
+    state,
+    htmlUrl: data.html_url || `${repo.htmlUrl}/pull/${prNumber}`,
+    number: data.number ?? prNumber,
+    title: data.title ?? "",
+    headRef: data.head?.ref ?? "",
+    baseRef: data.base?.ref ?? "",
+  };
+}
+
+/**
+ * 重新打开已关闭（未合并）的 Pull Request。
+ */
+export async function reopenPullRequest(params: {
+  repo: ParsedGitHubRepo;
+  prNumber: number;
+  token: string;
+}): Promise<GitHubPullRequestInfo> {
+  const { repo, prNumber, token } = params;
+  const secrets = [token, encodeURIComponent(token)];
+
+  const current = await getPullRequestStatus({ repo, prNumber, token });
+  if (current.state === "merged") {
+    throw new Error(`PR #${prNumber} 已合并，无法重新打开。`);
+  }
+  if (current.state === "open") {
+    return current;
+  }
+
+  const res = await fetch(
+    `https://api.github.com/repos/${repo.owner}/${repo.repo}/pulls/${prNumber}`,
+    {
+      method: "PATCH",
+      headers: {
+        ...GITHUB_API_HEADERS_BASE,
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ state: "open" }),
+    }
+  );
+
+  const data = (await res.json().catch(() => ({}))) as {
+    state?: string;
+    merged?: boolean;
+    merged_at?: string | null;
+    html_url?: string;
+    number?: number;
+    title?: string;
+    head?: { ref?: string };
+    base?: { ref?: string };
+    message?: string;
+    errors?: Array<{ message?: string }>;
+  };
+
+  if (!res.ok) {
+    const detail =
+      data.errors?.map((e) => e.message).filter(Boolean).join("; ") ||
+      data.message ||
+      `HTTP ${res.status}`;
+    throw new Error(
+      `重新打开 PR #${prNumber} 失败：${redactSecrets(detail, secrets)}`
+    );
+  }
+
+  return {
+    state: "open",
+    htmlUrl: data.html_url || current.htmlUrl,
+    number: data.number ?? prNumber,
+    title: data.title ?? current.title,
+    headRef: data.head?.ref ?? current.headRef,
+    baseRef: data.base?.ref ?? current.baseRef,
+  };
+}
+
+/**
  * 在云端沙箱中克隆仓库并切出独立工作分支。
  * 克隆后立即将 remote origin 重置为无凭证 URL，确保 Token 绝不残留在 .git/config 中。
+ * 当 `preferWorkBranch` 为 true（例如继续修改已有 PR / Reopen PR 重建沙箱）时，优先直接克隆远端已有 workBranch。
  */
 export async function cloneRepoInSandbox(params: {
   session: SandboxSession;
   repo: ParsedGitHubRepo;
   baseBranch?: string;
   workBranch: string;
+  preferWorkBranch?: boolean;
   token?: string;
-}): Promise<{ resolvedBaseBranch: string }> {
-  const { session, repo, baseBranch, workBranch, token } = params;
+}): Promise<{
+  resolvedBaseBranch: string;
+  checkedOutExistingWorkBranch: boolean;
+}> {
+  const { session, repo, baseBranch, workBranch, preferWorkBranch, token } =
+    params;
   const authUrl = buildAuthenticatedCloneUrl(repo, token);
   const secrets = [token, token ? encodeURIComponent(token) : undefined];
+
+  if (preferWorkBranch && workBranch.trim()) {
+    const workCloneCmd = [
+      `rm -rf ${shellQuote(session.repoDir)}`,
+      `git clone --depth 1 --branch ${shellQuote(workBranch.trim())} --single-branch ${shellQuote(authUrl)} ${shellQuote(session.repoDir)}`,
+    ].join(" && ");
+
+    const workCloneRes = await session.exec(workCloneCmd, {
+      cwd: "/home/user",
+      timeoutMs: 90_000,
+    });
+
+    if (workCloneRes.exitCode === 0) {
+      await session.exec(
+        [
+          `git remote set-url origin ${shellQuote(repo.cloneUrl)}`,
+          `git config user.name ${shellQuote("CloudForge Agent")}`,
+          `git config user.email ${shellQuote("cloudforge-agent@users.noreply.github.com")}`,
+        ].join(" && "),
+        { cwd: session.repoDir, timeoutMs: 15_000 }
+      );
+
+      return {
+        resolvedBaseBranch: baseBranch?.trim() || "main",
+        checkedOutExistingWorkBranch: true,
+      };
+    }
+  }
 
   const branchFlag = baseBranch?.trim()
     ? `--branch ${shellQuote(baseBranch.trim())} --single-branch`
@@ -139,11 +312,15 @@ export async function cloneRepoInSandbox(params: {
     );
   }
 
-  return { resolvedBaseBranch };
+  return {
+    resolvedBaseBranch,
+    checkedOutExistingWorkBranch: false,
+  };
 }
 
 /**
- * 提交修改、瞬时凭证推送分支并调用 GitHub REST API 创建 Pull Request。
+ * 提交修改、瞬时凭证推送分支并创建或更新 Pull Request。
+ * 若传入 `existingPrNumber`（或远端已存在同分支 open PR），直接推送新提交更新该 PR 而不重复创建。
  */
 export async function pushBranchAndCreatePr(params: {
   session: SandboxSession;
@@ -153,8 +330,10 @@ export async function pushBranchAndCreatePr(params: {
   commitMessage: string;
   prTitle: string;
   prBody: string;
+  existingPrNumber?: number;
+  existingPrUrl?: string;
   token?: string;
-}): Promise<{ prUrl: string; prNumber: number }> {
+}): Promise<{ prUrl: string; prNumber: number; updated: boolean }> {
   const {
     session,
     repo,
@@ -163,6 +342,8 @@ export async function pushBranchAndCreatePr(params: {
     commitMessage,
     prTitle,
     prBody,
+    existingPrNumber,
+    existingPrUrl,
     token,
   } = params;
 
@@ -173,6 +354,23 @@ export async function pushBranchAndCreatePr(params: {
   }
 
   const secrets = [token, encodeURIComponent(token)];
+
+  // 若已有 PR，先实时核验其状态，阻止向已合并/已关闭的 PR 盲目推送
+  if (existingPrNumber) {
+    const prInfo = await getPullRequestStatus({
+      repo,
+      prNumber: existingPrNumber,
+      token,
+    });
+    if (prInfo.state === "merged") {
+      throw new Error(`PR #${existingPrNumber} 已合并，禁止继续推送修改。`);
+    }
+    if (prInfo.state === "closed") {
+      throw new Error(
+        `PR #${existingPrNumber} 已关闭，请先 Reopen 该 PR 后再推送修改。`
+      );
+    }
+  }
 
   const commitRes = await session.exec(
     `git add -A && git commit -m ${shellQuote(commitMessage)}`,
@@ -196,16 +394,22 @@ export async function pushBranchAndCreatePr(params: {
     throw new Error(`推送分支 ${workBranch} 到 GitHub 失败：${safeErr}`);
   }
 
+  if (existingPrNumber) {
+    return {
+      prUrl: existingPrUrl || `${repo.htmlUrl}/pull/${existingPrNumber}`,
+      prNumber: existingPrNumber,
+      updated: true,
+    };
+  }
+
   const prResponse = await fetch(
     `https://api.github.com/repos/${repo.owner}/${repo.repo}/pulls`,
     {
       method: "POST",
       headers: {
-        Accept: "application/vnd.github+json",
+        ...GITHUB_API_HEADERS_BASE,
         Authorization: `Bearer ${token}`,
-        "X-GitHub-Api-Version": "2022-11-28",
         "Content-Type": "application/json",
-        "User-Agent": "cloudforge-agent",
       },
       body: JSON.stringify({
         title: prTitle,
@@ -216,7 +420,7 @@ export async function pushBranchAndCreatePr(params: {
     }
   );
 
-  const prData = (await prResponse.json()) as {
+  const prData = (await prResponse.json().catch(() => ({}))) as {
     html_url?: string;
     number?: number;
     message?: string;
@@ -224,6 +428,34 @@ export async function pushBranchAndCreatePr(params: {
   };
 
   if (!prResponse.ok || !prData.html_url || !prData.number) {
+    // 若分支上已经存在打开的 PR（422），自动复用该 PR 避免重复报错
+    if (prResponse.status === 422) {
+      const listRes = await fetch(
+        `https://api.github.com/repos/${repo.owner}/${repo.repo}/pulls?head=${encodeURIComponent(`${repo.owner}:${workBranch}`)}&state=open`,
+        {
+          headers: {
+            ...GITHUB_API_HEADERS_BASE,
+            Authorization: `Bearer ${token}`,
+          },
+          cache: "no-store",
+        }
+      );
+      if (listRes.ok) {
+        const listData = (await listRes.json().catch(() => [])) as Array<{
+          html_url?: string;
+          number?: number;
+        }>;
+        const firstOpen = listData[0];
+        if (firstOpen?.html_url && firstOpen?.number) {
+          return {
+            prUrl: firstOpen.html_url,
+            prNumber: firstOpen.number,
+            updated: true,
+          };
+        }
+      }
+    }
+
     const detail =
       prData.errors?.map((e) => e.message).filter(Boolean).join("; ") ||
       prData.message ||
@@ -234,5 +466,6 @@ export async function pushBranchAndCreatePr(params: {
   return {
     prUrl: prData.html_url,
     prNumber: prData.number,
+    updated: false,
   };
 }

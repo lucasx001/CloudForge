@@ -101,10 +101,22 @@ export function getComposerPlaceholder(
   opts?: {
     hasActiveSession?: boolean;
     isInitializingSandbox?: boolean;
+    prState?: "open" | "merged" | "closed" | null;
+    prNumber?: number | null;
   }
 ): string {
   if (opts?.hasActiveSession === false) {
     return "请先点击左侧「新建会话」选择一个已授权的 GitHub 仓库...";
+  }
+  if (opts?.prState === "merged") {
+    return opts.prNumber
+      ? `PR #${opts.prNumber} 已合并，当前会话已完成并销毁沙箱，禁止继续修改`
+      : "该会话关联的 PR 已合并，当前会话已完成，禁止继续修改";
+  }
+  if (opts?.prState === "closed") {
+    return opts.prNumber
+      ? `PR #${opts.prNumber} 已关闭且沙箱已销毁，请先点击下方按钮 Reopen PR 并重新分配沙箱`
+      : "关联的 PR 已关闭，请先 Reopen PR 并重新分配沙箱后再继续";
   }
   if (opts?.isInitializingSandbox) {
     return "正在 E2B 云端初始化当前会话的沙箱与代码仓库，请稍候...";
@@ -116,7 +128,12 @@ export function getComposerPlaceholder(
     return "请先审阅上方生成的 implement.md 文档（确认实施 / 提出修改意见 / 暂不实施）...";
   }
   if (pendingInterrupt?.kind === "publish_pr") {
-    return "请先在右侧完成 Diff 审阅（创建 PR / 继续修改 / 销毁沙箱）...";
+    return pendingInterrupt.existingPrNumber
+      ? `请先在右侧审阅 Diff（推送更新到 PR #${pendingInterrupt.existingPrNumber} / 继续修改 / 暂不推送）...`
+      : "请先在右侧完成 Diff 审阅（创建 PR / 继续修改 / 暂不推送）...";
+  }
+  if (opts?.prState === "open" && opts.prNumber) {
+    return `PR #${opts.prNumber} 开启中，可直接继续提出修改意见以更新该 PR...`;
   }
   return "直接提问、排查问题或下达改代码指令（输入 /plan 先输出 implement.md 规划）...";
 }

@@ -446,7 +446,8 @@ export const TimelineRow = React.memo(function TimelineRow({
               >
                 <GitPullRequest className="size-4 text-foreground" />
                 <AlertTitle className="text-xs font-semibold text-foreground">
-                  Pull Request #{part.data.prNumber} 已创建
+                  Pull Request #{part.data.prNumber}{" "}
+                  {part.data.updated ? "已更新" : "已创建"}
                 </AlertTitle>
                 <AlertDescription className="mt-1 gap-1 text-xs text-muted-foreground">
                   <div className="font-mono">分支：{part.data.workBranch}</div>

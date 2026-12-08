@@ -2,12 +2,18 @@
 
 import React, { useCallback, useState } from "react";
 import {
-  FileDiff,
+  ExternalLink,
   FolderGit2,
   GitBranch,
+  GitMerge,
+  GitPullRequest,
+  GitPullRequestClosed,
   Loader2,
   Menu,
   Moon,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
   Server,
   Sun,
 } from "lucide-react";
@@ -29,27 +35,44 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader() {
     activeRepoFullName,
     activeBaseBranch,
     sandboxMeta,
+    activePrNumber,
+    activePrUrl,
+    activePrState,
     sessionInitStatus,
     activeModel,
     changedFileCount,
     hasPendingInterrupt,
     diffPanelOpen,
+    desktopSidebarCollapsed,
   } = useWorkbenchStore(
     useShallow((s) => ({
       threadId: s.threadId,
       activeRepoFullName: s.activeRepoFullName,
       activeBaseBranch: s.activeBaseBranch,
       sandboxMeta: s.sandboxMeta,
+      activePrNumber: s.activePrNumber,
+      activePrUrl: s.activePrUrl,
+      activePrState: s.activePrState,
       sessionInitStatus: s.sessionInitStatus,
       activeModel: s.activeModel,
       changedFileCount: s.changedFiles.length,
       hasPendingInterrupt: s.pendingInterrupt?.kind === "publish_pr",
       diffPanelOpen: s.diffPanelOpen,
+      desktopSidebarCollapsed: s.desktopSidebarCollapsed,
     }))
   );
 
   const handleOpenSidebar = useCallback(() => {
     storeApi.getState().setSidebarOpen(true);
+  }, [storeApi]);
+
+  const handleExpandDesktopSidebar = useCallback(() => {
+    storeApi.getState().setDesktopSidebarCollapsed(false);
+    try {
+      window.localStorage.setItem("cloudforge.sidebarCollapsed", "0");
+    } catch {
+      // ignore storage errors
+    }
   }, [storeApi]);
 
   const handleToggleDiffPanel = useCallback(() => {
@@ -80,6 +103,20 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader() {
         >
           <Menu className="size-4" />
         </Button>
+
+        {desktopSidebarCollapsed ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            onClick={handleExpandDesktopSidebar}
+            title="展开侧边栏"
+            aria-label="展开侧边栏"
+            className="hidden text-muted-foreground hover:text-foreground lg:inline-flex"
+          >
+            <PanelLeftOpen className="size-4" />
+          </Button>
+        ) : null}
 
         {threadId && activeRepoFullName ? (
           <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -124,6 +161,32 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader() {
                 {activeBaseBranch}
               </Badge>
             ) : null}
+
+            {activePrNumber && activePrUrl ? (
+              <a
+                href={activePrUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 rounded-md border border-border bg-secondary/50 px-2 py-0.5 font-mono text-[11px] font-normal text-foreground transition-colors hover:bg-accent"
+              >
+                {activePrState === "merged" ? (
+                  <GitMerge className="size-3 text-muted-foreground" />
+                ) : activePrState === "closed" ? (
+                  <GitPullRequestClosed className="size-3 text-muted-foreground" />
+                ) : (
+                  <GitPullRequest className="size-3 text-foreground" />
+                )}
+                <span>
+                  PR #{activePrNumber}
+                  {activePrState === "merged"
+                    ? " · 已合并"
+                    : activePrState === "closed"
+                      ? " · 已关闭"
+                      : ""}
+                </span>
+                <ExternalLink className="size-2.5 text-muted-foreground" />
+              </a>
+            ) : null}
           </div>
         ) : (
           <div className="truncate text-xs font-medium tracking-wide text-muted-foreground">
@@ -146,6 +209,7 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader() {
             variant={diffPanelOpen ? "secondary" : "outline"}
             size="sm"
             onClick={handleToggleDiffPanel}
+            title={diffPanelOpen ? "收起 Diff 审阅面板" : "展开 Diff 审阅面板"}
             className={cn(
               "h-8 gap-1.5 border-border text-xs font-medium shadow-none",
               hasPendingInterrupt &&
@@ -153,7 +217,11 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader() {
                 "border-foreground bg-primary text-primary-foreground hover:bg-primary/90"
             )}
           >
-            <FileDiff className="size-3.5" />
+            {diffPanelOpen ? (
+              <PanelRightClose className="size-3.5" />
+            ) : (
+              <PanelRightOpen className="size-3.5" />
+            )}
             <span>变更审阅</span>
             {changedFileCount > 0 ? (
               <span

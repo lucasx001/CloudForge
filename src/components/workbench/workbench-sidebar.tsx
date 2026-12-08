@@ -3,12 +3,15 @@
 import React, { useCallback } from "react";
 import {
   AlertCircle,
-  Check,
   ExternalLink,
   FolderGit2,
   GitBranch,
+  GitMerge,
+  GitPullRequest,
+  GitPullRequestClosed,
   Loader2,
   LogOut,
+  PanelLeftClose,
   Plus,
   Settings,
   Terminal,
@@ -72,11 +75,30 @@ function renderSessionStatusBadge(session: SessionItem) {
       </span>
     );
   }
-  if (session.status === "pr_created" && session.prNumber) {
+  if (session.status === "pr_merged" && session.prNumber) {
+    return (
+      <span className="inline-flex items-center gap-1 text-[10px] text-muted-foreground">
+        <GitMerge className="size-2.5" />
+        PR #{session.prNumber} · 已合并
+      </span>
+    );
+  }
+  if (session.status === "pr_closed" && session.prNumber) {
+    return (
+      <span className="inline-flex items-center gap-1 text-[10px] text-muted-foreground">
+        <GitPullRequestClosed className="size-2.5" />
+        PR #{session.prNumber} · 已关闭
+      </span>
+    );
+  }
+  if (
+    (session.status === "pr_open" || session.status === "pr_created") &&
+    session.prNumber
+  ) {
     return (
       <span className="inline-flex items-center gap-1 text-[10px] text-foreground">
-        <Check className="size-2.5" />
-        PR #{session.prNumber}
+        <GitPullRequest className="size-2.5" />
+        PR #{session.prNumber} · 进行中
       </span>
     );
   }
@@ -119,6 +141,7 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
     activeThreadId,
     deletingSessionIds,
     sidebarOpen,
+    desktopSidebarCollapsed,
   } = useWorkbenchStore(
     useShallow((s) => ({
       authState: s.authState,
@@ -130,6 +153,7 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
       activeThreadId: s.threadId,
       deletingSessionIds: s.deletingSessionIds,
       sidebarOpen: s.sidebarOpen,
+      desktopSidebarCollapsed: s.desktopSidebarCollapsed,
     }))
   );
 
@@ -143,6 +167,15 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
     storeApi.getState().setSidebarOpen(false);
   }, [storeApi]);
 
+  const handleCollapseDesktopSidebar = useCallback(() => {
+    storeApi.getState().setDesktopSidebarCollapsed(true);
+    try {
+      window.localStorage.setItem("cloudforge.sidebarCollapsed", "1");
+    } catch {
+      // ignore storage errors
+    }
+  }, [storeApi]);
+
   const handleLogout = useCallback(() => {
     void storeApi.getState().logout();
   }, [storeApi]);
@@ -154,15 +187,15 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
   const hasUser = Boolean(authState?.user);
 
   const sidebarContent = (
-    <aside className="flex h-full w-[272px] shrink-0 flex-col border-r border-border bg-background">
+    <aside className="flex h-full w-[272px] shrink-0 flex-col border-r border-border bg-background lg:w-[var(--sidebar-width,272px)] lg:border-r-0">
       {/* Brand Header */}
       <div className="flex h-13 items-center justify-between border-b border-border px-4">
-        <div className="flex items-center gap-2.5">
-          <div className="flex size-6 items-center justify-center rounded-md border border-border bg-secondary text-foreground">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex size-6 shrink-0 items-center justify-center rounded-md border border-border bg-secondary text-foreground">
             <Terminal className="size-3.5" />
           </div>
-          <div className="flex items-baseline gap-1.5">
-            <span className="text-sm font-semibold tracking-tight text-foreground">
+          <div className="flex min-w-0 items-baseline gap-1.5">
+            <span className="truncate text-sm font-semibold tracking-tight text-foreground">
               CloudForge
             </span>
             <span className="font-mono text-[10px] tracking-wider text-muted-foreground uppercase">
@@ -174,8 +207,19 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
           type="button"
           variant="ghost"
           size="icon-xs"
+          onClick={handleCollapseDesktopSidebar}
+          title="收起侧边栏"
+          aria-label="收起侧边栏"
+          className="hidden shrink-0 text-muted-foreground hover:text-foreground lg:inline-flex"
+        >
+          <PanelLeftClose className="size-4" />
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
           onClick={handleCloseSidebar}
-          className="text-muted-foreground hover:text-foreground lg:hidden"
+          className="shrink-0 text-muted-foreground hover:text-foreground lg:hidden"
           aria-label="收起侧边栏"
         >
           <X className="size-4" />
@@ -378,7 +422,9 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
 
   return (
     <>
-      <div className="hidden h-full lg:block">{sidebarContent}</div>
+      {!desktopSidebarCollapsed ? (
+        <div className="hidden h-full shrink-0 lg:block">{sidebarContent}</div>
+      ) : null}
 
       {sidebarOpen ? (
         <div className="fixed inset-0 z-40 flex lg:hidden">

@@ -2,7 +2,7 @@
 
 import type { ChatStatus } from "ai";
 import React, { useCallback, useMemo, useRef, useState } from "react";
-import { FileText, Slash } from "lucide-react";
+import { FileText, GitMerge, RotateCcw, Slash } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import {
   PromptInput,
@@ -14,6 +14,7 @@ import {
   PromptInputTools,
 } from "@/components/ai-elements/prompt-input";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { preloadTimelineRow } from "@/components/workbench/conversation-timeline";
 import { SlashCommandMenu } from "@/components/workbench/slash-command-menu";
 import {
@@ -50,6 +51,8 @@ export const PromptComposer = React.memo(function PromptComposer({
     hasActiveSession,
     isInitializingSandbox,
     isInitError,
+    activePrState,
+    activePrNumber,
     diffPanelOpen,
   } = useWorkbenchStore(
     useShallow((s) => ({
@@ -60,6 +63,8 @@ export const PromptComposer = React.memo(function PromptComposer({
         s.sessionInitStatus === "initializing" ||
         s.sessionInitStatus === "cloning",
       isInitError: s.sessionInitStatus === "error",
+      activePrState: s.activePrState,
+      activePrNumber: s.activePrNumber,
       diffPanelOpen: s.diffPanelOpen,
     }))
   );
@@ -67,12 +72,15 @@ export const PromptComposer = React.memo(function PromptComposer({
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [selectedSlashIndex, setSelectedSlashIndex] = useState(0);
 
+  const isPrLocked = activePrState === "merged" || activePrState === "closed";
+
   const inputDisabled =
     running ||
     Boolean(pendingInterrupt) ||
     !hasActiveSession ||
     isInitializingSandbox ||
-    isInitError;
+    isInitError ||
+    isPrLocked;
 
   const slashQuery =
     slashDismissed || inputDisabled ? null : matchSlashQuery(inputText);
@@ -179,7 +187,13 @@ export const PromptComposer = React.memo(function PromptComposer({
   const placeholderText = getComposerPlaceholder(pendingInterrupt, {
     hasActiveSession,
     isInitializingSandbox,
+    prState: activePrState,
+    prNumber: activePrNumber,
   });
+
+  const handleOpenReopenDialog = useCallback(() => {
+    storeApi.getState().setClosedPrDialogOpen(true);
+  }, [storeApi]);
 
   return (
     <div className="relative shrink-0 border-t border-border bg-background p-3">
@@ -231,6 +245,35 @@ export const PromptComposer = React.memo(function PromptComposer({
                   <FileText className="size-3" />
                   <span>Plan 模式 · 输出 implement.md 供审阅</span>
                 </Badge>
+              ) : null}
+
+              {activePrState === "merged" ? (
+                <Badge
+                  variant="outline"
+                  className="h-7 gap-1 rounded-md border-border bg-secondary/60 px-2 text-[11px] font-normal text-muted-foreground"
+                >
+                  <GitMerge className="size-3" />
+                  <span>
+                    {activePrNumber
+                      ? `PR #${activePrNumber} 已合并 · 会话已锁定`
+                      : "PR 已合并 · 会话已锁定"}
+                  </span>
+                </Badge>
+              ) : activePrState === "closed" ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  onClick={handleOpenReopenDialog}
+                  className="h-7 gap-1.5 border-foreground/30 bg-secondary/60 px-2.5 text-[11px] font-medium text-foreground shadow-none hover:bg-accent"
+                >
+                  <RotateCcw className="size-3" />
+                  <span>
+                    {activePrNumber
+                      ? `Reopen PR #${activePrNumber} 并恢复沙箱`
+                      : "Reopen PR 并恢复沙箱"}
+                  </span>
+                </Button>
               ) : null}
             </PromptInputTools>
 

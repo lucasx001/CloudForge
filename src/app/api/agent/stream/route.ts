@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
 import { parseGitHubRepoUrl } from "@/lib/code-agent/github";
+import { syncSessionPrState } from "@/lib/code-agent/pr-lifecycle";
 import {
   clearAgentTaskActiveRun,
   getAgentTaskById,
@@ -140,6 +141,38 @@ export async function POST(req: Request) {
       },
       { status: 403 }
     );
+  }
+
+  // 若会话已关联 PR，发送消息前先实时核验 PR 状态：merged 禁止修改，closed 需先 Reopen PR 并重新分配沙箱
+  if (existingTask?.pr_number) {
+    const prSync = await syncSessionPrState({
+      task: existingTask,
+      githubToken: minted.token,
+    });
+    if (prSync.prState === "merged") {
+      return NextResponse.json(
+        {
+          code: "PR_MERGED",
+          prState: "merged",
+          prUrl: prSync.prUrl,
+          prNumber: prSync.prNumber,
+          error: `PR #${prSync.prNumber} 已合并，当前会话已完成并销毁沙箱，禁止继续修改。`,
+        },
+        { status: 409 }
+      );
+    }
+    if (prSync.prState === "closed") {
+      return NextResponse.json(
+        {
+          code: "PR_CLOSED",
+          prState: "closed",
+          prUrl: prSync.prUrl,
+          prNumber: prSync.prNumber,
+          error: `PR #${prSync.prNumber} 已关闭且沙箱已销毁，请先 Reopen 该 PR 并重新分配沙箱后再继续。`,
+        },
+        { status: 409 }
+      );
+    }
   }
 
   const effectiveBaseBranch =

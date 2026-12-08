@@ -1,4 +1,5 @@
 import type { PlanDocCardData } from "@/lib/chat/types";
+import type { GitHubPullRequestState } from "@/lib/code-agent/github";
 import type { AuthorizedRepository } from "@/lib/github-app/client";
 import type { ChangedFileEntry } from "@/lib/sandbox/types";
 import type {
@@ -17,6 +18,7 @@ export interface ToastItem {
   id: string;
   kind: "success" | "error" | "info";
   text: string;
+  position?: "bottom-right" | "top-center";
 }
 
 export interface AuthMeResponse {
@@ -56,6 +58,7 @@ export interface SessionItem {
   activeRunId?: string | null;
   prUrl: string | null;
   prNumber: number | null;
+  prState?: GitHubPullRequestState | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -92,6 +95,7 @@ export interface WorkbenchState {
   newSessionDialogOpen: boolean;
   diffPanelOpen: boolean;
   sidebarOpen: boolean;
+  desktopSidebarCollapsed: boolean;
   previewPlanDoc: PlanDocCardData | null;
 
   // 3. Composer & Active Session Config
@@ -107,6 +111,11 @@ export interface WorkbenchState {
   activeRunId: string | null;
   authMode: string | null;
   sandboxMeta: SandboxMeta | null;
+  activePrUrl: string | null;
+  activePrNumber: number | null;
+  activePrState: GitHubPullRequestState | null;
+  closedPrDialogOpen: boolean;
+  reopeningPr: boolean;
   sessionInitStatus: SessionInitStatus;
   sessionInitMessage: string;
   phaseBanner: string;
@@ -137,8 +146,17 @@ export interface WorkbenchActions {
 
   // Shell & Dialog controls
   setNewSessionDialogOpen: (open: boolean) => void;
+  setClosedPrDialogOpen: (open: boolean) => void;
+  setReopeningPr: (reopening: boolean) => void;
+  setActivePrInfo: (info: {
+    prUrl: string | null;
+    prNumber: number | null;
+    prState: GitHubPullRequestState | null;
+  }) => void;
   setDiffPanelOpen: (open: boolean) => void;
   setSidebarOpen: (open: boolean) => void;
+  setDesktopSidebarCollapsed: (collapsed: boolean) => void;
+  toggleDesktopSidebar: () => void;
   openPlanDocPreview: (doc: PlanDocCardData) => void;
   closePlanDocPreview: () => void;
   setLoadingSessionDetail: (loading: boolean) => void;

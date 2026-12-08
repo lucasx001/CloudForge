@@ -431,6 +431,24 @@ export async function getAgentTaskById(id: string): Promise<AgentTaskRow | null>
   return rows[0] ?? null;
 }
 
+export async function findAgentTasksByPr(
+  repoFullName: string,
+  prNumber: number
+): Promise<AgentTaskRow[]> {
+  if (!isDatabaseConfigured()) return [];
+  const normalizedRepo = repoFullName.trim().toLowerCase();
+  if (!normalizedRepo || !Number.isFinite(prNumber) || prNumber <= 0) {
+    return [];
+  }
+  const db = getDrizzleDb();
+  return db
+    .select()
+    .from(agentTasks)
+    .where(
+      sql`LOWER(${agentTasks.repo_full_name}) = ${normalizedRepo} AND ${agentTasks.pr_number} = ${prNumber}`
+    );
+}
+
 export async function listRecentAgentTasks(
   userId?: string | null,
   limit = 30

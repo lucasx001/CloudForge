@@ -7,7 +7,11 @@ import {
   type UsageInfo,
   summarizeToolArgs,
 } from "@/lib/chat/types";
-import { clearAgentTaskActiveRun, updateAgentTaskStatus } from "@/lib/db";
+import {
+  clearAgentTaskActiveRun,
+  getAgentTaskById,
+  updateAgentTaskStatus,
+} from "@/lib/db";
 import { extractChunkText, extractReasoningText } from "@/lib/llm/deepseek";
 import { createDsmlStreamFilter } from "@/lib/llm/dsml";
 import { redactSecrets } from "@/lib/sandbox/types";
@@ -378,7 +382,7 @@ export function createUnifiedAgentUiStream({
               createdPr = true;
               await updateAgentTaskStatus({
                 id: threadId,
-                status: "pr_created",
+                status: "pr_open",
                 prUrl: customEvent.prUrl,
                 prNumber: customEvent.prNumber,
               });
@@ -388,6 +392,7 @@ export function createUnifiedAgentUiStream({
                   prUrl: customEvent.prUrl,
                   prNumber: customEvent.prNumber,
                   workBranch: customEvent.workBranch,
+                  ...(customEvent.updated ? { updated: true } : {}),
                 },
               });
               continue;
@@ -492,7 +497,7 @@ export function createUnifiedAgentUiStream({
           if (cleanedUpSandbox) {
             await updateAgentTaskStatus({
               id: threadId,
-              status: createdPr ? "pr_created" : "completed",
+              status: createdPr ? "pr_open" : "completed",
               sandboxId: null,
             });
             await clearAgentTaskActiveRun({
@@ -500,10 +505,21 @@ export function createUnifiedAgentUiStream({
               expectedRunId: runId,
             });
           } else {
+            let finalStatus = createdPr ? "pr_open" : "ready";
+            if (!createdPr) {
+              const existing = await getAgentTaskById(threadId).catch(() => null);
+              if (
+                existing?.pr_number &&
+                existing.status !== "pr_merged" &&
+                existing.status !== "pr_closed"
+              ) {
+                finalStatus = "pr_open";
+              }
+            }
             await clearAgentTaskActiveRun({
               id: threadId,
               expectedRunId: runId,
-              status: "ready",
+              status: finalStatus,
             });
           }
         }

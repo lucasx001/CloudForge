@@ -162,6 +162,8 @@ export interface PublishInterruptPayload {
   diff: string;
   summary: string;
   hasGithubToken: boolean;
+  existingPrNumber?: number;
+  existingPrUrl?: string;
 }
 
 export interface PublishResumePayload {
@@ -295,6 +297,7 @@ export type UnifiedAgentCustomEvent =
       prUrl: string;
       prNumber: number;
       workBranch: string;
+      updated?: boolean;
     };
 
 const ChangedFileSchema = z.object({
@@ -852,11 +855,13 @@ async function ensureLiveSandbox(
       : `正在克隆仓库 ${repo.fullName} 并切出分支 ${workBranch}...`,
   } satisfies UnifiedAgentCustomEvent);
 
+  const preferWorkBranch = Boolean(state.prNumber || state.prUrl);
   const { resolvedBaseBranch } = await cloneRepoInSandbox({
     session,
     repo,
     baseBranch: state.baseBranch || undefined,
     workBranch,
+    preferWorkBranch,
     token,
   });
 
@@ -1907,10 +1912,15 @@ function publishApprovalNode(
   const configurable = (config?.configurable ?? {}) as UnifiedAgentConfigurable;
   const hasGithubToken = Boolean(configurable.githubToken?.trim());
 
+  const existingPrNumber = state.prNumber > 0 ? state.prNumber : undefined;
+  const existingPrUrl = state.prUrl?.trim() || undefined;
+
   config?.writer?.({
     type: "status",
     phase: "awaiting_approval",
-    message: "代码改动已就绪，请在右侧审阅 Diff 后选择创建 PR、继续修改或结束",
+    message: existingPrNumber
+      ? `代码改动已就绪，请在右侧审阅 Diff 后选择推送更新到 PR #${existingPrNumber}、继续修改或暂不推送`
+      : "代码改动已就绪，请在右侧审阅 Diff 后选择创建 PR、继续修改或暂不推送",
   } satisfies UnifiedAgentCustomEvent);
 
   const resumeValue = interrupt<PublishInterruptPayload, PublishResumePayload>({
@@ -1922,6 +1932,8 @@ function publishApprovalNode(
     diff: state.diff,
     summary: state.lastSummary,
     hasGithubToken,
+    ...(existingPrNumber ? { existingPrNumber } : {}),
+    ...(existingPrUrl ? { existingPrUrl } : {}),
   });
 
   if (resumeValue.action === "revise") {
@@ -1967,7 +1979,7 @@ function publishApprovalNode(
 function routeAfterApproval(state: typeof UnifiedAgentState.State): string {
   if (state.decision === "approve_pr") return "publish_pr";
   if (state.decision === "revise") return "ensure_workspace";
-  return "cleanup";
+  return END;
 }
 
 async function publishPrNode(
@@ -1982,27 +1994,37 @@ async function publishPrNode(
 
   if (live.recreated && state.diff.trim() && !live.diffRestored) {
     throw new Error(
-      "原云端沙箱因审阅等待时间过长已释放，自动恢复 Diff 补丁失败。请点击「继续修改」让 Agent 在新沙箱中重新应用并校验改动后再创建 PR。"
+      "原云端沙箱因审阅等待时间过长已释放，自动恢复 Diff 补丁失败。请点击「继续修改」让 Agent 在新沙箱中重新应用并校验改动后再推送。"
     );
   }
 
   const repo = parseGitHubRepoUrl(state.repoUrl);
   const token = configurable.githubToken?.trim() || undefined;
+  const existingPrNumber = state.prNumber > 0 ? state.prNumber : undefined;
+  const existingPrUrl = state.prUrl?.trim() || undefined;
 
   config?.writer?.({
     type: "status",
     phase: "publishing",
-    message: `正在推送分支 ${live.workBranch} 并创建 GitHub PR...`,
+    message: existingPrNumber
+      ? `正在推送新提交至分支 ${live.workBranch} 并更新 PR #${existingPrNumber}...`
+      : `正在推送分支 ${live.workBranch} 并创建 GitHub PR...`,
   } satisfies UnifiedAgentCustomEvent);
 
-  const { prUrl, prNumber } = await pushBranchAndCreatePr({
+  const { prUrl, prNumber, updated } = await pushBranchAndCreatePr({
     session: live.session,
     repo,
     baseBranch: live.baseBranch,
     workBranch: live.workBranch,
-    commitMessage: state.prTitle || `feat: ${state.turnInput.slice(0, 60)}`,
+    commitMessage:
+      state.prTitle ||
+      (existingPrNumber
+        ? `chore: update PR #${existingPrNumber}`
+        : `feat: ${state.turnInput.slice(0, 60)}`),
     prTitle: state.prTitle || `[CloudForge] ${state.turnInput.slice(0, 60)}`,
     prBody: state.prBody || state.lastSummary,
+    existingPrNumber,
+    existingPrUrl,
     token,
   });
 
@@ -2011,15 +2033,21 @@ async function publishPrNode(
     prUrl,
     prNumber,
     workBranch: live.workBranch,
+    updated,
   } satisfies UnifiedAgentCustomEvent);
 
+  // 会话完成以 PR Merged / Closed 为准：创建或更新 PR 后保留云端沙箱，并清空已提交的 Diff
   return {
     sandboxId: live.sandboxId,
     prUrl,
     prNumber,
+    changedFiles: [],
+    diff: "",
     messages: [
       new AIMessage(
-        `已成功推送分支 \`${live.workBranch}\` 并创建 Pull Request #${prNumber}：${prUrl}`
+        updated
+          ? `已成功将最新修改推送至分支 \`${live.workBranch}\` 并更新 Pull Request #${prNumber}：${prUrl}\n\n云端沙箱将继续保留，你可随时在当前会话继续修改该 PR，直至 PR 被合并或关闭。`
+          : `已成功推送分支 \`${live.workBranch}\` 并创建 Pull Request #${prNumber}：${prUrl}\n\n云端沙箱将继续保留，你可随时在当前会话继续修改该 PR，直至 PR 被合并或关闭。`
       ),
     ],
   };
@@ -2089,9 +2117,9 @@ const unifiedWorkflow = new StateGraph(UnifiedAgentState)
   .addConditionalEdges("publish_approval", routeAfterApproval, {
     publish_pr: "publish_pr",
     ensure_workspace: "ensure_workspace",
-    cleanup: "cleanup",
+    [END]: END,
   })
-  .addEdge("publish_pr", "cleanup")
+  .addEdge("publish_pr", END)
   .addEdge("cleanup", END);
 
 export async function getUnifiedAgentGraph() {

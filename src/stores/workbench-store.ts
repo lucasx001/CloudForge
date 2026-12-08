@@ -19,6 +19,16 @@ function inferInitStatusFromTaskStatus(status: string): SessionInitStatus {
   return "ready";
 }
 
+function inferPrStateFromSession(
+  session: Pick<SessionItem, "status" | "prNumber" | "prState">
+): "open" | "merged" | "closed" | null {
+  if (session.prState) return session.prState;
+  if (!session.prNumber) return null;
+  if (session.status === "pr_merged") return "merged";
+  if (session.status === "pr_closed") return "closed";
+  return "open";
+}
+
 function sortSessionsByUpdatedAt(list: SessionItem[]): SessionItem[] {
   return [...list].sort((a, b) => b.updatedAt - a.updatedAt);
 }
@@ -41,6 +51,7 @@ export const defaultWorkbenchState: WorkbenchState = {
   newSessionDialogOpen: false,
   diffPanelOpen: false,
   sidebarOpen: false,
+  desktopSidebarCollapsed: false,
   previewPlanDoc: null,
 
   // 3. Composer & Active Session Config
@@ -56,6 +67,11 @@ export const defaultWorkbenchState: WorkbenchState = {
   activeRunId: null,
   authMode: null,
   sandboxMeta: null,
+  activePrUrl: null,
+  activePrNumber: null,
+  activePrState: null,
+  closedPrDialogOpen: false,
+  reopeningPr: false,
   sessionInitStatus: "idle",
   sessionInitMessage: "",
   phaseBanner: INITIAL_BANNER,
@@ -172,6 +188,11 @@ export function createWorkbenchStore(
         activeRepoFullName: null,
         activeBaseBranch: null,
         sandboxMeta: null,
+        activePrUrl: null,
+        activePrNumber: null,
+        activePrState: null,
+        closedPrDialogOpen: false,
+        reopeningPr: false,
         sessionInitStatus: "idle",
         sessionInitMessage: "",
         changedFiles: [],
@@ -186,10 +207,10 @@ export function createWorkbenchStore(
 
     setAuthNotice: (authNotice) => set({ authNotice }),
 
-    pushToast: ({ kind, text, durationMs = 3600 }) => {
+    pushToast: ({ kind, text, position = "bottom-right", durationMs = 3600 }) => {
       const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       set((state) => ({
-        toasts: [...state.toasts.slice(-3), { id, kind, text }],
+        toasts: [...state.toasts.slice(-3), { id, kind, text, position }],
       }));
       if (durationMs > 0) {
         const timer = setTimeout(() => {
@@ -218,8 +239,22 @@ export function createWorkbenchStore(
     // --- Shell & Dialog controls ---
     setNewSessionDialogOpen: (newSessionDialogOpen) =>
       set({ newSessionDialogOpen }),
+    setClosedPrDialogOpen: (closedPrDialogOpen) => set({ closedPrDialogOpen }),
+    setReopeningPr: (reopeningPr) => set({ reopeningPr }),
+    setActivePrInfo: ({ prUrl, prNumber, prState }) =>
+      set({
+        activePrUrl: prUrl,
+        activePrNumber: prNumber,
+        activePrState: prState,
+      }),
     setDiffPanelOpen: (diffPanelOpen) => set({ diffPanelOpen }),
     setSidebarOpen: (sidebarOpen) => set({ sidebarOpen }),
+    setDesktopSidebarCollapsed: (desktopSidebarCollapsed) =>
+      set({ desktopSidebarCollapsed }),
+    toggleDesktopSidebar: () =>
+      set((state) => ({
+        desktopSidebarCollapsed: !state.desktopSidebarCollapsed,
+      })),
     openPlanDocPreview: (previewPlanDoc) => set({ previewPlanDoc }),
     closePlanDocPreview: () => set({ previewPlanDoc: null }),
     setLoadingSessionDetail: (loadingSessionDetail) =>
@@ -267,6 +302,11 @@ export function createWorkbenchStore(
           activeBaseBranch: session.baseBranch,
           authMode: "github_app",
           sandboxMeta: null,
+          activePrUrl: null,
+          activePrNumber: null,
+          activePrState: null,
+          closedPrDialogOpen: false,
+          reopeningPr: false,
           sessionInitStatus: "initializing",
           sessionInitMessage: message,
           phaseBanner: message,
@@ -296,26 +336,37 @@ export function createWorkbenchStore(
       pendingInterrupt,
     }) => {
       const initStatus = inferInitStatusFromTaskStatus(session.status);
-      const isPublishInterrupt = pendingInterrupt?.kind === "publish_pr";
+      const prState = inferPrStateFromSession(session);
+      const isPrMerged = prState === "merged";
+      const isPrClosed = prState === "closed";
+      const isPublishInterrupt =
+        !isPrMerged && !isPrClosed && pendingInterrupt?.kind === "publish_pr";
       const hasDiff =
         isPublishInterrupt ||
         changedFiles.length > 0 ||
         Boolean(diffText.trim());
 
-      const banner =
-        pendingInterrupt?.kind === "clarification"
-          ? "Agent 提出了需要确认的问题，请在下方选择选项或补充说明后继续"
-          : pendingInterrupt?.kind === "plan_review"
-            ? "implement.md 规划文档已就绪：请审阅后选择确认实施、修改规划或暂不实施"
-            : isPublishInterrupt
-              ? "云端改动已就绪：请在右侧审阅 Diff，可创建 PR、继续修改或销毁沙箱"
-              : initStatus === "initializing" || initStatus === "cloning"
-                ? `正在为 ${session.repoFullName} 初始化 E2B 云端沙箱...`
-                : initStatus === "error"
-                  ? `${session.repoFullName} 沙箱初始化失败，请删除后重新创建会话`
-                  : sandboxMeta
-                    ? `E2B 沙箱已就绪（${session.repoFullName} · ${sandboxMeta.workBranch}）`
-                    : `已切换至会话 ${session.repoFullName}`;
+      const banner = isPrMerged
+        ? `PR #${session.prNumber} 已合并，当前会话已完成并销毁沙箱（禁止继续修改）`
+        : isPrClosed
+          ? `PR #${session.prNumber} 已关闭且沙箱已销毁，请先 Reopen 该 PR 并重新分配沙箱`
+          : pendingInterrupt?.kind === "clarification"
+            ? "Agent 提出了需要确认的问题，请在下方选择选项或补充说明后继续"
+            : pendingInterrupt?.kind === "plan_review"
+              ? "implement.md 规划文档已就绪：请审阅后选择确认实施、修改规划或暂不实施"
+              : isPublishInterrupt
+                ? session.prNumber
+                  ? `云端改动已就绪：请在右侧审阅 Diff，可推送更新到 PR #${session.prNumber} 或继续修改`
+                  : "云端改动已就绪：请在右侧审阅 Diff，可创建 PR、继续修改或暂不推送"
+                : initStatus === "initializing" || initStatus === "cloning"
+                  ? `正在为 ${session.repoFullName} 初始化 E2B 云端沙箱...`
+                  : initStatus === "error"
+                    ? `${session.repoFullName} 沙箱初始化失败，请删除后重新创建会话`
+                    : prState === "open" && session.prNumber
+                      ? `PR #${session.prNumber} 处于开启状态，云端沙箱持续保留，可继续对话修改该 PR`
+                      : sandboxMeta
+                        ? `E2B 沙箱已就绪（${session.repoFullName} · ${sandboxMeta.workBranch}）`
+                        : `已切换至会话 ${session.repoFullName}`;
 
       set({
         threadId: session.id,
@@ -323,20 +374,27 @@ export function createWorkbenchStore(
         activeRepoFullName: session.repoFullName,
         activeBaseBranch: session.baseBranch,
         authMode: "github_app",
-        sandboxMeta,
+        sandboxMeta: isPrMerged || isPrClosed ? null : sandboxMeta,
+        activePrUrl: session.prUrl ?? null,
+        activePrNumber: session.prNumber ?? null,
+        activePrState: prState,
+        closedPrDialogOpen: isPrClosed,
+        reopeningPr: false,
         sessionInitStatus: initStatus,
         sessionInitMessage: banner,
         phaseBanner: banner,
         activeTurnMode: null,
-        hadInterruptInTurn: Boolean(pendingInterrupt),
+        hadInterruptInTurn: Boolean(pendingInterrupt) && !isPrMerged && !isPrClosed,
         changedFiles,
         diffText,
-        pendingInterrupt,
+        pendingInterrupt: isPrMerged || isPrClosed ? null : pendingInterrupt,
         diffPanelOpen: hasDiff,
         previewPlanDoc: null,
         localHint: null,
         prTitle: isPublishInterrupt
-          ? `[CloudForge] ${(session.taskPrompt || "Update").slice(0, 60)}`
+          ? session.prNumber
+            ? `chore: update PR #${session.prNumber}`
+            : `[CloudForge] ${(session.taskPrompt || "Update").slice(0, 60)}`
           : "",
         reviseFeedback: "",
         sidebarOpen: false,
@@ -358,6 +416,11 @@ export function createWorkbenchStore(
         activeBaseBranch: null,
         authMode: null,
         sandboxMeta: null,
+        activePrUrl: null,
+        activePrNumber: null,
+        activePrState: null,
+        closedPrDialogOpen: false,
+        reopeningPr: false,
         sessionInitStatus: "idle",
         sessionInitMessage: "",
         phaseBanner: INITIAL_BANNER,
@@ -448,10 +511,12 @@ export function createWorkbenchStore(
                 : action === "cancel_plan"
                   ? "正在保留规划文档并结束本轮..."
                   : action === "approve_pr"
-                    ? "正在推送分支并创建 Pull Request..."
+                    ? state.activePrNumber
+                      ? `正在推送新提交并更新 PR #${state.activePrNumber}...`
+                      : "正在推送分支并创建 Pull Request..."
                     : action === "revise"
                       ? "已提交修改意见，Agent 正在继续调整代码..."
-                      : "正在释放云端沙箱资源...";
+                      : "正在保留云端沙箱并结束本轮审阅...";
 
         return {
           localHint: null,
@@ -522,8 +587,17 @@ export function createWorkbenchStore(
         changedFiles: payload.changedFiles ?? [],
         diffText: payload.diff ?? "",
         diffPanelOpen: true,
-        phaseBanner:
-          "云端改动已就绪：请在右侧审阅 Diff，可创建 PR、继续修改或销毁沙箱",
+        ...(payload.existingPrNumber
+          ? {
+              activePrNumber: payload.existingPrNumber,
+              activePrUrl: payload.existingPrUrl ?? get().activePrUrl,
+              activePrState: "open",
+              prTitle: `chore: update PR #${payload.existingPrNumber}`,
+            }
+          : {}),
+        phaseBanner: payload.existingPrNumber
+          ? `云端改动已就绪：请在右侧审阅 Diff，可推送更新到 PR #${payload.existingPrNumber} 或继续修改`
+          : "云端改动已就绪：请在右侧审阅 Diff，可创建 PR、继续修改或暂不推送",
       });
     },
 
@@ -545,16 +619,29 @@ export function createWorkbenchStore(
         return;
       }
 
-      if (
-        lastRequestType === "resume" &&
-        (lastResumeAction === "approve_pr" || lastResumeAction === "finish")
-      ) {
+      if (lastRequestType === "resume" && lastResumeAction === "approve_pr") {
+        const prNum = get().activePrNumber;
         set({
           activeTurnMode: null,
           activeRunId: null,
           pendingInterrupt: null,
-          sandboxMeta: null,
-          phaseBanner: "云端交付流程已结束并释放沙箱，可继续在当前会话提问或开启新改动",
+          changedFiles: [],
+          diffText: "",
+          diffPanelOpen: false,
+          phaseBanner: prNum
+            ? `PR #${prNum} 已同步到 GitHub，云端沙箱继续保留，可随时在当前会话继续修改该 PR`
+            : "PR 已同步到 GitHub，云端沙箱继续保留，可随时在当前会话继续修改该 PR",
+        });
+        return;
+      }
+
+      if (lastRequestType === "resume" && lastResumeAction === "finish") {
+        set({
+          activeTurnMode: null,
+          activeRunId: null,
+          pendingInterrupt: null,
+          phaseBanner:
+            "已保留当前改动与云端沙箱，可继续对话、完善代码或随时推送 PR",
         });
         return;
       }

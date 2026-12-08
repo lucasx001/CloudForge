@@ -83,7 +83,7 @@ export type CloudForgeDataParts = {
   plan: PlanCardData;
   "plan-doc": PlanDocCardData;
   clarification: ClarificationCardData;
-  pr: { prUrl: string; prNumber: number; workBranch: string };
+  pr: { prUrl: string; prNumber: number; workBranch: string; updated?: boolean };
 };
 
 export type CloudForgeUIMessage = UIMessage<

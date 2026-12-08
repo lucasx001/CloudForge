@@ -22,6 +22,10 @@ interface TriggerDispatchResponse {
   apiUrl: string;
   error?: string;
   activeRunId?: string;
+  code?: "PR_MERGED" | "PR_CLOSED";
+  prState?: "open" | "merged" | "closed";
+  prUrl?: string | null;
+  prNumber?: number | null;
 }
 
 export interface TriggerChatTransportOptions {
@@ -32,6 +36,13 @@ export interface TriggerChatTransportOptions {
     status: string;
   }) => void;
   onRunClosed?: (info: { threadId: string; runId: string }) => void;
+  onPrBlocked?: (info: {
+    threadId: string;
+    code: "PR_MERGED" | "PR_CLOSED";
+    prUrl: string | null;
+    prNumber: number | null;
+    message: string;
+  }) => void;
 }
 
 // Trigger.dev Realtime Streams v2 要求 Timeout-Seconds <= 600（它是单次 chunk 间隔空闲超时，不是总任务时长）
@@ -105,6 +116,24 @@ export class TriggerChatTransport
       .catch(() => ({}))) as Partial<TriggerDispatchResponse>;
 
     if (!res.ok) {
+      if (data.code === "PR_MERGED" || data.code === "PR_CLOSED") {
+        const blockedThreadId =
+          data.threadId ||
+          (typeof requestBody.threadId === "string"
+            ? requestBody.threadId
+            : "");
+        this.options.onPrBlocked?.({
+          threadId: blockedThreadId,
+          code: data.code,
+          prUrl: data.prUrl ?? null,
+          prNumber: data.prNumber ?? null,
+          message:
+            data.error ||
+            (data.code === "PR_MERGED"
+              ? "PR 已合并，禁止继续修改"
+              : "PR 已关闭，请先 Reopen PR"),
+        });
+      }
       throw new Error(data.error || `触发云端任务失败 (HTTP ${res.status})`);
     }
 

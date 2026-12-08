@@ -2,8 +2,10 @@ import { NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
 import {
   cloneRepoInSandbox,
+  type GitHubPullRequestState,
   parseGitHubRepoUrl,
 } from "@/lib/code-agent/github";
+import { inferPrStateFromTaskStatus } from "@/lib/code-agent/pr-lifecycle";
 import {
   getAgentTaskById,
   listRecentAgentTasks,
@@ -38,6 +40,7 @@ export interface SessionRecordDto {
   activeRunId: string | null;
   prUrl: string | null;
   prNumber: number | null;
+  prState: GitHubPullRequestState | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -56,6 +59,7 @@ function serializeTask(
     activeRunId: row.active_run_id ?? null,
     prUrl: row.pr_url,
     prNumber: row.pr_number,
+    prState: inferPrStateFromTaskStatus(row.status, row.pr_number),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -202,6 +206,7 @@ export async function POST(req: Request) {
           activeRunId: null,
           prUrl: null,
           prNumber: null,
+          prState: null,
           createdAt: now,
           updatedAt: now,
         };
