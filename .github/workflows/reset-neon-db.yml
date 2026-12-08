@@ -1,0 +1,72 @@
+name: Reset Neon Database (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type RESET_NEON_DB to confirm wiping all tables & LangGraph checkpoints in remote Neon DB"
+        required: true
+        type: string
+      run_migrate:
+        description: "Re-apply Drizzle migrations (bun run db:migrate) right after reset"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# 与 deploy-main 共享互斥组，避免重置与自动迁移并发冲突
+concurrency:
+  group: deploy-main-production
+  cancel-in-progress: false
+
+jobs:
+  reset-neon-db:
+    name: Reset Remote Neon Database
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Verify manual confirmation phrase
+        env:
+          CONFIRM_INPUT: ${{ inputs.confirm }}
+        run: |
+          if [ "$CONFIRM_INPUT" != "RESET_NEON_DB" ]; then
+            echo "::error::Confirmation mismatch. Please type RESET_NEON_DB to proceed."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Validate Neon DATABASE_URL secret
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          if [ -z "$DATABASE_URL" ]; then
+            echo "::error::Missing required GitHub secret: DATABASE_URL"
+            exit 1
+          fi
+
+      - name: Wipe remote Neon tables, LangGraph checkpoints & Drizzle history
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          CONFIRM_DB_RESET: ${{ inputs.confirm }}
+        run: bun scripts/reset-db.ts
+
+      - name: Re-apply Drizzle migrations
+        if: inputs.run_migrate
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: bun run db:migrate
