@@ -1,0 +1,93 @@
+name: Deploy Main (Neon DB & Trigger.dev)
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+# 禁止并发取消：避免数据库迁移或 Trigger.dev 部署执行到一半被中断
+concurrency:
+  group: deploy-main-production
+  cancel-in-progress: false
+
+jobs:
+  migrate-db:
+    name: Migrate Neon Database
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Validate Neon DATABASE_URL secret
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          if [ -z "$DATABASE_URL" ]; then
+            echo "::error::Missing required GitHub secret: DATABASE_URL"
+            exit 1
+          fi
+
+      - name: Apply Drizzle migrations to Neon PostgreSQL
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: bun run db:migrate
+
+  deploy-trigger:
+    name: Deploy Trigger.dev Tasks (prod)
+    needs: [migrate-db]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Validate Trigger.dev credentials
+        env:
+          TRIGGER_ACCESS_TOKEN: ${{ secrets.TRIGGER_ACCESS_TOKEN }}
+          TRIGGER_PROJECT_REF: ${{ vars.TRIGGER_PROJECT_REF || secrets.TRIGGER_PROJECT_REF }}
+        run: |
+          if [ -z "$TRIGGER_ACCESS_TOKEN" ]; then
+            echo "::error::Missing required GitHub secret: TRIGGER_ACCESS_TOKEN"
+            exit 1
+          fi
+          if [ -z "$TRIGGER_PROJECT_REF" ]; then
+            echo "::error::Missing required GitHub variable/secret: TRIGGER_PROJECT_REF"
+            exit 1
+          fi
+
+      - name: Deploy tasks to Trigger.dev (prod)
+        env:
+          TRIGGER_ACCESS_TOKEN: ${{ secrets.TRIGGER_ACCESS_TOKEN }}
+          TRIGGER_PROJECT_REF: ${{ vars.TRIGGER_PROJECT_REF || secrets.TRIGGER_PROJECT_REF }}
+        run: >-
+          bun run trigger:deploy --
+          --env prod
+          --external-id "${GITHUB_SHA}"
+          --skip-update-check
+          --skip-telemetry
