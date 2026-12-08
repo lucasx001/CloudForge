@@ -42,7 +42,6 @@ import {
 import { getE2BApiKey } from "@/lib/sandbox/e2b-provider";
 import {
   createSandboxSession,
-  destroySandboxSession,
   evictSandboxSession,
   getOrConnectSandboxSession,
   getSandboxProvider,
@@ -2053,26 +2052,6 @@ async function publishPrNode(
   };
 }
 
-async function cleanupNode(
-  state: typeof UnifiedAgentState.State,
-  config?: LangGraphRunnableConfig
-) {
-  const threadId = getThreadId(config);
-
-  config?.writer?.({
-    type: "status",
-    phase: "cleaning_up",
-    message: "正在释放云端沙箱资源...",
-  } satisfies UnifiedAgentCustomEvent);
-
-  await destroySandboxSession(threadId, state.sandboxId);
-  return {
-    sandboxId: "",
-    sandboxRepoUrl: "",
-    workspaceNotedSandboxId: "",
-  };
-}
-
 const unifiedWorkflow = new StateGraph(UnifiedAgentState)
   .addNode("prepare_turn", prepareTurnNode)
   .addNode("ensure_workspace", ensureWorkspaceNode)
@@ -2084,7 +2063,6 @@ const unifiedWorkflow = new StateGraph(UnifiedAgentState)
   .addNode("collect_diff", collectDiffNode)
   .addNode("publish_approval", publishApprovalNode)
   .addNode("publish_pr", publishPrNode)
-  .addNode("cleanup", cleanupNode)
   .addEdge(START, "prepare_turn")
   .addEdge("prepare_turn", "ensure_workspace")
   .addEdge("ensure_workspace", "agent")
@@ -2119,8 +2097,7 @@ const unifiedWorkflow = new StateGraph(UnifiedAgentState)
     ensure_workspace: "ensure_workspace",
     [END]: END,
   })
-  .addEdge("publish_pr", END)
-  .addEdge("cleanup", END);
+  .addEdge("publish_pr", END);
 
 export async function getUnifiedAgentGraph() {
   const checkpointer = await getLangGraphCheckpointer();

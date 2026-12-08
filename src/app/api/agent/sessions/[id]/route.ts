@@ -98,8 +98,8 @@ export async function GET(_req: Request, context: RouteContext) {
     if (interruptVal) {
       pendingInterrupt = interruptVal;
     }
-  } catch {
-    // 忽略读取检查点异常，仍返回基础会话元数据
+  } catch (err) {
+    console.error("[GET /api/agent/sessions/[id]] Failed to read LangGraph checkpoint:", err);
   }
 
   // 检查关联的 Trigger.dev 后台任务是否仍在运行；若活跃则签发临时只读 Token 供浏览器直连重连
