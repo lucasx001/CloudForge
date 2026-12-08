@@ -33,11 +33,11 @@ export const PublishReviewCard = React.memo(function PublishReviewCard({
   const isUpdatingExistingPr = Boolean(interrupt.existingPrNumber);
 
   return (
-    <div className="flex flex-col gap-3 rounded-lg border border-foreground/25 bg-secondary/40 p-4">
+    <div className="flex flex-col gap-3 rounded-lg border border-amber-500/35 bg-amber-500/[0.06] p-4">
       <div className="space-y-1">
-        <div className="flex items-center justify-between gap-2 text-xs font-semibold tracking-tight text-foreground">
+        <div className="flex items-center justify-between gap-2 text-sm font-semibold tracking-tight text-foreground">
           <span className="flex items-center gap-2">
-            <GitPullRequest className="size-3.5" />
+            <GitPullRequest className="size-4 text-amber-600 dark:text-amber-400" />
             <span>
               {isUpdatingExistingPr
                 ? `新改动已就绪 · 审阅后可推送更新到 PR #${interrupt.existingPrNumber}`
@@ -49,14 +49,14 @@ export const PublishReviewCard = React.memo(function PublishReviewCard({
               href={interrupt.existingPrUrl}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] font-normal text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+              className="inline-flex shrink-0 items-center gap-1 font-mono text-xs font-normal text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
             >
               PR #{interrupt.existingPrNumber}
-              <ExternalLink className="size-3" />
+              <ExternalLink className="size-3.5" />
             </a>
           ) : null}
         </div>
-        <div className="font-mono text-[11px] text-muted-foreground">
+        <div className="font-mono text-xs text-muted-foreground">
           {interrupt.repoFullName} ({interrupt.workBranch} →{" "}
           {interrupt.baseBranch})
         </div>
@@ -72,11 +72,11 @@ export const PublishReviewCard = React.memo(function PublishReviewCard({
             ? "本次提交说明（Commit Message）..."
             : "Pull Request 标题..."
         }
-        className="h-9 bg-background text-xs shadow-none"
+        className="h-9 bg-background text-sm shadow-none"
       />
 
       {!hasWriteAccess ? (
-        <div className="text-xs text-muted-foreground">
+        <div className="text-[13px] text-muted-foreground">
           提示：当前仓库未获得 GitHub App
           写权限授权，请先授权后再推送 PR；也可直接复制下方 Diff。
         </div>
@@ -88,9 +88,9 @@ export const PublishReviewCard = React.memo(function PublishReviewCard({
           size="sm"
           disabled={running || !canCreatePr}
           onClick={() => onAction("approve_pr")}
-          className="h-8 gap-1.5 text-xs font-medium shadow-none"
+          className="h-9 gap-1.5 text-[13px] font-medium shadow-none"
         >
-          <GitPullRequest className="size-3.5" />
+          <GitPullRequest className="size-4" />
           {isUpdatingExistingPr
             ? `推送新提交更新 PR #${interrupt.existingPrNumber}`
             : "推送分支并创建 PR"}
@@ -102,7 +102,7 @@ export const PublishReviewCard = React.memo(function PublishReviewCard({
           size="sm"
           disabled={running}
           onClick={() => onAction("finish")}
-          className="h-8 border-border bg-background text-xs font-medium text-foreground shadow-none hover:bg-accent"
+          className="h-9 border-border bg-background text-[13px] font-medium text-foreground shadow-none hover:bg-accent"
         >
           暂不推送（保留沙箱）
         </Button>
@@ -115,7 +115,7 @@ export const PublishReviewCard = React.memo(function PublishReviewCard({
           disabled={running}
           onChange={(e) => onReviseFeedbackChange(e.target.value)}
           placeholder="或输入修改意见，让 Agent 在当前沙箱继续修改..."
-          className="h-8 flex-1 bg-background text-xs shadow-none"
+          className="h-9 flex-1 bg-background text-sm shadow-none"
         />
         <Button
           type="button"
@@ -123,7 +123,7 @@ export const PublishReviewCard = React.memo(function PublishReviewCard({
           size="sm"
           disabled={running || !reviseFeedback.trim()}
           onClick={() => onAction("revise")}
-          className="h-8 shrink-0 px-3 text-xs font-medium shadow-none"
+          className="h-9 shrink-0 px-3.5 text-[13px] font-medium shadow-none"
         >
           继续修改
         </Button>

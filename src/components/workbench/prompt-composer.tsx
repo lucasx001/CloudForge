@@ -221,28 +221,28 @@ export const PromptComposer = React.memo(function PromptComposer({
               onChange={handleTextareaChange}
               onKeyDown={handleKeyDown}
               placeholder={placeholderText}
-              className="min-h-14 resize-none px-3 py-2.5 text-[13px]"
+              className="min-h-15 resize-none px-3.5 py-3 text-[15px] leading-relaxed"
             />
           </PromptInputBody>
 
-          <PromptInputFooter className="px-2.5 pb-2">
-            <PromptInputTools className="gap-1.5">
+          <PromptInputFooter className="px-3 pb-2.5">
+            <PromptInputTools className="gap-2">
               <PromptInputButton
                 tooltip="唤出内置斜杠命令（/plan）"
                 disabled={inputDisabled}
                 onClick={handleTriggerSlash}
-                className="h-7 gap-1 border border-border bg-transparent px-2 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+                className="h-8 gap-1 border border-border bg-transparent px-2.5 text-[13px] text-muted-foreground hover:bg-accent hover:text-foreground"
               >
-                <Slash className="size-3" />
+                <Slash className="size-3.5" />
                 <span>命令</span>
               </PromptInputButton>
 
               {activeSlashCommand === "plan" ? (
                 <Badge
                   variant="outline"
-                  className="h-7 gap-1 rounded-md border-foreground/30 bg-secondary/60 px-2 font-mono text-[11px] font-normal text-foreground"
+                  className="h-8 gap-1.5 rounded-md border-foreground/30 bg-secondary/60 px-2.5 font-mono text-xs font-normal text-foreground"
                 >
-                  <FileText className="size-3" />
+                  <FileText className="size-3.5" />
                   <span>Plan 模式 · 输出 implement.md 供审阅</span>
                 </Badge>
               ) : null}
@@ -250,9 +250,9 @@ export const PromptComposer = React.memo(function PromptComposer({
               {activePrState === "merged" ? (
                 <Badge
                   variant="outline"
-                  className="h-7 gap-1 rounded-md border-border bg-secondary/60 px-2 text-[11px] font-normal text-muted-foreground"
+                  className="h-8 gap-1.5 rounded-full border-purple-500/30 bg-purple-500/12 px-3 text-xs font-medium text-purple-700 dark:text-purple-300"
                 >
-                  <GitMerge className="size-3" />
+                  <GitMerge className="size-3.5" />
                   <span>
                     {activePrNumber
                       ? `PR #${activePrNumber} 已合并 · 会话已锁定`
@@ -265,9 +265,9 @@ export const PromptComposer = React.memo(function PromptComposer({
                   variant="outline"
                   size="xs"
                   onClick={handleOpenReopenDialog}
-                  className="h-7 gap-1.5 border-foreground/30 bg-secondary/60 px-2.5 text-[11px] font-medium text-foreground shadow-none hover:bg-accent"
+                  className="h-8 gap-1.5 border-rose-500/35 bg-rose-500/10 px-3 text-xs font-medium text-rose-700 shadow-none hover:bg-rose-500/15 dark:text-rose-300"
                 >
-                  <RotateCcw className="size-3" />
+                  <RotateCcw className="size-3.5" />
                   <span>
                     {activePrNumber
                       ? `Reopen PR #${activePrNumber} 并恢复沙箱`
@@ -282,7 +282,7 @@ export const PromptComposer = React.memo(function PromptComposer({
               onStop={onStop}
               disabled={!running && (!inputText.trim() || inputDisabled)}
               variant={running ? "outline" : "default"}
-              className="h-8 px-3 shadow-none"
+              className="h-9 px-3.5 shadow-none"
             />
           </PromptInputFooter>
         </PromptInput>

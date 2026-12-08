@@ -204,23 +204,26 @@ export const ConversationTimeline = React.memo(function ConversationTimeline({
         ) : null}
 
         {localHint ? (
-          <Alert className="rounded-lg px-4 py-2.5">
-            <AlertDescription className="flex w-full items-center justify-between gap-2 text-xs text-muted-foreground">
+          <Alert className="rounded-lg px-4 py-3">
+            <AlertDescription className="flex w-full items-center justify-between gap-2 text-sm text-muted-foreground">
               <span>{localHint}</span>
               <button
                 type="button"
                 onClick={handleDismissHint}
                 className="cursor-pointer text-muted-foreground hover:text-foreground"
               >
-                <X className="size-3.5" />
+                <X className="size-4" />
               </button>
             </AlertDescription>
           </Alert>
         ) : null}
 
         {error ? (
-          <Alert variant="destructive" className="rounded-lg px-4 py-3">
-            <AlertDescription className="text-xs whitespace-pre-wrap text-foreground">
+          <Alert
+            variant="destructive"
+            className="rounded-lg border-red-500/40 bg-red-500/[0.06] px-4 py-3"
+          >
+            <AlertDescription className="text-sm whitespace-pre-wrap text-foreground">
               错误：{formatChatError(error)}
             </AlertDescription>
           </Alert>

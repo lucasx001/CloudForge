@@ -102,7 +102,7 @@ const statusBadgeClasses: Record<ToolPart["state"], string> = {
 export const getStatusBadge = (status: ToolPart["state"]) => (
   <Badge
     className={cn(
-      "shrink-0 whitespace-nowrap gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-medium",
+      "shrink-0 whitespace-nowrap gap-1.5 rounded-md border px-2 py-0.5 text-xs font-medium",
       statusBadgeClasses[status]
     )}
     variant="outline"
@@ -212,7 +212,7 @@ export const ToolOutput = ({
       </h4>
       <div
         className={cn(
-          "overflow-x-auto rounded-md text-xs [&_table]:w-full",
+          "overflow-x-auto rounded-md text-[13px] [&_table]:w-full",
           errorText
             ? "bg-destructive/10 text-destructive"
             : "bg-muted/50 text-foreground"

@@ -48,8 +48,30 @@ export interface TriggerChatTransportOptions {
 // Trigger.dev Realtime Streams v2 要求 Timeout-Seconds <= 600（它是单次 chunk 间隔空闲超时，不是总任务时长）
 const STREAM_TIMEOUT_SECONDS = 540;
 const IDLE_RECONNECT_THRESHOLD_MS = (STREAM_TIMEOUT_SECONDS - 15) * 1000;
-const MAX_IDLE_RECONNECTS = 4;
+const MAX_STREAM_RECONNECTS = 6;
+const RECONNECT_BACKOFF_MS = 1200;
 const TERMINAL_DRAIN_GRACE_MS = 700;
+
+function createAbortError(): Error {
+  const err = new Error("Stream detached");
+  err.name = "AbortError";
+  return err;
+}
+
+function waitAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 function isAbortLikeError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
@@ -73,6 +95,10 @@ export class TriggerChatTransport
 
   private readonly options: TriggerChatTransportOptions;
   private readonly activeRuns = new Map<string, ActiveTriggerRunHandle>();
+  private readonly pendingDispatches = new Map<
+    string,
+    Promise<ActiveTriggerRunHandle | null>
+  >();
 
   constructor(options: TriggerChatTransportOptions = {}) {
     this.options = options;
@@ -93,6 +119,21 @@ export class TriggerChatTransport
     return this.activeRuns.get(threadId)?.runId ?? null;
   }
 
+  /**
+   * 等待指定会话正在途中的轻量派发请求完成（避免用户发消息后立即切走再切回时错过刚生成的 runId）。
+   */
+  async waitForPendingDispatch(
+    threadId: string
+  ): Promise<ActiveTriggerRunHandle | null> {
+    const pending = this.pendingDispatches.get(threadId);
+    if (!pending) return null;
+    try {
+      return await pending;
+    } catch {
+      return null;
+    }
+  }
+
   async sendMessages({
     body,
     abortSignal,
@@ -103,61 +144,113 @@ export class TriggerChatTransport
     const isResume = payload.requestType === "resume";
     const { requestType: _requestType, ...requestBody } = payload;
     const endpoint = isResume ? "/api/agent/resume" : "/api/agent/stream";
+    const requestedThreadId =
+      typeof requestBody.threadId === "string"
+        ? requestBody.threadId.trim()
+        : "";
 
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(requestBody),
-      signal: abortSignal,
-    });
+    // 关键：不将前端 abortSignal 传给派发 fetch！
+    // 切换会话会触发 useChat().stop() 进而 abortSignal，但旧会话的后台任务派发必须继续完成，
+    // 不能因用户切走而被浏览器中断，确保任务在 Trigger.dev 后台可靠执行。
+    const dispatchPromise: Promise<{
+      threadId: string;
+      handle: ActiveTriggerRunHandle;
+    }> = (async () => {
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(requestBody),
+      });
 
-    const data = (await res
-      .json()
-      .catch(() => ({}))) as Partial<TriggerDispatchResponse>;
+      const data = (await res
+        .json()
+        .catch(() => ({}))) as Partial<TriggerDispatchResponse>;
 
-    if (!res.ok) {
-      if (data.code === "PR_MERGED" || data.code === "PR_CLOSED") {
-        const blockedThreadId =
-          data.threadId ||
-          (typeof requestBody.threadId === "string"
-            ? requestBody.threadId
-            : "");
-        this.options.onPrBlocked?.({
-          threadId: blockedThreadId,
-          code: data.code,
-          prUrl: data.prUrl ?? null,
-          prNumber: data.prNumber ?? null,
-          message:
-            data.error ||
-            (data.code === "PR_MERGED"
-              ? "PR 已合并，禁止继续修改"
-              : "PR 已关闭，请先 Reopen PR"),
-        });
+      if (!res.ok) {
+        if (data.code === "PR_MERGED" || data.code === "PR_CLOSED") {
+          const blockedThreadId = data.threadId || requestedThreadId;
+          this.options.onPrBlocked?.({
+            threadId: blockedThreadId,
+            code: data.code,
+            prUrl: data.prUrl ?? null,
+            prNumber: data.prNumber ?? null,
+            message:
+              data.error ||
+              (data.code === "PR_MERGED"
+                ? "PR 已合并，禁止继续修改"
+                : "PR 已关闭，请先 Reopen PR"),
+          });
+        }
+        throw new Error(data.error || `触发云端任务失败 (HTTP ${res.status})`);
       }
-      throw new Error(data.error || `触发云端任务失败 (HTTP ${res.status})`);
+
+      if (!data.runId || !data.publicAccessToken) {
+        throw new Error("服务端未返回合法的 Trigger.dev Run 凭证");
+      }
+
+      const threadId = data.threadId || requestedThreadId;
+      const handle: ActiveTriggerRunHandle = {
+        runId: data.runId,
+        publicAccessToken: data.publicAccessToken,
+        apiUrl: data.apiUrl || "https://api.trigger.dev",
+      };
+
+      if (threadId) {
+        this.activeRuns.set(threadId, handle);
+      }
+      this.options.onRunStarted?.({ threadId, runId: handle.runId });
+
+      return { threadId, handle };
+    })();
+
+    if (requestedThreadId) {
+      const trackedPromise = dispatchPromise
+        .then((result) => result.handle)
+        .catch(() => null);
+      this.pendingDispatches.set(requestedThreadId, trackedPromise);
+      void trackedPromise.finally(() => {
+        if (this.pendingDispatches.get(requestedThreadId) === trackedPromise) {
+          this.pendingDispatches.delete(requestedThreadId);
+        }
+      });
     }
 
-    if (!data.runId || !data.publicAccessToken) {
-      throw new Error("服务端未返回合法的 Trigger.dev Run 凭证");
+    // 若用户在派发途中切换会话（abortSignal 触发），立即让当前 useChat.stop() 返回（0 阻塞切会话），
+    // 同时让 dispatchPromise 在后台继续跑完并写入 activeRuns / Trigger.dev。
+    let dispatched: { threadId: string; handle: ActiveTriggerRunHandle };
+    if (abortSignal) {
+      if (abortSignal.aborted) {
+        void dispatchPromise.catch(() => {});
+        throw createAbortError();
+      }
+      dispatched = await new Promise((resolve, reject) => {
+        const onAbort = () => {
+          void dispatchPromise.catch(() => {});
+          reject(createAbortError());
+        };
+        abortSignal.addEventListener("abort", onAbort, { once: true });
+        dispatchPromise.then(
+          (val) => {
+            abortSignal.removeEventListener("abort", onAbort);
+            resolve(val);
+          },
+          (err) => {
+            abortSignal.removeEventListener("abort", onAbort);
+            reject(err);
+          }
+        );
+      });
+    } else {
+      dispatched = await dispatchPromise;
     }
 
-    const threadId =
-      data.threadId ||
-      (typeof requestBody.threadId === "string" ? requestBody.threadId : "");
-    const handle: ActiveTriggerRunHandle = {
-      runId: data.runId,
-      publicAccessToken: data.publicAccessToken,
-      apiUrl: data.apiUrl || "https://api.trigger.dev",
-    };
-
-    if (threadId) {
-      this.activeRuns.set(threadId, handle);
+    if (abortSignal?.aborted) {
+      throw createAbortError();
     }
-    this.options.onRunStarted?.({ threadId, runId: handle.runId });
 
     return this.openRunStream({
-      threadId,
-      handle,
+      threadId: dispatched.threadId,
+      handle: dispatched.handle,
       abortSignal,
     }) as ReadableStream<UIMessageChunk>;
   }
@@ -249,14 +342,19 @@ export class TriggerChatTransport
             }
           }
 
+          const wasDetachedByClient =
+            innerAbort.signal.aborted && !isRunTerminal && !sawTerminalChunk;
+
           if (!innerAbort.signal.aborted) {
             innerAbort.abort();
           }
 
-          if (this.activeRuns.get(threadId)?.runId === handle.runId) {
-            this.activeRuns.delete(threadId);
+          if (!wasDetachedByClient) {
+            if (this.activeRuns.get(threadId)?.runId === handle.runId) {
+              this.activeRuns.delete(threadId);
+            }
+            this.options.onRunClosed?.({ threadId, runId: handle.runId });
           }
-          this.options.onRunClosed?.({ threadId, runId: handle.runId });
 
           try {
             controller.close();
@@ -270,11 +368,11 @@ export class TriggerChatTransport
         // 1. 消费 Trigger.dev Realtime Stream v2（自动支持从 index 0 重放、断线重连与超长空闲续连）
         const runStreamPump = async () => {
           let lastEventId: string | undefined;
-          let idleReconnectCount = 0;
+          let reconnectCount = 0;
 
-          try {
-            while (!closed && !innerAbort.signal.aborted) {
-              let lastActivityAt = Date.now();
+          while (!closed && !innerAbort.signal.aborted) {
+            let lastActivityAt = Date.now();
+            try {
               const stream = await client.fetchStream<CloudForgeUIMessageChunk>(
                 handle.runId,
                 AGENT_UI_STREAM_KEY,
@@ -295,41 +393,53 @@ export class TriggerChatTransport
               for await (const chunk of stream) {
                 if (closed || innerAbort.signal.aborted) break;
                 lastActivityAt = Date.now();
+                reconnectCount = 0;
                 if (chunk.type === "finish" || chunk.type === "error") {
                   sawTerminalChunk = true;
                 }
                 controller.enqueue(chunk);
               }
 
-              const idleDurationMs = Date.now() - lastActivityAt;
-              const likelyIdleTimeout =
-                idleDurationMs >= IDLE_RECONNECT_THRESHOLD_MS;
-
               if (
-                likelyIdleTimeout &&
-                !sawTerminalChunk &&
-                !isRunTerminal &&
-                !closed &&
-                !innerAbort.signal.aborted &&
-                idleReconnectCount < MAX_IDLE_RECONNECTS
+                sawTerminalChunk ||
+                isRunTerminal ||
+                closed ||
+                innerAbort.signal.aborted
               ) {
-                idleReconnectCount += 1;
+                break;
+              }
+
+              // 若流在 Run 尚未终态时提前结束（例如空闲超时、Worker 冷启动流尚未建立、网络瞬断），自动续连
+              if (reconnectCount < MAX_STREAM_RECONNECTS) {
+                reconnectCount += 1;
+                const idleDurationMs = Date.now() - lastActivityAt;
+                const likelyIdleTimeout =
+                  idleDurationMs >= IDLE_RECONNECT_THRESHOLD_MS;
+                if (!likelyIdleTimeout) {
+                  await waitAbortable(RECONNECT_BACKOFF_MS, innerAbort.signal);
+                }
                 continue;
               }
               break;
-            }
-            finalize();
-          } catch (err) {
-            if (closed || innerAbort.signal.aborted || isAbortLikeError(err)) {
-              finalize();
+            } catch (err) {
+              if (closed || innerAbort.signal.aborted || isAbortLikeError(err)) {
+                finalize();
+                return;
+              }
+              if (!isRunTerminal && reconnectCount < 3) {
+                reconnectCount += 1;
+                await waitAbortable(RECONNECT_BACKOFF_MS, innerAbort.signal);
+                continue;
+              }
+              finalize(
+                err instanceof Error
+                  ? `实时流连接异常：${err.message}`
+                  : "实时流连接异常"
+              );
               return;
             }
-            finalize(
-              err instanceof Error
-                ? `实时流连接异常：${err.message}`
-                : "实时流连接异常"
-            );
           }
+          finalize();
         };
 
         // 2. 并行订阅 Run 状态：用于冷启动提示，以及在流尚未产生时捕获崩溃/取消/超时终态

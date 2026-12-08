@@ -10,6 +10,7 @@ export interface StatusBannerBadge {
 
 export interface StatusBannerProps {
   message: string;
+  leadingIcon?: React.ReactNode;
   badge?: StatusBannerBadge | null;
   action?: React.ReactNode;
   className?: string;
@@ -17,6 +18,7 @@ export interface StatusBannerProps {
 
 export const StatusBanner = React.memo(function StatusBanner({
   message,
+  leadingIcon,
   badge,
   action,
   className,
@@ -24,22 +26,23 @@ export const StatusBanner = React.memo(function StatusBanner({
   return (
     <div
       className={cn(
-        "flex items-center justify-between gap-2.5 border-b border-border bg-secondary/25 px-4 py-1.5 text-xs text-muted-foreground",
+        "flex items-center justify-between gap-3 border-b border-border bg-secondary/25 px-4 py-2 text-[13px] text-muted-foreground transition-colors",
         className
       )}
     >
       <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <span className="truncate">{message}</span>
+        {leadingIcon}
+        <span className="truncate font-medium">{message}</span>
         {badge ? (
           <Badge
             variant="outline"
-            className="rounded-md border-border bg-background px-2 py-0 text-[10px] font-normal text-muted-foreground"
+            className="rounded-md border-border/80 bg-background/80 px-2 py-0 text-xs font-normal text-muted-foreground"
           >
             {badge.label}
           </Badge>
         ) : null}
       </div>
-      {action ?? null}
+      {action ? <div className="flex shrink-0 items-center gap-2">{action}</div> : null}
     </div>
   );
 });

@@ -9,12 +9,20 @@ import {
 } from "@/trigger/agent-turn";
 
 const ACTIVE_RUN_STATUSES = new Set([
+  "PENDING",
   "PENDING_VERSION",
+  "WAITING_FOR_DEPLOY",
   "QUEUED",
   "DEQUEUED",
   "EXECUTING",
+  "PENDING_EXECUTING",
+  "EXECUTING_WITH_WAITPOINTS",
   "WAITING",
+  "WAITING_TO_RESUME",
   "DELAYED",
+  "REATTEMPTING",
+  "RETRYING_AFTER_FAILURE",
+  "FROZEN",
 ]);
 
 export function isTriggerConfigured(): boolean {
@@ -54,13 +62,25 @@ export async function inspectTriggerRun(
   try {
     const run = await runs.retrieve(runId);
     const status = String(run.status ?? "");
+    const isCompleted = Boolean(run.isCompleted);
+    const isFailed = Boolean(run.isFailed);
+    const isCancelled = Boolean(run.isCancelled);
+    const isTerminal =
+      isCompleted || isFailed || isCancelled || Boolean(run.finishedAt);
+    const isActive =
+      !isTerminal &&
+      (Boolean(run.isQueued) ||
+        Boolean(run.isExecuting) ||
+        Boolean(run.isWaiting) ||
+        ACTIVE_RUN_STATUSES.has(status));
+
     return {
       runId: run.id,
       status,
-      isActive: ACTIVE_RUN_STATUSES.has(status),
-      isFailed: Boolean(run.isFailed),
-      isCancelled: Boolean(run.isCancelled),
-      isCompleted: Boolean(run.isCompleted),
+      isActive,
+      isFailed,
+      isCancelled,
+      isCompleted,
       errorMessage:
         run.error && typeof run.error.message === "string"
           ? run.error.message

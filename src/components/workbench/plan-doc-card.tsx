@@ -82,15 +82,15 @@ export const PlanDocCard = React.memo(function PlanDocCard({
             <div className="flex flex-wrap items-center gap-2">
               <Badge
                 variant="outline"
-                className="rounded-sm border-border bg-background px-1.5 py-0 font-mono text-[11px] font-medium text-foreground"
+                className="rounded-sm border-border bg-background px-1.5 py-0.5 font-mono text-xs font-medium text-foreground"
               >
                 {doc.filename}
               </Badge>
-              <span className="truncate text-xs font-semibold text-foreground">
+              <span className="truncate text-sm font-semibold text-foreground">
                 {doc.title}
               </span>
             </div>
-            <div className="truncate text-[11px] text-muted-foreground">
+            <div className="truncate text-xs text-muted-foreground">
               {doc.summary || "点击打开侧边栏实时预览完整规划文档"}
             </div>
           </div>
@@ -105,9 +105,9 @@ export const PlanDocCard = React.memo(function PlanDocCard({
               e.stopPropagation();
               handleOpenPreview();
             }}
-            className="h-7 gap-1 px-2.5 text-[11px] font-medium shadow-none"
+            className="h-8 gap-1 px-2.5 text-xs font-medium shadow-none"
           >
-            <PanelRightOpen className="size-3" />
+            <PanelRightOpen className="size-3.5" />
             <span>预览</span>
           </Button>
           <Button
@@ -115,12 +115,12 @@ export const PlanDocCard = React.memo(function PlanDocCard({
             variant="ghost"
             size="xs"
             onClick={handleCopyClick}
-            className="h-7 gap-1 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+            className="h-8 gap-1 px-2.5 text-xs text-muted-foreground hover:text-foreground"
           >
             {copied ? (
-              <Check className="size-3 text-emerald-500" />
+              <Check className="size-3.5 text-emerald-500" />
             ) : (
-              <Copy className="size-3" />
+              <Copy className="size-3.5" />
             )}
             <span>{copied ? "已复制" : "复制"}</span>
           </Button>
@@ -129,15 +129,15 @@ export const PlanDocCard = React.memo(function PlanDocCard({
             variant="ghost"
             size="xs"
             onClick={handleDownload}
-            className="h-7 gap-1 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+            className="h-8 gap-1 px-2.5 text-xs text-muted-foreground hover:text-foreground"
           >
-            <Download className="size-3" />
+            <Download className="size-3.5" />
             <span>下载</span>
           </Button>
         </div>
       </div>
 
-      <div className="flex items-center justify-between border-t border-border/80 bg-secondary/20 px-4 py-1.5 text-[11px] text-muted-foreground">
+      <div className="flex items-center justify-between border-t border-border/80 bg-secondary/20 px-4 py-2 text-xs text-muted-foreground">
         <span>点击卡片在右侧抽屉中实时预览文档</span>
         <span className="font-mono">{lineCount} 行</span>
       </div>

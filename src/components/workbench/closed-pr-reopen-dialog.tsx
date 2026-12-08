@@ -58,22 +58,22 @@ export const ClosedPrReopenDialog = React.memo(function ClosedPrReopenDialog({
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="border-border bg-background text-foreground shadow-xl sm:max-w-md">
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2 text-sm font-semibold tracking-tight">
-            <GitPullRequestClosed className="size-4 text-muted-foreground" />
+          <DialogTitle className="flex items-center gap-2 text-base font-semibold tracking-tight">
+            <GitPullRequestClosed className="size-4 text-rose-600 dark:text-rose-400" />
             <span>
               {activePrNumber
                 ? `PR #${activePrNumber} 已关闭`
                 : "关联的 Pull Request 已关闭"}
             </span>
           </DialogTitle>
-          <DialogDescription className="text-xs leading-relaxed text-muted-foreground">
+          <DialogDescription className="text-sm leading-relaxed text-muted-foreground">
             该会话对应的 Pull Request 已被关闭，云端 E2B 沙箱已按完成策略自动销毁。
             如需在当前会话继续修改代码并推送更新，请先重新打开该 PR 并重新分配云端沙箱。
           </DialogDescription>
         </DialogHeader>
 
         {activeRepoFullName && activePrNumber ? (
-          <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-secondary/40 px-3 py-2 text-xs">
+          <div className="flex items-center justify-between gap-2 rounded-md border border-rose-500/25 bg-rose-500/[0.05] px-3.5 py-2.5 text-[13px]">
             <span className="truncate font-mono text-foreground">
               {activeRepoFullName} #{activePrNumber}
             </span>
@@ -82,10 +82,10 @@ export const ClosedPrReopenDialog = React.memo(function ClosedPrReopenDialog({
                 href={activePrUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                className="inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
               >
                 查看 PR
-                <ExternalLink className="size-3" />
+                <ExternalLink className="size-3.5" />
               </a>
             ) : null}
           </div>
@@ -98,7 +98,7 @@ export const ClosedPrReopenDialog = React.memo(function ClosedPrReopenDialog({
             size="sm"
             disabled={reopeningPr}
             onClick={() => handleOpenChange(false)}
-            className="text-xs shadow-none"
+            className="h-9 text-[13px] shadow-none"
           >
             暂不操作
           </Button>
@@ -107,7 +107,7 @@ export const ClosedPrReopenDialog = React.memo(function ClosedPrReopenDialog({
             size="sm"
             disabled={reopeningPr}
             onClick={onReopenPr}
-            className="gap-1.5 text-xs font-medium shadow-none"
+            className="h-9 gap-1.5 text-[13px] font-medium shadow-none"
           >
             {reopeningPr ? (
               <>

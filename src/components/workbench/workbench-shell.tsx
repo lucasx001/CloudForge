@@ -26,9 +26,9 @@ import {
   useWorkbenchStoreApi,
 } from "@/stores/workbench-store-provider";
 
-const DEFAULT_SIDEBAR_WIDTH = 272;
-const MIN_SIDEBAR_WIDTH = 210;
-const MAX_SIDEBAR_WIDTH = 440;
+const DEFAULT_SIDEBAR_WIDTH = 296;
+const MIN_SIDEBAR_WIDTH = 230;
+const MAX_SIDEBAR_WIDTH = 460;
 
 const DEFAULT_DIFF_PANEL_WIDTH = 560;
 const MIN_DIFF_PANEL_WIDTH = 340;
@@ -249,6 +249,8 @@ export function WorkbenchShell() {
       className="flex h-screen w-screen overflow-hidden bg-background text-foreground"
     >
       <WorkbenchSidebar
+        running={running}
+        hasError={Boolean(error)}
         onSelectSession={handleSelectSession}
         onDeleteSession={handleDeleteSession}
       />
@@ -265,9 +267,13 @@ export function WorkbenchShell() {
       ) : null}
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <WorkbenchHeader />
+        <WorkbenchHeader running={running} hasError={Boolean(error)} />
         <WorkbenchBanners />
-        <WorkbenchStatusBar running={running} onStop={handleStop} />
+        <WorkbenchStatusBar
+          running={running}
+          hasError={Boolean(error)}
+          onStop={handleStop}
+        />
 
         <div
           ref={splitContainerRef}

@@ -8,6 +8,7 @@ import {
   clearAgentTaskActiveRun,
   deleteAgentTaskById,
   getAgentTaskById,
+  updateAgentTaskStatus,
 } from "@/lib/db";
 import { getLangGraphCheckpointer } from "@/lib/db/checkpointer";
 import { destroySandboxSession } from "@/lib/sandbox/registry";
@@ -180,16 +181,16 @@ export async function GET(_req: Request, context: RouteContext) {
       // Run 已结束但数据库尚未清理（例如外部取消/超时/崩溃）：自动自愈
       effectiveActiveRunId = null;
       if (effectiveStatus === "running") {
-        effectiveStatus = inspected.isCancelled
-          ? "stopped"
-          : inspected.isFailed
-            ? "failed"
-            : pendingInterrupt
-              ? pendingInterrupt.kind === "clarification"
-                ? "awaiting_clarification"
-                : pendingInterrupt.kind === "plan_review"
-                  ? "awaiting_plan_review"
-                  : "awaiting_approval"
+        effectiveStatus = pendingInterrupt
+          ? pendingInterrupt.kind === "clarification"
+            ? "awaiting_clarification"
+            : pendingInterrupt.kind === "plan_review"
+              ? "awaiting_plan_review"
+              : "awaiting_approval"
+          : inspected.isCancelled
+            ? "stopped"
+            : inspected.isFailed
+              ? "failed"
               : prSync.prState === "open"
                 ? "pr_open"
                 : "ready";
@@ -197,6 +198,29 @@ export async function GET(_req: Request, context: RouteContext) {
       await clearAgentTaskActiveRun({
         id: threadId,
         expectedRunId: activeRunIdToInspect,
+        status: effectiveStatus,
+      }).catch(() => {});
+    }
+  }
+
+  // 若后台无活跃 Run 且 PR 未终止，但 LangGraph 检查点中存在待处理中断，
+  // 统一将数据库状态自愈为对应的 awaiting_* 状态，确保左侧会话列表与右侧详情页严格一致
+  if (
+    !activeRun &&
+    pendingInterrupt &&
+    prSync.prState !== "merged" &&
+    prSync.prState !== "closed"
+  ) {
+    const expectedInterruptStatus =
+      pendingInterrupt.kind === "clarification"
+        ? "awaiting_clarification"
+        : pendingInterrupt.kind === "plan_review"
+          ? "awaiting_plan_review"
+          : "awaiting_approval";
+    if (effectiveStatus !== expectedInterruptStatus) {
+      effectiveStatus = expectedInterruptStatus;
+      await updateAgentTaskStatus({
+        id: threadId,
         status: effectiveStatus,
       }).catch(() => {});
     }

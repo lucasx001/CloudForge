@@ -208,11 +208,11 @@ export const NewSessionDialog = React.memo(function NewSessionDialog({
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="border-border bg-background text-foreground shadow-xl sm:max-w-xl">
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2 text-sm font-semibold tracking-tight">
+          <DialogTitle className="flex items-center gap-2 text-base font-semibold tracking-tight">
             <FolderGit2 className="size-4 text-muted-foreground" />
             新建云端编码会话
           </DialogTitle>
-          <DialogDescription className="text-xs text-muted-foreground">
+          <DialogDescription className="text-[13px] text-muted-foreground">
             {hasUser && authorizedRepos.length > 0
               ? "选择一个已授权的 GitHub 仓库与基准分支。创建后将立即在 E2B 中初始化隔离沙箱并克隆代码。"
               : "仅支持访问经你通过 GitHub OAuth / GitHub App 明确授权的仓库。"}
@@ -323,7 +323,7 @@ export const NewSessionDialog = React.memo(function NewSessionDialog({
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder={`搜索已授权仓库（共 ${authorizedRepos.length} 个）...`}
-                  className="h-9 bg-background pl-8 text-xs shadow-none"
+                  className="h-9 bg-background pl-8 text-sm shadow-none"
                 />
               </div>
               <Button
@@ -332,7 +332,7 @@ export const NewSessionDialog = React.memo(function NewSessionDialog({
                 size="sm"
                 disabled={loadingRepos}
                 onClick={handleRefreshRepos}
-                className="h-9 gap-1.5 border-border bg-transparent text-xs text-muted-foreground shadow-none hover:bg-accent hover:text-foreground"
+                className="h-9 gap-1.5 border-border bg-transparent text-[13px] text-muted-foreground shadow-none hover:bg-accent hover:text-foreground"
               >
                 <RefreshCw
                   className={cn("size-3.5", loadingRepos && "animate-spin")}
@@ -374,11 +374,11 @@ export const NewSessionDialog = React.memo(function NewSessionDialog({
                           <Globe className="size-3.5 shrink-0 text-muted-foreground" />
                         )}
                         <div className="min-w-0">
-                          <div className="truncate font-mono text-xs font-medium text-foreground">
+                          <div className="truncate font-mono text-[13px] font-medium text-foreground">
                             {repo.fullName}
                           </div>
-                          <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                            <GitBranch className="size-3" />
+                          <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
+                            <GitBranch className="size-3.5" />
                             <span>{repo.defaultBranch}</span>
                           </div>
                         </div>
@@ -398,7 +398,7 @@ export const NewSessionDialog = React.memo(function NewSessionDialog({
                 <div className="flex min-w-0 flex-1 items-center gap-2">
                   <label
                     htmlFor="new-session-branch"
-                    className="shrink-0 text-xs text-muted-foreground"
+                    className="shrink-0 text-[13px] text-muted-foreground"
                   >
                     基准分支
                   </label>
@@ -409,13 +409,13 @@ export const NewSessionDialog = React.memo(function NewSessionDialog({
                   >
                     <SelectTrigger
                       id="new-session-branch"
-                      className="h-8 w-[220px] bg-background font-mono text-xs shadow-none"
+                      className="h-9 w-[220px] bg-background font-mono text-[13px] shadow-none"
                     >
                       <div className="flex min-w-0 items-center gap-1.5 truncate">
                         {loadingBranches ? (
-                          <Loader2 className="size-3 shrink-0 animate-spin text-muted-foreground" />
+                          <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
                         ) : (
-                          <GitBranch className="size-3 shrink-0 text-muted-foreground" />
+                          <GitBranch className="size-3.5 shrink-0 text-muted-foreground" />
                         )}
                         <SelectValue placeholder="选择分支" />
                       </div>
@@ -425,17 +425,17 @@ export const NewSessionDialog = React.memo(function NewSessionDialog({
                         <SelectItem
                           key={branch.name}
                           value={branch.name}
-                          className="font-mono text-xs"
+                          className="font-mono text-[13px]"
                         >
                           <span className="inline-flex items-center gap-1.5">
                             <span>{branch.name}</span>
                             {branch.name === selectedRepo.defaultBranch ? (
-                              <span className="text-[10px] text-muted-foreground">
+                              <span className="text-xs text-muted-foreground">
                                 (默认)
                               </span>
                             ) : null}
                             {branch.protected ? (
-                              <Lock className="size-2.5 text-muted-foreground" />
+                              <Lock className="size-3 text-muted-foreground" />
                             ) : null}
                           </span>
                         </SelectItem>
@@ -444,7 +444,7 @@ export const NewSessionDialog = React.memo(function NewSessionDialog({
                   </Select>
                 </div>
               ) : (
-                <div className="text-xs text-muted-foreground">
+                <div className="text-[13px] text-muted-foreground">
                   请选择一个目标仓库
                 </div>
               )}
@@ -453,22 +453,22 @@ export const NewSessionDialog = React.memo(function NewSessionDialog({
                 <button
                   type="button"
                   onClick={() => openGitHubInstallFlow(authState.installUrl!)}
-                  className="inline-flex cursor-pointer items-center gap-1 text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                  className="inline-flex cursor-pointer items-center gap-1 text-[13px] text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
                 >
                   管理授权仓库
-                  <ExternalLink className="size-3" />
+                  <ExternalLink className="size-3.5" />
                 </button>
               ) : null}
             </div>
 
             {branchError ? (
-              <div className="text-[11px] text-muted-foreground">
+              <div className="text-xs text-muted-foreground">
                 获取全部分支失败（{branchError}），当前已回退到默认分支。
               </div>
             ) : null}
 
-            <div className="flex items-center gap-2 rounded-md border border-border bg-secondary/30 px-3 py-2 text-[11px] text-muted-foreground">
-              <Terminal className="size-3.5 shrink-0 text-foreground" />
+            <div className="flex items-center gap-2 rounded-md border border-border bg-secondary/30 px-3 py-2 text-xs text-muted-foreground">
+              <Terminal className="size-4 shrink-0 text-foreground" />
               <span>
                 创建会话后将立即在 E2B Firecracker
                 沙箱中克隆该仓库并建立特性分支，删除会话时同步销毁沙箱。
@@ -483,7 +483,7 @@ export const NewSessionDialog = React.memo(function NewSessionDialog({
             variant="outline"
             size="sm"
             onClick={() => handleOpenChange(false)}
-            className="text-xs shadow-none"
+            className="h-9 text-[13px] shadow-none"
           >
             取消
           </Button>
@@ -493,7 +493,7 @@ export const NewSessionDialog = React.memo(function NewSessionDialog({
               size="sm"
               disabled={!selectedRepo || loadingBranches}
               onClick={handleConfirm}
-              className="gap-1.5 text-xs font-medium shadow-none"
+              className="h-9 gap-1.5 text-[13px] font-medium shadow-none"
             >
               创建会话并初始化沙箱
             </Button>

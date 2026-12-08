@@ -38,7 +38,7 @@ const PierreDiffList = dynamic(
 );
 
 const EMPTY_DIFF_STATE = (
-  <div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border p-8 text-center text-xs text-muted-foreground">
+  <div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border p-8 text-center text-sm text-muted-foreground">
     <FileDiffIcon className="size-5 opacity-50" />
     <span>暂无代码变更。云端沙箱中的修改会实时汇总到这里。</span>
   </div>
@@ -96,7 +96,7 @@ export const DiffViewer = React.memo(function DiffViewer({
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="text-xs font-medium text-foreground">
+        <div className="text-sm font-medium text-foreground">
           {changedFiles.length > 0
             ? `变更文件（${changedFiles.length}）`
             : "代码变更 Diff"}
@@ -113,26 +113,26 @@ export const DiffViewer = React.memo(function DiffViewer({
                 type="button"
                 onClick={() => setDiffStyle("unified")}
                 className={cn(
-                  "inline-flex h-5 cursor-pointer items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors",
+                  "inline-flex h-6 cursor-pointer items-center gap-1 rounded px-2.5 text-xs font-medium transition-colors",
                   diffStyle === "unified"
                     ? "bg-primary text-primary-foreground"
                     : "text-muted-foreground hover:text-foreground"
                 )}
               >
-                <Rows3 className="size-3" />
+                <Rows3 className="size-3.5" />
                 Unified
               </button>
               <button
                 type="button"
                 onClick={() => setDiffStyle("split")}
                 className={cn(
-                  "inline-flex h-5 cursor-pointer items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors",
+                  "inline-flex h-6 cursor-pointer items-center gap-1 rounded px-2.5 text-xs font-medium transition-colors",
                   diffStyle === "split"
                     ? "bg-primary text-primary-foreground"
                     : "text-muted-foreground hover:text-foreground"
                 )}
               >
-                <Columns2 className="size-3" />
+                <Columns2 className="size-3.5" />
                 Split
               </button>
             </div>
@@ -145,14 +145,14 @@ export const DiffViewer = React.memo(function DiffViewer({
                 setOverflow((prev) => (prev === "scroll" ? "wrap" : "scroll"))
               }
               className={cn(
-                "h-6 border-border bg-transparent px-2 text-[11px] shadow-none hover:bg-accent hover:text-foreground",
+                "h-7 border-border bg-transparent px-2.5 text-xs shadow-none hover:bg-accent hover:text-foreground",
                 overflow === "wrap"
                   ? "border-foreground/50 text-foreground"
                   : "text-muted-foreground"
               )}
               title="切换自动换行"
             >
-              <WrapText className="size-3" />
+              <WrapText className="size-3.5" />
               换行
             </Button>
 
@@ -161,16 +161,16 @@ export const DiffViewer = React.memo(function DiffViewer({
               variant="outline"
               size="xs"
               onClick={() => void handleCopyPatch()}
-              className="h-6 border-border bg-transparent px-2.5 text-[11px] text-muted-foreground shadow-none hover:bg-accent hover:text-foreground"
+              className="h-7 border-border bg-transparent px-2.5 text-xs text-muted-foreground shadow-none hover:bg-accent hover:text-foreground"
             >
               {copied ? (
                 <>
-                  <Check className="size-3 text-foreground" />
+                  <Check className="size-3.5 text-foreground" />
                   已复制
                 </>
               ) : (
                 <>
-                  <Copy className="size-3" />
+                  <Copy className="size-3.5" />
                   复制 Diff
                 </>
               )}
@@ -185,7 +185,7 @@ export const DiffViewer = React.memo(function DiffViewer({
             <Badge
               key={`${file.status}-${file.path}`}
               variant="outline"
-              className="gap-1.5 rounded-md border-border bg-secondary/50 px-2 py-0.5 font-mono text-[11px] font-normal text-foreground"
+              className="gap-1.5 rounded-md border-border bg-secondary/50 px-2.5 py-0.5 font-mono text-xs font-normal text-foreground"
             >
               <span className="font-semibold text-muted-foreground">
                 {file.status}

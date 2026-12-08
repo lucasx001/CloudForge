@@ -71,9 +71,9 @@ export const ReviewDiffPanel = React.memo(function ReviewDiffPanel({
 
   return (
     <section className="flex min-h-0 w-full flex-1 flex-col border-t border-border bg-background lg:w-[var(--diff-panel-width,560px)] lg:flex-none lg:shrink-0 lg:border-t-0">
-      <div className="flex shrink-0 items-center justify-between border-b border-border px-4 py-2.5">
-        <div className="flex items-center gap-2 text-xs font-medium text-foreground">
-          <FileDiff className="size-3.5 text-muted-foreground" />
+      <div className="flex shrink-0 items-center justify-between border-b border-border px-4 py-3">
+        <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+          <FileDiff className="size-4 text-muted-foreground" />
           <span>代码变更审阅 ({changedFiles.length})</span>
         </div>
         <Button

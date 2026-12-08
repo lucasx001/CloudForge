@@ -71,7 +71,7 @@ export const WorkspaceEmptyState = React.memo(function WorkspaceEmptyState({
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-3 py-20 text-center">
         <Loader2 className="size-5 animate-spin text-muted-foreground" />
-        <p className="text-xs text-muted-foreground">
+        <p className="text-sm text-muted-foreground">
           {loadingSessionDetail
             ? "正在恢复会话上下文与沙箱状态..."
             : "正在加载工作台..."}
@@ -89,10 +89,10 @@ export const WorkspaceEmptyState = React.memo(function WorkspaceEmptyState({
             <Settings className="size-5 text-foreground" />
           </div>
           <div className="space-y-1.5">
-            <h2 className="text-sm font-semibold tracking-tight text-foreground">
+            <h2 className="text-base font-semibold tracking-tight text-foreground">
               请先完成 Neon 与 GitHub App 配置
             </h2>
-            <p className="text-xs leading-relaxed text-muted-foreground">
+            <p className="text-sm leading-relaxed text-muted-foreground">
               CloudForge 依赖 GitHub OAuth / GitHub App 授权仓库访问，并需要
               Neon PostgreSQL 持久化会话与检查点。
             </p>
@@ -102,7 +102,7 @@ export const WorkspaceEmptyState = React.memo(function WorkspaceEmptyState({
             variant="outline"
             size="sm"
             onClick={onToggleSetupGuide}
-            className="gap-1.5 text-xs shadow-none"
+            className="gap-1.5 text-[13px] shadow-none"
           >
             <Settings className="size-3.5" />
             查看配置指引
@@ -118,10 +118,10 @@ export const WorkspaceEmptyState = React.memo(function WorkspaceEmptyState({
             <GitHubMark className="size-6 text-foreground" />
           </div>
           <div className="space-y-2">
-            <h2 className="text-base font-semibold tracking-tight text-foreground">
+            <h2 className="text-lg font-semibold tracking-tight text-foreground">
               连接 GitHub 并授权你的代码仓库
             </h2>
-            <p className="text-xs leading-relaxed text-muted-foreground">
+            <p className="text-sm leading-relaxed text-muted-foreground">
               CloudForge 仅操作经你通过 GitHub OAuth
               明确授权的仓库。登录后若尚未授权仓库，将自动引导你前往 GitHub
               选择仓库。
@@ -130,7 +130,7 @@ export const WorkspaceEmptyState = React.memo(function WorkspaceEmptyState({
           <Button
             asChild
             size="default"
-            className="h-9 gap-2 px-5 text-xs font-medium shadow-none"
+            className="h-10 gap-2 px-5 text-sm font-medium shadow-none"
           >
             <a href="/api/auth/github/login">
               <GitHubMark className="size-3.5" />
@@ -148,10 +148,10 @@ export const WorkspaceEmptyState = React.memo(function WorkspaceEmptyState({
             <FolderGit2 className="size-5 text-foreground" />
           </div>
           <div className="space-y-2">
-            <h2 className="text-base font-semibold tracking-tight text-foreground">
+            <h2 className="text-lg font-semibold tracking-tight text-foreground">
               请选择允许授权给 CloudForge 的仓库
             </h2>
-            <p className="text-xs leading-relaxed text-muted-foreground">
+            <p className="text-sm leading-relaxed text-muted-foreground">
               已登录{" "}
               <span className="font-mono text-foreground">@{userLogin}</span>
               ，但尚未授权任何仓库。前往 GitHub
@@ -164,7 +164,7 @@ export const WorkspaceEmptyState = React.memo(function WorkspaceEmptyState({
                 type="button"
                 size="sm"
                 onClick={() => openGitHubInstallFlow(installUrl)}
-                className="h-9 gap-1.5 px-4 text-xs font-medium shadow-none"
+                className="h-9 gap-1.5 px-4 text-[13px] font-medium shadow-none"
               >
                 前往 GitHub 选择授权仓库
                 <ExternalLink className="size-3.5" />
@@ -176,7 +176,7 @@ export const WorkspaceEmptyState = React.memo(function WorkspaceEmptyState({
               size="sm"
               disabled={loadingRepos}
               onClick={onRefreshRepos}
-              className="h-9 gap-1.5 text-xs shadow-none"
+              className="h-9 gap-1.5 text-[13px] shadow-none"
             >
               <RefreshCw
                 className={cn("size-3.5", loadingRepos && "animate-spin")}
@@ -194,10 +194,10 @@ export const WorkspaceEmptyState = React.memo(function WorkspaceEmptyState({
           <Terminal className="size-5 text-foreground" />
         </div>
         <div className="space-y-2">
-          <h2 className="text-base font-semibold tracking-tight text-foreground">
+          <h2 className="text-lg font-semibold tracking-tight text-foreground">
             @{userLogin} · 云端编程工作区
           </h2>
-          <p className="text-xs leading-relaxed text-muted-foreground">
+          <p className="text-sm leading-relaxed text-muted-foreground">
             已授权{" "}
             <strong className="font-medium text-foreground">
               {authorizedRepoCount}
@@ -211,9 +211,9 @@ export const WorkspaceEmptyState = React.memo(function WorkspaceEmptyState({
             type="button"
             size="sm"
             onClick={onOpenNewSession}
-            className="h-9 gap-1.5 px-4 text-xs font-medium shadow-none"
+            className="h-9 gap-1.5 px-4 text-[13px] font-medium shadow-none"
           >
-            <Plus className="size-3.5" />
+            <Plus className="size-4" />
             选择仓库并新建会话
           </Button>
           {installUrl ? (
@@ -222,7 +222,7 @@ export const WorkspaceEmptyState = React.memo(function WorkspaceEmptyState({
               variant="outline"
               size="sm"
               onClick={() => openGitHubInstallFlow(installUrl)}
-              className="h-9 gap-1.5 text-xs shadow-none"
+              className="h-9 gap-1.5 text-[13px] shadow-none"
             >
               管理授权仓库
               <ExternalLink className="size-3.5" />
@@ -241,21 +241,21 @@ export const WorkspaceEmptyState = React.memo(function WorkspaceEmptyState({
           <Loader2 className="size-5 animate-spin text-foreground" />
         </div>
         <div className="space-y-2">
-          <h2 className="text-sm font-semibold tracking-tight text-foreground">
+          <h2 className="text-base font-semibold tracking-tight text-foreground">
             正在初始化 E2B 云端沙箱
           </h2>
           {activeRepoFullName ? (
-            <div className="inline-flex items-center gap-1.5 rounded-md border border-border bg-secondary/50 px-2.5 py-1 font-mono text-xs text-foreground">
-              <FolderGit2 className="size-3.5 text-muted-foreground" />
+            <div className="inline-flex items-center gap-1.5 rounded-md border border-border bg-secondary/50 px-2.5 py-1 font-mono text-[13px] text-foreground">
+              <FolderGit2 className="size-4 text-muted-foreground" />
               {activeRepoFullName}
             </div>
           ) : null}
-          <p className="pt-0.5 text-xs leading-relaxed text-muted-foreground">
+          <p className="pt-0.5 text-sm leading-relaxed text-muted-foreground">
             {sessionInitMessage ||
               "正在分配 Firecracker 微虚拟机并克隆代码仓库..."}
           </p>
         </div>
-        <div className="flex items-center gap-3 text-[11px] text-muted-foreground">
+        <div className="flex items-center gap-3 text-xs text-muted-foreground">
           <span
             className={cn(
               "inline-flex items-center gap-1",
@@ -300,10 +300,10 @@ export const WorkspaceEmptyState = React.memo(function WorkspaceEmptyState({
           <AlertCircle className="size-5 text-destructive" />
         </div>
         <div className="space-y-1.5">
-          <h2 className="text-sm font-semibold text-foreground">
+          <h2 className="text-base font-semibold text-foreground">
             E2B 沙箱初始化失败
           </h2>
-          <p className="text-xs leading-relaxed text-muted-foreground">
+          <p className="text-sm leading-relaxed text-muted-foreground">
             {sessionInitMessage}
           </p>
         </div>
@@ -313,7 +313,7 @@ export const WorkspaceEmptyState = React.memo(function WorkspaceEmptyState({
             variant="outline"
             size="sm"
             onClick={onDeleteActiveSession}
-            className="gap-1.5 text-xs shadow-none"
+            className="gap-1.5 text-[13px] shadow-none"
           >
             <Trash2 className="size-3.5" />
             删除此会话
@@ -322,7 +322,7 @@ export const WorkspaceEmptyState = React.memo(function WorkspaceEmptyState({
             type="button"
             size="sm"
             onClick={onOpenNewSession}
-            className="gap-1.5 text-xs shadow-none"
+            className="gap-1.5 text-[13px] shadow-none"
           >
             <Plus className="size-3.5" />
             重新新建会话
@@ -344,39 +344,39 @@ export const WorkspaceEmptyState = React.memo(function WorkspaceEmptyState({
       title={activeRepoFullName ?? "云端工作区已就绪"}
       description="当前会话已绑定专属 E2B Firecracker 沙箱，Agent 会根据你的输入自主决定直接解答、探索仓库、先规划再修改或直接改代码；输入 /plan 可先输出 implement.md 供审阅。"
     >
-      <div className="flex w-full flex-col gap-3.5">
+      <div className="flex w-full flex-col gap-4">
         {sandboxMeta ? (
           <div className="flex flex-wrap items-center gap-2">
             <Badge
               variant="outline"
-              className="gap-1.5 rounded-md border-border bg-secondary/50 px-2.5 py-1 font-mono text-[11px] font-normal text-foreground"
+              className="gap-1.5 rounded-md border-border bg-secondary/50 px-2.5 py-1 font-mono text-xs font-normal text-foreground"
             >
-              <span className="size-1.5 rounded-full bg-foreground" />
+              <span className="size-2 rounded-full bg-emerald-500" />
               E2B {sandboxMeta.sandboxId}
             </Badge>
             <Badge
               variant="outline"
-              className="rounded-md border-border bg-transparent px-2.5 py-1 font-mono text-[11px] font-normal text-muted-foreground"
+              className="rounded-md border-border bg-transparent px-2.5 py-1 font-mono text-xs font-normal text-muted-foreground"
             >
               {sandboxMeta.baseBranch} → {sandboxMeta.workBranch}
             </Badge>
           </div>
         ) : null}
 
-        <div className="flex flex-col gap-2">
-          <div className="text-[11px] font-medium tracking-wide text-muted-foreground">
+        <div className="flex flex-col gap-2.5">
+          <div className="text-xs font-medium tracking-wide text-muted-foreground">
             快速开始
           </div>
-          <Suggestions className="w-full flex-col items-stretch gap-2">
+          <Suggestions className="w-full flex-col items-stretch gap-2.5">
             {examples.map((ex) => (
               <Suggestion
                 key={ex.label}
                 suggestion={ex.prompt}
                 disabled={disabled}
                 onClick={() => onSelectExample(ex.prompt)}
-                className="h-auto w-full flex-col items-start gap-1 rounded-lg border-border bg-secondary/40 px-3.5 py-2.5 text-left text-xs leading-relaxed whitespace-normal text-foreground shadow-none hover:border-foreground/30 hover:bg-secondary"
+                className="h-auto w-full flex-col items-start gap-1.5 rounded-lg border-border bg-secondary/40 px-4 py-3 text-left text-sm leading-relaxed whitespace-normal text-foreground shadow-none hover:border-foreground/30 hover:bg-secondary"
               >
-                <span className="font-mono text-[11px] font-medium text-muted-foreground">
+                <span className="font-mono text-xs font-medium text-muted-foreground">
                   {ex.label}
                 </span>
                 <span className="font-normal text-foreground">{ex.prompt}</span>

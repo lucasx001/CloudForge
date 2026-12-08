@@ -12,10 +12,14 @@ import type {
 const INITIAL_BANNER =
   "请先在左侧点击「新建会话」，选择一个已授权的 GitHub 仓库并初始化 E2B 沙箱";
 
-function inferInitStatusFromTaskStatus(status: string): SessionInitStatus {
+function inferInitStatusFromTaskStatus(
+  status: string,
+  hasSandbox: boolean,
+  hasInterrupt: boolean
+): SessionInitStatus {
   if (status === "initializing") return "initializing";
   if (status === "cloning") return "cloning";
-  if (status === "failed") return "error";
+  if (status === "failed" && !hasSandbox && !hasInterrupt) return "error";
   return "ready";
 }
 
@@ -335,10 +339,16 @@ export function createWorkbenchStore(
       diffText,
       pendingInterrupt,
     }) => {
-      const initStatus = inferInitStatusFromTaskStatus(session.status);
       const prState = inferPrStateFromSession(session);
       const isPrMerged = prState === "merged";
       const isPrClosed = prState === "closed";
+      const hasEffectiveInterrupt =
+        Boolean(pendingInterrupt) && !isPrMerged && !isPrClosed;
+      const initStatus = inferInitStatusFromTaskStatus(
+        session.status,
+        Boolean(sandboxMeta || session.sandboxId),
+        hasEffectiveInterrupt
+      );
       const isPublishInterrupt =
         !isPrMerged && !isPrClosed && pendingInterrupt?.kind === "publish_pr";
       const hasDiff =
@@ -532,7 +542,12 @@ export function createWorkbenchStore(
       }),
 
     applyMeta: ({ threadId, model, authMode }) =>
-      set({ threadId, activeModel: model, authMode }),
+      set((state) => {
+        if (state.threadId && threadId && state.threadId !== threadId) {
+          return state;
+        }
+        return { threadId, activeModel: model, authMode };
+      }),
 
     applyTurnMode: (mode) => {
       const model = get().activeModel;
@@ -561,27 +576,54 @@ export function createWorkbenchStore(
       }),
 
     applyInterrupt: (payload) => {
+      const nextSessionStatus =
+        payload.kind === "clarification"
+          ? "awaiting_clarification"
+          : payload.kind === "plan_review"
+            ? "awaiting_plan_review"
+            : "awaiting_approval";
+
+      const patchActiveSessionStatus = (state: WorkbenchState) =>
+        state.threadId
+          ? state.sessions.map((s) =>
+              s.id === state.threadId
+                ? {
+                    ...s,
+                    status: nextSessionStatus,
+                    activeRunId: null,
+                    updatedAt: Date.now(),
+                  }
+                : s
+            )
+          : state.sessions;
+
       if (payload.kind === "clarification") {
-        set({
+        set((state) => ({
+          sessions: patchActiveSessionStatus(state),
+          activeRunId: null,
           hadInterruptInTurn: true,
           pendingInterrupt: payload,
           phaseBanner:
             "Agent 提出了需要确认的问题，请选择 A/B/C 选项或补充说明后继续",
-        });
+        }));
         return;
       }
 
       if (payload.kind === "plan_review") {
-        set({
+        set((state) => ({
+          sessions: patchActiveSessionStatus(state),
+          activeRunId: null,
           hadInterruptInTurn: true,
           pendingInterrupt: payload,
           phaseBanner:
             "implement.md 已生成：请审阅方案后点击「确认并开始实施」或提出修改意见",
-        });
+        }));
         return;
       }
 
-      set({
+      set((state) => ({
+        sessions: patchActiveSessionStatus(state),
+        activeRunId: null,
         hadInterruptInTurn: true,
         pendingInterrupt: payload,
         changedFiles: payload.changedFiles ?? [],
@@ -590,7 +632,7 @@ export function createWorkbenchStore(
         ...(payload.existingPrNumber
           ? {
               activePrNumber: payload.existingPrNumber,
-              activePrUrl: payload.existingPrUrl ?? get().activePrUrl,
+              activePrUrl: payload.existingPrUrl ?? state.activePrUrl,
               activePrState: "open",
               prTitle: `chore: update PR #${payload.existingPrNumber}`,
             }
@@ -598,7 +640,7 @@ export function createWorkbenchStore(
         phaseBanner: payload.existingPrNumber
           ? `云端改动已就绪：请在右侧审阅 Diff，可推送更新到 PR #${payload.existingPrNumber} 或继续修改`
           : "云端改动已就绪：请在右侧审阅 Diff，可创建 PR、继续修改或暂不推送",
-      });
+      }));
     },
 
     finishTurn: ({ isAbort, isError }) => {

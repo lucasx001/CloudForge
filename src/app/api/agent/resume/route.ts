@@ -195,6 +195,8 @@ export async function POST(req: Request) {
   const baseMsgCount = await countHydratedMessagesForThread(threadId);
   const model = resolveDeepSeekModel(body.model);
 
+  const previousStatus = task?.status;
+
   await updateAgentTaskStatus({
     id: threadId,
     status: "running",
@@ -224,9 +226,16 @@ export async function POST(req: Request) {
       apiUrl: dispatched.apiUrl,
     });
   } catch (err) {
+    const fallbackStatus =
+      previousStatus &&
+      (previousStatus === "awaiting_clarification" ||
+        previousStatus === "awaiting_plan_review" ||
+        previousStatus === "awaiting_approval")
+        ? previousStatus
+        : "failed";
     await clearAgentTaskActiveRun({
       id: threadId,
-      status: "failed",
+      status: fallbackStatus,
     }).catch(() => {});
 
     return NextResponse.json(

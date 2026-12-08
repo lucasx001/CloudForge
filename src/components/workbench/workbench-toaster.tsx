@@ -24,7 +24,7 @@ function ToastCard({
       role="status"
       aria-live="polite"
       className={cn(
-        "pointer-events-auto flex items-start justify-between gap-2.5 rounded-lg border bg-popover px-3.5 py-2.5 text-xs text-popover-foreground shadow-lg animate-in fade-in-0 duration-200",
+        "pointer-events-auto flex items-start justify-between gap-2.5 rounded-lg border bg-popover px-4 py-3 text-[13px] text-popover-foreground shadow-lg animate-in fade-in-0 duration-200",
         slideClassName,
         toast.kind === "error"
           ? "border-destructive/60"
@@ -35,11 +35,11 @@ function ToastCard({
     >
       <span className="flex items-start gap-2 pt-0.5">
         {toast.kind === "error" ? (
-          <AlertCircle className="mt-0.5 size-3.5 shrink-0 text-destructive" />
+          <AlertCircle className="mt-0.5 size-4 shrink-0 text-destructive" />
         ) : toast.kind === "info" ? (
-          <Info className="mt-0.5 size-3.5 shrink-0 text-foreground" />
+          <Info className="mt-0.5 size-4 shrink-0 text-foreground" />
         ) : (
-          <Check className="mt-0.5 size-3.5 shrink-0 text-foreground" />
+          <Check className="mt-0.5 size-4 shrink-0 text-foreground" />
         )}
         <span className="leading-relaxed">{toast.text}</span>
       </span>

@@ -9,8 +9,8 @@ export type DiffViewStyle = "unified" | "split";
 export type DiffOverflowMode = "scroll" | "wrap";
 
 const DIFF_CONTAINER_STYLE = {
-  "--diffs-font-size": "12px",
-  "--diffs-line-height": "19px",
+  "--diffs-font-size": "13.5px",
+  "--diffs-line-height": "21px",
   "--diffs-gap-block": "6px",
 } as React.CSSProperties;
 

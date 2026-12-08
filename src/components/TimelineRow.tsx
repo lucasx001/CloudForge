@@ -92,8 +92,8 @@ export const TimelineRow = React.memo(function TimelineRow({
 
     if (message.metadata?.isResumeAction) {
       return (
-        <div className="flex items-center gap-2 rounded-md border border-border bg-secondary/40 px-3 py-2 text-xs text-muted-foreground">
-          <Info className="size-3.5 shrink-0 text-foreground" />
+        <div className="flex items-center gap-2 rounded-md border border-border bg-secondary/40 px-3 py-2 text-[13px] text-muted-foreground">
+          <Info className="size-4 shrink-0 text-foreground" />
           <span>{text}</span>
         </div>
       );
@@ -106,12 +106,12 @@ export const TimelineRow = React.memo(function TimelineRow({
         {slashCommand ? (
           <Badge
             variant="outline"
-            className="rounded-md border-border bg-secondary/60 px-2 py-0 font-mono text-[10px] font-medium text-foreground"
+            className="rounded-md border-border bg-secondary/60 px-2 py-0.5 font-mono text-xs font-medium text-foreground"
           >
             /{slashCommand}
           </Badge>
         ) : null}
-        <MessageContent className="rounded-lg leading-relaxed whitespace-pre-wrap break-words group-[.is-user]:bg-primary group-[.is-user]:px-3.5 group-[.is-user]:py-2.5 group-[.is-user]:text-primary-foreground">
+        <MessageContent className="rounded-lg text-[15px] leading-relaxed whitespace-pre-wrap break-words group-[.is-user]:bg-primary group-[.is-user]:px-4 group-[.is-user]:py-2.5 group-[.is-user]:text-primary-foreground">
           {text}
         </MessageContent>
       </Message>
@@ -153,7 +153,7 @@ export const TimelineRow = React.memo(function TimelineRow({
     <Message from="assistant" className="max-w-full">
       <MessageContent className="w-full gap-2.5">
         {!hasRenderablePart && isStreamingMessage ? (
-          <div className="w-full rounded-lg border border-border bg-card px-4 py-3 text-xs text-muted-foreground">
+          <div className="w-full rounded-lg border border-border bg-card px-4 py-3 text-sm text-muted-foreground">
             <Shimmer duration={1.2}>正在思考回复...</Shimmer>
           </div>
         ) : null}
@@ -168,10 +168,10 @@ export const TimelineRow = React.memo(function TimelineRow({
                 key={`reasoning-${partIndex}`}
                 isStreaming={partStreaming}
                 defaultOpen={partStreaming}
-                className="mb-0 rounded-lg border border-border bg-secondary/40 px-3 py-2"
+                className="mb-0 rounded-lg border border-border bg-secondary/40 px-3.5 py-2.5"
               >
                 <ReasoningTrigger
-                  className="cursor-pointer text-xs text-muted-foreground hover:text-foreground"
+                  className="cursor-pointer text-[13px] text-muted-foreground hover:text-foreground"
                   getThinkingMessage={(streaming, duration) => {
                     if (streaming) {
                       return (
@@ -190,7 +190,7 @@ export const TimelineRow = React.memo(function TimelineRow({
                     return <span>思考过程 ({modelLabel})</span>;
                   }}
                 />
-                <ReasoningContent className="mt-2 border-t border-border pt-2 text-xs leading-relaxed text-muted-foreground">
+                <ReasoningContent className="mt-2 border-t border-border pt-2 text-[13px] leading-relaxed text-muted-foreground">
                   {part.text}
                 </ReasoningContent>
               </Reasoning>
@@ -204,7 +204,7 @@ export const TimelineRow = React.memo(function TimelineRow({
             return (
               <div
                 key={`text-${partIndex}`}
-                className="w-full overflow-x-auto rounded-lg border border-border bg-card px-4 py-3 text-foreground"
+                className="w-full overflow-x-auto rounded-lg border border-border bg-card px-4 py-3.5 text-[15px] leading-relaxed text-foreground"
               >
                 <MessageResponse isAnimating={partStreaming}>
                   {part.text}
@@ -239,15 +239,15 @@ export const TimelineRow = React.memo(function TimelineRow({
                 : undefined;
 
             const renderedOutput = structuredOut ? (
-              <pre className="max-h-65 overflow-y-auto bg-secondary/40 p-3 font-mono text-xs whitespace-pre-wrap break-words text-foreground">
+              <pre className="max-h-65 overflow-y-auto bg-secondary/40 p-3 font-mono text-[13px] leading-relaxed whitespace-pre-wrap break-words text-foreground">
                 {structuredOut.text}
               </pre>
             ) : typeof part.output === "string" && part.output ? (
-              <pre className="max-h-65 overflow-y-auto bg-secondary/40 p-3 font-mono text-xs whitespace-pre-wrap break-words text-foreground">
+              <pre className="max-h-65 overflow-y-auto bg-secondary/40 p-3 font-mono text-[13px] leading-relaxed whitespace-pre-wrap break-words text-foreground">
                 {part.output}
               </pre>
             ) : isRunning ? (
-              <div className="p-3 text-xs text-muted-foreground">
+              <div className="p-3 text-[13px] text-muted-foreground">
                 <Shimmer duration={1.5}>正在云端沙箱执行...</Shimmer>
               </div>
             ) : undefined;
@@ -294,9 +294,9 @@ export const TimelineRow = React.memo(function TimelineRow({
             return (
               <div
                 key={`status-${part.id ?? partIndex}`}
-                className="flex items-center gap-2 rounded-md border border-border bg-secondary/40 px-3 py-2 text-xs text-muted-foreground"
+                className="flex items-center gap-2 rounded-md border border-border bg-secondary/40 px-3.5 py-2 text-[13px] text-muted-foreground"
               >
-                <Info className="size-3.5 shrink-0 text-foreground" />
+                <Info className="size-4 shrink-0 text-foreground" />
                 <span>{part.data.message}</span>
               </div>
             );
@@ -319,14 +319,14 @@ export const TimelineRow = React.memo(function TimelineRow({
               >
                 <PlanHeader className="px-4 py-0">
                   <div className="min-w-0">
-                    <PlanTitle className="text-xs font-semibold text-foreground">
+                    <PlanTitle className="text-sm font-semibold text-foreground">
                       {plan.title || "执行计划"}
                     </PlanTitle>
                   </div>
                   <PlanAction className="flex items-center gap-1.5">
                     <Badge
                       variant="outline"
-                      className="rounded-md border-border bg-secondary/50 px-2 py-0.5 font-mono text-[11px] font-normal text-foreground"
+                      className="rounded-md border-border bg-secondary/50 px-2 py-0.5 font-mono text-xs font-normal text-foreground"
                     >
                       {completedCount}/{steps.length}
                     </Badge>
@@ -339,7 +339,7 @@ export const TimelineRow = React.memo(function TimelineRow({
                     <div
                       key={`${part.id ?? partIndex}-step-${idx}`}
                       className={cn(
-                        "flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs",
+                        "flex items-center gap-2 rounded-md border px-3 py-2 text-[13px]",
                         step.status === "in_progress"
                           ? "border-foreground/40 bg-secondary/50 text-foreground"
                           : step.status === "completed"
@@ -348,11 +348,11 @@ export const TimelineRow = React.memo(function TimelineRow({
                       )}
                     >
                       {step.status === "completed" ? (
-                        <Check className="size-3.5 shrink-0 text-foreground" />
+                        <Check className="size-4 shrink-0 text-foreground" />
                       ) : step.status === "in_progress" ? (
-                        <Loader2 className="size-3.5 shrink-0 animate-spin text-foreground" />
+                        <Loader2 className="size-4 shrink-0 animate-spin text-foreground" />
                       ) : (
-                        <Circle className="size-3.5 shrink-0 text-muted-foreground/50" />
+                        <Circle className="size-4 shrink-0 text-muted-foreground/50" />
                       )}
                       <span className="min-w-0 flex-1">{step.title}</span>
                     </div>
@@ -381,11 +381,11 @@ export const TimelineRow = React.memo(function TimelineRow({
               <Collapsible
                 key={`clarification-${part.id ?? partIndex}`}
                 defaultOpen={false}
-                className="w-full rounded-lg border border-border bg-secondary/30 text-xs"
+                className="w-full rounded-lg border border-border bg-secondary/30 text-[13px]"
               >
                 <CollapsibleTrigger className="flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2.5 text-left select-none [&[data-state=open]>span:last-child>svg]:rotate-180">
                   <span className="flex min-w-0 items-center gap-2 font-medium text-foreground">
-                    <HelpCircle className="size-3.5 shrink-0 text-muted-foreground" />
+                    <HelpCircle className="size-4 shrink-0 text-orange-600 dark:text-orange-400" />
                     <span className="truncate">
                       {clarification.title || "澄清提问"}
                     </span>
@@ -393,22 +393,22 @@ export const TimelineRow = React.memo(function TimelineRow({
                   <span className="flex shrink-0 items-center gap-1.5">
                     <Badge
                       variant="outline"
-                      className="rounded-md border-border bg-background px-1.5 py-0 font-mono text-[10px] font-normal text-muted-foreground"
+                      className="rounded-md border-border bg-background px-2 py-0.5 font-mono text-xs font-normal text-muted-foreground"
                     >
                       {clarification.questions.length} 个问题
                     </Badge>
-                    <ChevronDown className="size-3.5 text-muted-foreground transition-transform" />
+                    <ChevronDown className="size-4 text-muted-foreground transition-transform" />
                   </span>
                 </CollapsibleTrigger>
-                <CollapsibleContent className="space-y-2 border-t border-border px-3.5 py-2.5">
+                <CollapsibleContent className="space-y-2.5 border-t border-border px-3.5 py-3">
                   {clarification.context ? (
                     <p className="text-muted-foreground">
                       {clarification.context}
                     </p>
                   ) : null}
-                  <div className="space-y-1.5">
+                  <div className="space-y-2">
                     {clarification.questions.map((q, qIdx) => (
-                      <div key={q.id} className="space-y-1">
+                      <div key={q.id} className="space-y-1.5">
                         <div className="font-medium text-foreground">
                           {qIdx + 1}. {q.question}
                         </div>
@@ -416,7 +416,7 @@ export const TimelineRow = React.memo(function TimelineRow({
                           {q.options.map((opt) => (
                             <span
                               key={opt.key}
-                              className="inline-flex items-center gap-1 rounded border border-border bg-background px-2 py-0.5 text-[11px] text-muted-foreground"
+                              className="inline-flex items-center gap-1 rounded border border-border bg-background px-2 py-0.5 text-xs text-muted-foreground"
                             >
                               <span className="font-mono font-medium text-foreground">
                                 {opt.key}.
@@ -429,7 +429,7 @@ export const TimelineRow = React.memo(function TimelineRow({
                     ))}
                   </div>
                   {clarification.responseSummary ? (
-                    <div className="mt-1 border-t border-border pt-2 whitespace-pre-wrap text-[11px] text-muted-foreground">
+                    <div className="mt-1 border-t border-border pt-2 whitespace-pre-wrap text-xs text-muted-foreground">
                       {clarification.responseSummary}
                     </div>
                   ) : null}
@@ -442,14 +442,14 @@ export const TimelineRow = React.memo(function TimelineRow({
             return (
               <Alert
                 key={`pr-${part.id ?? partIndex}`}
-                className="rounded-lg border-foreground/25 bg-secondary/40 px-4 py-3"
+                className="rounded-lg border-emerald-500/35 bg-emerald-500/[0.06] px-4 py-3"
               >
-                <GitPullRequest className="size-4 text-foreground" />
-                <AlertTitle className="text-xs font-semibold text-foreground">
+                <GitPullRequest className="size-4 text-emerald-600 dark:text-emerald-400" />
+                <AlertTitle className="text-sm font-semibold text-foreground">
                   Pull Request #{part.data.prNumber}{" "}
                   {part.data.updated ? "已更新" : "已创建"}
                 </AlertTitle>
-                <AlertDescription className="mt-1 gap-1 text-xs text-muted-foreground">
+                <AlertDescription className="mt-1 gap-1 text-[13px] text-muted-foreground">
                   <div className="font-mono">分支：{part.data.workBranch}</div>
                   <a
                     href={part.data.prUrl}
@@ -458,7 +458,7 @@ export const TimelineRow = React.memo(function TimelineRow({
                     className="inline-flex items-center gap-1 break-all text-foreground underline underline-offset-4 hover:opacity-80"
                   >
                     {part.data.prUrl}
-                    <ExternalLink className="size-3 shrink-0" />
+                    <ExternalLink className="size-3.5 shrink-0" />
                   </a>
                 </AlertDescription>
               </Alert>
@@ -470,7 +470,7 @@ export const TimelineRow = React.memo(function TimelineRow({
 
         {!isStreamingMessage && (fullCopyableText || usage) ? (
           <MessageToolbar className="mt-1">
-            <div className="font-mono text-[11px] text-muted-foreground">
+            <div className="font-mono text-xs text-muted-foreground">
               {usage
                 ? `${modelLabel} · ${usage.inputTokens} in / ${usage.outputTokens} out (${usage.totalTokens} total)`
                 : modelLabel}
