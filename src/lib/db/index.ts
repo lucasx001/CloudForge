@@ -1,6 +1,6 @@
 import { desc, eq, lt, sql } from "drizzle-orm";
 import { getDrizzleDb } from "@/lib/db/drizzle";
-import { isDatabaseConfigured } from "@/lib/db/pool";
+import { isDatabaseConfigured, withPgRetry } from "@/lib/db/pool";
 import {
   type AgentTaskRow,
   type InstallationRow,
@@ -117,15 +117,17 @@ export async function getSessionWithUser(
   if (!isDatabaseConfigured()) return null;
   const db = getDrizzleDb();
 
-  const rows = await db
-    .select({
-      user: users,
-      session_expires_at: sessions.expires_at,
-    })
-    .from(sessions)
-    .innerJoin(users, eq(users.id, sessions.user_id))
-    .where(eq(sessions.id, sessionId))
-    .limit(1);
+  const rows = await withPgRetry(() =>
+    db
+      .select({
+        user: users,
+        session_expires_at: sessions.expires_at,
+      })
+      .from(sessions)
+      .innerJoin(users, eq(users.id, sessions.user_id))
+      .where(eq(sessions.id, sessionId))
+      .limit(1)
+  );
 
   if (rows.length === 0) return null;
   return {
@@ -224,11 +226,13 @@ export async function listUserInstallations(
 ): Promise<InstallationRow[]> {
   if (!isDatabaseConfigured()) return [];
   const db = getDrizzleDb();
-  return db
-    .select()
-    .from(githubInstallations)
-    .where(eq(githubInstallations.user_id, userId))
-    .orderBy(desc(githubInstallations.updated_at));
+  return withPgRetry(() =>
+    db
+      .select()
+      .from(githubInstallations)
+      .where(eq(githubInstallations.user_id, userId))
+      .orderBy(desc(githubInstallations.updated_at))
+  );
 }
 
 export async function deleteInstallationById(
@@ -423,11 +427,13 @@ export async function deleteAgentTaskById(id: string): Promise<void> {
 export async function getAgentTaskById(id: string): Promise<AgentTaskRow | null> {
   if (!isDatabaseConfigured()) return null;
   const db = getDrizzleDb();
-  const rows = await db
-    .select()
-    .from(agentTasks)
-    .where(eq(agentTasks.id, id))
-    .limit(1);
+  const rows = await withPgRetry(() =>
+    db
+      .select()
+      .from(agentTasks)
+      .where(eq(agentTasks.id, id))
+      .limit(1)
+  );
   return rows[0] ?? null;
 }
 
@@ -457,17 +463,21 @@ export async function listRecentAgentTasks(
   const db = getDrizzleDb();
 
   if (userId) {
-    return db
-      .select()
-      .from(agentTasks)
-      .where(eq(agentTasks.user_id, userId))
-      .orderBy(desc(agentTasks.updated_at))
-      .limit(limit);
+    return withPgRetry(() =>
+      db
+        .select()
+        .from(agentTasks)
+        .where(eq(agentTasks.user_id, userId))
+        .orderBy(desc(agentTasks.updated_at))
+        .limit(limit)
+    );
   }
 
-  return db
-    .select()
-    .from(agentTasks)
-    .orderBy(desc(agentTasks.updated_at))
-    .limit(limit);
+  return withPgRetry(() =>
+    db
+      .select()
+      .from(agentTasks)
+      .orderBy(desc(agentTasks.updated_at))
+      .limit(limit)
+  );
 }

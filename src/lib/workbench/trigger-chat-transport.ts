@@ -3,6 +3,12 @@
 import { ApiClient } from "@trigger.dev/core/v3";
 import type { ChatTransport, UIMessageChunk } from "ai";
 import {
+  type DispatchAgentResumeInput,
+  type DispatchAgentTurnInput,
+  dispatchAgentResumeAction,
+  dispatchAgentTurnAction,
+} from "@/actions/agent";
+import {
   AGENT_UI_STREAM_KEY,
   type CloudForgeUIMessage,
   type CloudForgeUIMessageChunk,
@@ -13,19 +19,6 @@ export interface ActiveTriggerRunHandle {
   publicAccessToken: string;
   apiUrl: string;
   status?: string;
-}
-
-interface TriggerDispatchResponse {
-  threadId: string;
-  runId: string;
-  publicAccessToken: string;
-  apiUrl: string;
-  error?: string;
-  activeRunId?: string;
-  code?: "PR_MERGED" | "PR_CLOSED";
-  prState?: "open" | "merged" | "closed";
-  prUrl?: string | null;
-  prNumber?: number | null;
 }
 
 export interface TriggerChatTransportOptions {
@@ -143,56 +136,48 @@ export class TriggerChatTransport
     const payload = (body ?? {}) as Record<string, unknown>;
     const isResume = payload.requestType === "resume";
     const { requestType: _requestType, ...requestBody } = payload;
-    const endpoint = isResume ? "/api/agent/resume" : "/api/agent/stream";
     const requestedThreadId =
       typeof requestBody.threadId === "string"
         ? requestBody.threadId.trim()
         : "";
 
-    // 关键：不将前端 abortSignal 传给派发 fetch！
-    // 切换会话会触发 useChat().stop() 进而 abortSignal，但旧会话的后台任务派发必须继续完成，
-    // 不能因用户切走而被浏览器中断，确保任务在 Trigger.dev 后台可靠执行。
+    // 关键：使用 Next.js Server Action 派发后台任务且不随前端切换会话中断；
+    // 切换会话仅触发本地 abortSignal 断开实时流订阅，派发动作继续可靠完成。
     const dispatchPromise: Promise<{
       threadId: string;
       handle: ActiveTriggerRunHandle;
     }> = (async () => {
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(requestBody),
-      });
+      const result = isResume
+        ? await dispatchAgentResumeAction(
+            requestBody as unknown as DispatchAgentResumeInput
+          )
+        : await dispatchAgentTurnAction(
+            requestBody as unknown as DispatchAgentTurnInput
+          );
 
-      const data = (await res
-        .json()
-        .catch(() => ({}))) as Partial<TriggerDispatchResponse>;
-
-      if (!res.ok) {
-        if (data.code === "PR_MERGED" || data.code === "PR_CLOSED") {
-          const blockedThreadId = data.threadId || requestedThreadId;
+      if (!result.ok) {
+        if (result.code === "PR_MERGED" || result.code === "PR_CLOSED") {
+          const blockedThreadId = result.threadId || requestedThreadId;
           this.options.onPrBlocked?.({
             threadId: blockedThreadId,
-            code: data.code,
-            prUrl: data.prUrl ?? null,
-            prNumber: data.prNumber ?? null,
+            code: result.code,
+            prUrl: result.prUrl ?? null,
+            prNumber: result.prNumber ?? null,
             message:
-              data.error ||
-              (data.code === "PR_MERGED"
+              result.error ||
+              (result.code === "PR_MERGED"
                 ? "PR 已合并，禁止继续修改"
                 : "PR 已关闭，请先 Reopen PR"),
           });
         }
-        throw new Error(data.error || `触发云端任务失败 (HTTP ${res.status})`);
+        throw new Error(result.error || "触发云端任务失败");
       }
 
-      if (!data.runId || !data.publicAccessToken) {
-        throw new Error("服务端未返回合法的 Trigger.dev Run 凭证");
-      }
-
-      const threadId = data.threadId || requestedThreadId;
+      const threadId = result.threadId || requestedThreadId;
       const handle: ActiveTriggerRunHandle = {
-        runId: data.runId,
-        publicAccessToken: data.publicAccessToken,
-        apiUrl: data.apiUrl || "https://api.trigger.dev",
+        runId: result.runId,
+        publicAccessToken: result.publicAccessToken,
+        apiUrl: result.apiUrl || "https://api.trigger.dev",
       };
 
       if (threadId) {

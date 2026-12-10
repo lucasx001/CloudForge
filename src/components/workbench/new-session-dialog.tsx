@@ -15,6 +15,7 @@ import {
   Terminal,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
+import { listRepoBranchesAction } from "@/actions/github";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -69,7 +70,7 @@ export const NewSessionDialog = React.memo(function NewSessionDialog({
   const [branchError, setBranchError] = useState<string | null>(null);
 
   const branchCacheRef = useRef<Map<string, RepositoryBranch[]>>(new Map());
-  const branchAbortRef = useRef<AbortController | null>(null);
+  const branchReqSeqRef = useRef(0);
 
   const filteredRepos = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -84,7 +85,7 @@ export const NewSessionDialog = React.memo(function NewSessionDialog({
 
   const fetchBranchesForRepo = useCallback(
     async (repo: AuthorizedRepository, forceRefresh = false) => {
-      branchAbortRef.current?.abort();
+      const reqSeq = ++branchReqSeqRef.current;
 
       if (!forceRefresh) {
         const cached = branchCacheRef.current.get(repo.fullName);
@@ -96,25 +97,16 @@ export const NewSessionDialog = React.memo(function NewSessionDialog({
         }
       }
 
-      const controller = new AbortController();
-      branchAbortRef.current = controller;
       setLoadingBranches(true);
       setBranchError(null);
 
       try {
-        const res = await fetch(
-          `/api/github/repos/branches?repo=${encodeURIComponent(repo.fullName)}`,
-          { signal: controller.signal }
-        );
-        const payload = (await res.json()) as {
-          branches?: RepositoryBranch[];
-          error?: string;
-        };
-        if (!res.ok) {
-          throw new Error(payload.error || `拉取分支失败 (HTTP ${res.status})`);
+        const result = await listRepoBranchesAction(repo.fullName);
+        if (branchReqSeqRef.current !== reqSeq) return;
+        if (!result.ok) {
+          throw new Error(result.error || "拉取分支列表失败");
         }
-        const rawList = payload.branches ?? [];
-        const sorted = [...rawList].sort((a, b) => {
+        const sorted = [...result.branches].sort((a, b) => {
           if (a.name === repo.defaultBranch) return -1;
           if (b.name === repo.defaultBranch) return 1;
           return a.name.localeCompare(b.name);
@@ -126,7 +118,7 @@ export const NewSessionDialog = React.memo(function NewSessionDialog({
           setSelectedBranch(hasDefault ? repo.defaultBranch : sorted[0].name);
         }
       } catch (err) {
-        if (controller.signal.aborted) return;
+        if (branchReqSeqRef.current !== reqSeq) return;
         setBranchError(
           err instanceof Error ? err.message : "拉取分支列表失败"
         );
@@ -134,7 +126,7 @@ export const NewSessionDialog = React.memo(function NewSessionDialog({
           { name: repo.defaultBranch, protected: false, sha: "" },
         ]);
       } finally {
-        if (!controller.signal.aborted) {
+        if (branchReqSeqRef.current === reqSeq) {
           setLoadingBranches(false);
         }
       }
@@ -144,12 +136,12 @@ export const NewSessionDialog = React.memo(function NewSessionDialog({
 
   useEffect(() => {
     return () => {
-      branchAbortRef.current?.abort();
+      branchReqSeqRef.current += 1;
     };
   }, []);
 
   const resetDialogState = useCallback(() => {
-    branchAbortRef.current?.abort();
+    branchReqSeqRef.current += 1;
     setSearchQuery("");
     setSelectedRepoId(null);
     setSelectedBranch("");

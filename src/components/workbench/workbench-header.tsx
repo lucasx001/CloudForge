@@ -1,5 +1,6 @@
 "use client";
 
+import { useParams } from "next/navigation";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ExternalLink,
@@ -8,7 +9,6 @@ import {
   GitMerge,
   GitPullRequest,
   GitPullRequestClosed,
-  Loader2,
   Lock,
   Menu,
   Moon,
@@ -42,6 +42,11 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
   hasError = false,
 }: WorkbenchHeaderProps) {
   const storeApi = useWorkbenchStoreApi();
+  const params = useParams<{ threadId?: string }>();
+  const routeThreadId =
+    typeof params?.threadId === "string" && params.threadId
+      ? decodeURIComponent(params.threadId)
+      : null;
   const [isDark, setIsDark] = useState(false);
 
   useEffect(() => {
@@ -49,38 +54,85 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
   }, []);
 
   const {
-    threadId,
-    activeRepoFullName,
-    activeBaseBranch,
-    sandboxMeta,
-    activePrNumber,
-    activePrUrl,
-    activePrState,
+    storeThreadId,
+    storeRepoFullName,
+    storeBaseBranch,
+    storeSandboxMeta,
+    storePrNumber,
+    storePrUrl,
+    storePrState,
     sessionInitStatus,
     pendingInterrupt,
-    activeSessionStatus,
+    sessions,
     changedFileCount,
     hasPendingInterrupt,
     diffPanelOpen,
     desktopSidebarCollapsed,
   } = useWorkbenchStore(
     useShallow((s) => ({
-      threadId: s.threadId,
-      activeRepoFullName: s.activeRepoFullName,
-      activeBaseBranch: s.activeBaseBranch,
-      sandboxMeta: s.sandboxMeta,
-      activePrNumber: s.activePrNumber,
-      activePrUrl: s.activePrUrl,
-      activePrState: s.activePrState,
+      storeThreadId: s.threadId,
+      storeRepoFullName: s.activeRepoFullName,
+      storeBaseBranch: s.activeBaseBranch,
+      storeSandboxMeta: s.sandboxMeta,
+      storePrNumber: s.activePrNumber,
+      storePrUrl: s.activePrUrl,
+      storePrState: s.activePrState,
       sessionInitStatus: s.sessionInitStatus,
       pendingInterrupt: s.pendingInterrupt,
-      activeSessionStatus:
-        s.sessions.find((item) => item.id === s.threadId)?.status ?? null,
+      sessions: s.sessions,
       changedFileCount: s.changedFiles.length,
       hasPendingInterrupt: s.pendingInterrupt?.kind === "publish_pr",
       diffPanelOpen: s.diffPanelOpen,
       desktopSidebarCollapsed: s.desktopSidebarCollapsed,
     }))
+  );
+
+  // SSR 首屏直达 `/conversations/[threadId]` 时，先从服务端注入的 sessions 列表兜底读取标题与状态，避免先闪「工作区」
+  const effectiveThreadId = storeThreadId ?? routeThreadId;
+  const routeFallbackSession = useMemo(
+    () =>
+      effectiveThreadId && storeThreadId !== effectiveThreadId
+        ? (sessions.find((item) => item.id === effectiveThreadId) ?? null)
+        : null,
+    [effectiveThreadId, sessions, storeThreadId]
+  );
+
+  const threadId = effectiveThreadId;
+  const activeRepoFullName =
+    storeThreadId === effectiveThreadId
+      ? storeRepoFullName
+      : (routeFallbackSession?.repoFullName ?? null);
+  const activeBaseBranch =
+    storeThreadId === effectiveThreadId
+      ? storeBaseBranch
+      : (routeFallbackSession?.baseBranch ?? null);
+  const sandboxMeta =
+    storeThreadId === effectiveThreadId
+      ? storeSandboxMeta
+      : routeFallbackSession?.sandboxId && routeFallbackSession.workBranch
+        ? {
+            sandboxId: routeFallbackSession.sandboxId,
+            repoFullName: routeFallbackSession.repoFullName,
+            baseBranch: routeFallbackSession.baseBranch || "main",
+            workBranch: routeFallbackSession.workBranch,
+          }
+        : null;
+  const activePrNumber =
+    storeThreadId === effectiveThreadId
+      ? storePrNumber
+      : (routeFallbackSession?.prNumber ?? null);
+  const activePrUrl =
+    storeThreadId === effectiveThreadId
+      ? storePrUrl
+      : (routeFallbackSession?.prUrl ?? null);
+  const activePrState =
+    storeThreadId === effectiveThreadId
+      ? storePrState
+      : (routeFallbackSession?.prState ?? null);
+  const activeSessionStatus = useMemo(
+    () =>
+      sessions.find((item) => item.id === effectiveThreadId)?.status ?? null,
+    [effectiveThreadId, sessions]
   );
 
   const activeStatusMeta = useMemo(
@@ -139,9 +191,6 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
     root.classList.toggle("dark", nextDark);
     setIsDark(nextDark);
   }, []);
-
-  const isInitializing =
-    sessionInitStatus === "initializing" || sessionInitStatus === "cloning";
 
   return (
     <header className="flex h-14 shrink-0 items-center justify-between gap-3 bg-background px-4">
@@ -205,16 +254,6 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
                   E2B · {sandboxMeta.sandboxId.slice(0, 8)}
                 </Badge>
               </>
-            ) : isInitializing ? (
-              <Badge
-                variant="outline"
-                className="gap-1.5 rounded-md border-sky-500/25 bg-sky-500/10 px-2 py-0.5 text-xs font-normal text-sky-700 dark:text-sky-300"
-              >
-                <Loader2 className="size-3.5 animate-spin" />
-                {sessionInitStatus === "cloning"
-                  ? "克隆仓库中..."
-                  : "初始化 E2B 沙箱..."}
-              </Badge>
             ) : activeBaseBranch ? (
               <Badge
                 variant="outline"

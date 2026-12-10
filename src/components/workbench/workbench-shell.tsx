@@ -1,17 +1,16 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import React, { useCallback, useEffect, useRef } from "react";
+import React, { useCallback, useEffect, useMemo, useRef } from "react";
 import { ClosedPrReopenDialog } from "@/components/workbench/closed-pr-reopen-dialog";
-import { ConversationTimeline } from "@/components/workbench/conversation-timeline";
 import { NewSessionDialog } from "@/components/workbench/new-session-dialog";
 import { PromptComposer } from "@/components/workbench/prompt-composer";
 import { ResizeHandle } from "@/components/workbench/resize-handle";
 import { ReviewDiffPanel } from "@/components/workbench/review-diff-panel";
 import { WorkbenchBanners } from "@/components/workbench/workbench-banners";
+import { WorkbenchChatProvider } from "@/components/workbench/workbench-chat-context";
 import { WorkbenchHeader } from "@/components/workbench/workbench-header";
 import { WorkbenchSidebar } from "@/components/workbench/workbench-sidebar";
-import { WorkbenchStatusBar } from "@/components/workbench/workbench-status-bar";
 import { WorkbenchToaster } from "@/components/workbench/workbench-toaster";
 import { useAuthBootstrap } from "@/hooks/use-auth-bootstrap";
 import {
@@ -50,12 +49,16 @@ const PlanDocPreviewSheet = dynamic(
   { ssr: false }
 );
 
+export interface WorkbenchShellProps {
+  children: React.ReactNode;
+}
+
 /**
- * CloudForge 自主云端编码 Agent 工作台布局：
- * - 左侧固定侧边栏：新建会话（先选 GitHub 授权仓库 → 立即初始化 E2B 沙箱）、会话列表（支持切换与删除并销毁沙箱）、底部 GitHub 账号与授权管理。
- * - 右侧会话主区域：顶部会话元信息栏、流式对话时间线（含澄清问答卡片与 implement.md 审阅卡片）、统一输入栏（支持内置 /plan 命令），以及按需展开的 Diff 审阅抽屉。
+ * CloudForge 持久化工作台布局壳（由 App Router `(workbench)/layout.tsx` 挂载）：
+ * - 在 `/` 与 `/conversations/[threadId]` 之间切换时始终保持挂载，侧边栏/输入栏/顶栏零闪烁；
+ * - 中央对话时间线槽位 `{children}` 由对应路由的 Server Component 直接流式 SSR 注入并水合。
  */
-export function WorkbenchShell() {
+export function WorkbenchShell({ children }: WorkbenchShellProps) {
   useAuthBootstrap();
 
   const storeApi = useWorkbenchStoreApi();
@@ -81,7 +84,10 @@ export function WorkbenchShell() {
     const containerWidth = splitContainerRef.current?.clientWidth ?? 1200;
     const maxAllowed = Math.max(
       MIN_DIFF_PANEL_WIDTH,
-      Math.min(containerWidth - MIN_CONVERSATION_WIDTH, Math.floor(containerWidth * 0.72))
+      Math.min(
+        containerWidth - MIN_CONVERSATION_WIDTH,
+        Math.floor(containerWidth * 0.72)
+      )
     );
     const clamped = clamp(rawWidth, MIN_DIFF_PANEL_WIDTH, maxAllowed);
     diffPanelWidthRef.current = clamped;
@@ -176,8 +182,16 @@ export function WorkbenchShell() {
     running,
     error,
     createSession,
-    selectSession,
+    prefetchConversation,
+    prepareSessionSwitch,
+    isInitializingSession,
+    isThreadStreaming,
+    shouldBypassServerCache,
+    waitForPendingDispatch,
+    syncConversationSnapshot,
+    activateHomeRoute,
     deleteSession,
+    logoutAndReset,
     submitMessage,
     resumePublishInterrupt,
     resumePlanReview,
@@ -193,19 +207,16 @@ export function WorkbenchShell() {
     [createSession]
   );
 
-  const handleSelectSession = useCallback(
-    (sessionId: string) => {
-      void selectSession(sessionId);
-    },
-    [selectSession]
-  );
-
   const handleDeleteSession = useCallback(
     (sessionId: string) => {
       void deleteSession(sessionId);
     },
     [deleteSession]
   );
+
+  const handleLogout = useCallback(() => {
+    void logoutAndReset();
+  }, [logoutAndReset]);
 
   const handleSubmit = useCallback(
     (rawText?: string) => {
@@ -243,84 +254,108 @@ export function WorkbenchShell() {
     void stopGeneration();
   }, [stopGeneration]);
 
+  const chatContextValue = useMemo(
+    () => ({
+      messages,
+      running,
+      error,
+      isInitializingSession,
+      isThreadStreaming,
+      shouldBypassServerCache,
+      waitForPendingDispatch,
+      syncConversationSnapshot,
+      activateHomeRoute,
+      onQuickSubmit: handleSubmit,
+      onDeleteSession: handleDeleteSession,
+      onResumeClarification: handleResumeClarification,
+      onResumePlanReview: handleResumePlanReview,
+    }),
+    [
+      activateHomeRoute,
+      error,
+      handleDeleteSession,
+      handleResumeClarification,
+      handleResumePlanReview,
+      handleSubmit,
+      isInitializingSession,
+      isThreadStreaming,
+      messages,
+      running,
+      shouldBypassServerCache,
+      syncConversationSnapshot,
+      waitForPendingDispatch,
+    ]
+  );
+
   return (
-    <main
-      ref={mainRef}
-      className="flex h-screen w-screen overflow-hidden bg-background text-foreground"
-    >
-      <WorkbenchSidebar
-        running={running}
-        hasError={Boolean(error)}
-        onSelectSession={handleSelectSession}
-        onDeleteSession={handleDeleteSession}
-      />
-
-      {!desktopSidebarCollapsed ? (
-        <ResizeHandle
-          direction="right"
-          label="拖拽调整左侧边栏宽度"
-          getCurrentWidth={getSidebarWidth}
-          onResize={handleSidebarResize}
-          onResizeEnd={handleSidebarResizeEnd}
-          onReset={handleSidebarWidthReset}
-        />
-      ) : null}
-
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <WorkbenchHeader running={running} hasError={Boolean(error)} />
-        <WorkbenchBanners />
-        <WorkbenchStatusBar
+    <WorkbenchChatProvider value={chatContextValue}>
+      <main
+        ref={mainRef}
+        className="flex h-screen w-screen overflow-hidden bg-background text-foreground"
+      >
+        <WorkbenchSidebar
           running={running}
           hasError={Boolean(error)}
-          onStop={handleStop}
+          onPrefetchSession={prefetchConversation}
+          onPrepareSessionSwitch={prepareSessionSwitch}
+          onDeleteSession={handleDeleteSession}
+          onLogout={handleLogout}
         />
 
-        <div
-          ref={splitContainerRef}
-          className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row"
-        >
-          <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-            <ConversationTimeline
-              messages={messages}
-              running={running}
-              error={error}
-              onQuickSubmit={handleSubmit}
-              onDeleteSession={handleDeleteSession}
-              onResumeClarification={handleResumeClarification}
-              onResumePlanReview={handleResumePlanReview}
-            />
-            <PromptComposer
-              status={status}
-              running={running}
-              onSubmit={handleSubmit}
-              onStop={handleStop}
-            />
-          </section>
+        {!desktopSidebarCollapsed ? (
+          <ResizeHandle
+            direction="right"
+            label="拖拽调整左侧边栏宽度"
+            getCurrentWidth={getSidebarWidth}
+            onResize={handleSidebarResize}
+            onResizeEnd={handleSidebarResizeEnd}
+            onReset={handleSidebarWidthReset}
+          />
+        ) : null}
 
-          {diffPanelOpen ? (
-            <ResizeHandle
-              direction="left"
-              label="拖拽调整右侧 Diff 面板宽度"
-              getCurrentWidth={getDiffPanelWidth}
-              onResize={handleDiffResize}
-              onResizeEnd={handleDiffResizeEnd}
-              onReset={handleDiffWidthReset}
-            />
-          ) : null}
+        <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          <WorkbenchHeader running={running} hasError={Boolean(error)} />
+          <WorkbenchBanners />
 
-          <ReviewDiffPanel running={running} onResume={handleResumePublish} />
+          <div
+            ref={splitContainerRef}
+            className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row"
+          >
+            <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+              {children}
+              <PromptComposer
+                status={status}
+                running={running}
+                onSubmit={handleSubmit}
+                onStop={handleStop}
+              />
+            </section>
+
+            {diffPanelOpen ? (
+              <ResizeHandle
+                direction="left"
+                label="拖拽调整右侧 Diff 面板宽度"
+                getCurrentWidth={getDiffPanelWidth}
+                onResize={handleDiffResize}
+                onResizeEnd={handleDiffResizeEnd}
+                onReset={handleDiffWidthReset}
+              />
+            ) : null}
+
+            <ReviewDiffPanel running={running} onResume={handleResumePublish} />
+          </div>
         </div>
-      </div>
 
-      <NewSessionDialog onCreateSession={handleCreateSession} />
-      <ClosedPrReopenDialog onReopenPr={handleReopenPr} />
-      {hasPreviewPlanDoc ? (
-        <PlanDocPreviewSheet
-          running={running}
-          onResumePlanReview={handleResumePlanReview}
-        />
-      ) : null}
-      <WorkbenchToaster />
-    </main>
+        <NewSessionDialog onCreateSession={handleCreateSession} />
+        <ClosedPrReopenDialog onReopenPr={handleReopenPr} />
+        {hasPreviewPlanDoc ? (
+          <PlanDocPreviewSheet
+            running={running}
+            onResumePlanReview={handleResumePlanReview}
+          />
+        ) : null}
+        <WorkbenchToaster />
+      </main>
+    </WorkbenchChatProvider>
   );
 }

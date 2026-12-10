@@ -22,8 +22,6 @@ import {
 } from "@/lib/trigger/server";
 import type { SlashCommand } from "@/lib/unified-agent/graph";
 
-export const runtime = "nodejs";
-export const dynamic = "force-dynamic";
 
 interface UnifiedAgentRequestBody {
   message?: string;

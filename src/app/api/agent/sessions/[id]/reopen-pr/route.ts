@@ -1,3 +1,4 @@
+import { revalidateTag } from "next/cache";
 import { NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
 import {
@@ -15,10 +16,9 @@ import {
   getSandboxProvider,
 } from "@/lib/sandbox/registry";
 import { redactSecrets } from "@/lib/sandbox/types";
+import { conversationCacheTag } from "@/lib/server/session-cache";
 import { getUnifiedAgentGraph } from "@/lib/unified-agent/graph";
 
-export const runtime = "nodejs";
-export const dynamic = "force-dynamic";
 export const maxDuration = 120;
 
 interface RouteContext {
@@ -147,6 +147,7 @@ export async function POST(_req: Request, context: RouteContext) {
       prUrl: reopenedPr.htmlUrl,
       prNumber: reopenedPr.number,
     });
+    revalidateTag(conversationCacheTag(threadId), { expire: 0 });
 
     // 同步更新 LangGraph 检查点中的沙箱与分支状态，避免下一轮误连旧沙箱或重复应用旧 Diff
     try {

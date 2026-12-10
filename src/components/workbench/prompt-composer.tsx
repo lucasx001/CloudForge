@@ -1,6 +1,7 @@
 "use client";
 
 import type { ChatStatus } from "ai";
+import { useParams } from "next/navigation";
 import React, { useCallback, useMemo, useRef, useState } from "react";
 import { FileText, GitMerge, RotateCcw, Slash } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
@@ -44,12 +45,17 @@ export const PromptComposer = React.memo(function PromptComposer({
   onStop,
 }: PromptComposerProps) {
   const storeApi = useWorkbenchStoreApi();
+  const params = useParams<{ threadId?: string }>();
+  const routeThreadId =
+    typeof params?.threadId === "string" && params.threadId
+      ? decodeURIComponent(params.threadId)
+      : null;
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const {
     inputText,
     pendingInterrupt,
-    hasActiveSession,
+    storeHasActiveSession,
     isInitializingSandbox,
     isInitError,
     activePrState,
@@ -59,7 +65,7 @@ export const PromptComposer = React.memo(function PromptComposer({
     useShallow((s) => ({
       inputText: s.inputText,
       pendingInterrupt: s.pendingInterrupt,
-      hasActiveSession: Boolean(s.threadId),
+      storeHasActiveSession: Boolean(s.threadId),
       isInitializingSandbox:
         s.sessionInitStatus === "initializing" ||
         s.sessionInitStatus === "cloning",
@@ -69,6 +75,8 @@ export const PromptComposer = React.memo(function PromptComposer({
       diffPanelOpen: s.diffPanelOpen,
     }))
   );
+
+  const hasActiveSession = storeHasActiveSession || Boolean(routeThreadId);
 
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [selectedSlashIndex, setSelectedSlashIndex] = useState(0);

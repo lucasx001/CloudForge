@@ -15,9 +15,13 @@ import { PlanReviewCard } from "@/components/workbench/plan-review-card";
 import { WorkspaceEmptyState } from "@/components/workbench/workspace-empty-state";
 import type { PlanReviewResumeAction } from "@/hooks/use-workbench-chat";
 import type { CloudForgeUIMessage, PlanDocCardData } from "@/lib/chat/types";
-import type { ClarificationAnswerItem } from "@/lib/unified-agent/graph";
+import type {
+  AgentInterruptPayload,
+  ClarificationAnswerItem,
+} from "@/lib/unified-agent/graph";
 import { QUICK_EXAMPLES } from "@/lib/workbench/commands";
 import { formatChatError } from "@/lib/workbench/errors";
+import type { SandboxMeta, SessionInitStatus } from "@/stores/types";
 import {
   useWorkbenchStore,
   useWorkbenchStoreApi,
@@ -25,10 +29,10 @@ import {
 
 const loadTimelineRowModule = () => import("@/components/TimelineRow");
 
-// 按需懒加载包含 Streamdown / Shiki / Mermaid 的消息渲染组件（bundle-dynamic-imports）
+// 代码分片按需加载，同时开启 SSR 以便 `/conversations/[threadId]` 直接在服务端渲染完整消息 HTML（bundle-dynamic-imports + SSR）
 const TimelineRow = dynamic(
   () => loadTimelineRowModule().then((m) => m.TimelineRow),
-  { ssr: false }
+  { ssr: true }
 );
 
 let didPreloadTimeline = false;
@@ -44,6 +48,15 @@ export interface ConversationTimelineProps {
   messages: CloudForgeUIMessage[];
   running: boolean;
   error: Error | undefined;
+  /** SSR 首屏水合前用于直接渲染服务端传入的待处理中断卡片 */
+  overridePendingInterrupt?: AgentInterruptPayload | null;
+  /** SSR 首屏水合前用于直接渲染空会话上下文（避免短暂闪回首页欢迎态） */
+  overrideSessionContext?: {
+    threadId: string;
+    repoFullName: string;
+    sandboxMeta: SandboxMeta | null;
+    status: string;
+  };
   onQuickSubmit: (prompt: string) => void;
   onDeleteSession: (sessionId: string) => void;
   onResumeClarification: (
@@ -56,10 +69,19 @@ export interface ConversationTimelineProps {
   ) => void;
 }
 
+function inferOverrideInitStatus(status: string): SessionInitStatus {
+  if (status === "initializing") return "initializing";
+  if (status === "cloning") return "cloning";
+  if (status === "failed") return "error";
+  return "ready";
+}
+
 export const ConversationTimeline = React.memo(function ConversationTimeline({
   messages,
   running,
   error,
+  overridePendingInterrupt,
+  overrideSessionContext,
   onQuickSubmit,
   onDeleteSession,
   onResumeClarification,
@@ -140,6 +162,20 @@ export const ConversationTimeline = React.memo(function ConversationTimeline({
     [storeApi]
   );
 
+  const effectiveThreadId = overrideSessionContext?.threadId ?? activeThreadId;
+  const effectiveRepoFullName =
+    overrideSessionContext?.repoFullName ?? activeRepoFullName;
+  const effectiveSandboxMeta = overrideSessionContext
+    ? overrideSessionContext.sandboxMeta
+    : sandboxMeta;
+  const effectiveInitStatus = overrideSessionContext
+    ? inferOverrideInitStatus(overrideSessionContext.status)
+    : sessionInitStatus;
+  const effectivePendingInterrupt =
+    overridePendingInterrupt !== undefined
+      ? overridePendingInterrupt
+      : pendingInterrupt;
+
   return (
     <Conversation className="min-h-0 flex-1">
       <ConversationContent
@@ -157,10 +193,10 @@ export const ConversationTimeline = React.memo(function ConversationTimeline({
             installUrl={installUrl}
             authorizedRepoCount={authorizedRepoCount}
             loadingRepos={loadingRepos}
-            activeThreadId={activeThreadId}
-            activeRepoFullName={activeRepoFullName}
-            sandboxMeta={sandboxMeta}
-            sessionInitStatus={sessionInitStatus}
+            activeThreadId={effectiveThreadId}
+            activeRepoFullName={effectiveRepoFullName}
+            sandboxMeta={effectiveSandboxMeta}
+            sessionInitStatus={effectiveInitStatus}
             sessionInitMessage={sessionInitMessage}
             loadingSessionDetail={loadingSessionDetail}
             examples={QUICK_EXAMPLES}
@@ -185,18 +221,18 @@ export const ConversationTimeline = React.memo(function ConversationTimeline({
           ))
         )}
 
-        {pendingInterrupt?.kind === "clarification" ? (
+        {effectivePendingInterrupt?.kind === "clarification" ? (
           <ClarificationCard
-            key={`clarify-${pendingInterrupt.title}-${pendingInterrupt.questions.length}`}
-            interrupt={pendingInterrupt}
+            key={`clarify-${effectivePendingInterrupt.title}-${effectivePendingInterrupt.questions.length}`}
+            interrupt={effectivePendingInterrupt}
             running={running}
             onSubmit={onResumeClarification}
           />
         ) : null}
 
-        {pendingInterrupt?.kind === "plan_review" ? (
+        {effectivePendingInterrupt?.kind === "plan_review" ? (
           <PlanReviewCard
-            interrupt={pendingInterrupt}
+            interrupt={effectivePendingInterrupt}
             running={running}
             onPreviewDoc={handlePreviewPlanDoc}
             onAction={onResumePlanReview}

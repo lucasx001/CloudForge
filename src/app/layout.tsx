@@ -1,13 +1,19 @@
 import type { Metadata } from "next";
+import { Public_Sans, Roboto_Slab } from "next/font/google";
+import { QueryProvider } from "@/components/providers/query-provider";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { WorkbenchStoreProvider } from "@/stores/workbench-store-provider";
-import "./globals.css";
-import { Roboto_Slab, Public_Sans } from "next/font/google";
 import { cn } from "@/lib/utils";
+import "./globals.css";
 
-const publicSansHeading = Public_Sans({subsets:['latin'],variable:'--font-heading'});
+const publicSansHeading = Public_Sans({
+  subsets: ["latin"],
+  variable: "--font-heading",
+});
 
-const robotoSlab = Roboto_Slab({subsets:['latin'],variable:'--font-serif'});
+const robotoSlab = Roboto_Slab({
+  subsets: ["latin"],
+  variable: "--font-serif",
+});
 
 export const metadata: Metadata = {
   title: "CloudForge · 云端编程 Agent",
@@ -21,11 +27,18 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="zh-CN" className={cn("font-serif", robotoSlab.variable, publicSansHeading.variable)}>
+    <html
+      lang="zh-CN"
+      className={cn(
+        "font-serif",
+        robotoSlab.variable,
+        publicSansHeading.variable
+      )}
+    >
       <body className="h-screen w-screen overflow-hidden bg-background text-foreground antialiased">
-        <TooltipProvider>
-          <WorkbenchStoreProvider>{children}</WorkbenchStoreProvider>
-        </TooltipProvider>
+        <QueryProvider>
+          <TooltipProvider>{children}</TooltipProvider>
+        </QueryProvider>
       </body>
     </html>
   );

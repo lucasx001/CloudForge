@@ -1,3 +1,4 @@
+import { revalidateTag } from "next/cache";
 import { NextResponse } from "next/server";
 import { encryptSecret } from "@/lib/auth/crypto";
 import {
@@ -14,9 +15,8 @@ import {
   listUserAuthorizedRepositories,
   syncUserGitHubInstallations,
 } from "@/lib/github-app/client";
+import { userInstallationsCacheTag } from "@/lib/server/session-cache";
 
-export const runtime = "nodejs";
-export const dynamic = "force-dynamic";
 
 export async function GET(req: Request) {
   const url = new URL(req.url);
@@ -51,6 +51,7 @@ export async function GET(req: Request) {
     if (auth) {
       try {
         await syncUserGitHubInstallations(auth.user.id, auth.userAccessToken);
+        revalidateTag(userInstallationsCacheTag(auth.user.id), { expire: 0 });
       } catch {
         // 同步失败时仍返回首页，用户可点击刷新
       }
@@ -135,6 +136,7 @@ export async function GET(req: Request) {
     }
 
     const { sessionId, expiresAt } = await createSessionRecord(userRow.id);
+    revalidateTag(userInstallationsCacheTag(userRow.id), { expire: 0 });
     const installUrl = getGitHubAppInstallUrl(config.appSlug);
 
     // 参考 Codex / Antigravity 云端仓库授权流程：

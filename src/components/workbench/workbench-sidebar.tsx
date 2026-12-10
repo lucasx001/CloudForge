@@ -1,5 +1,7 @@
 "use client";
 
+import Link from "next/link";
+import { useParams } from "next/navigation";
 import React, { useCallback, useMemo } from "react";
 import {
   ExternalLink,
@@ -66,17 +68,26 @@ const BRAND_STAR_PARTICLES: readonly StarParticle[] = [
 export interface WorkbenchSidebarProps {
   running?: boolean;
   hasError?: boolean;
-  onSelectSession: (sessionId: string) => void;
+  onPrefetchSession: (sessionId: string) => void;
+  onPrepareSessionSwitch: (sessionId: string) => void;
   onDeleteSession: (sessionId: string) => void;
+  onLogout: () => void;
 }
 
 export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
   running = false,
   hasError = false,
-  onSelectSession,
+  onPrefetchSession,
+  onPrepareSessionSwitch,
   onDeleteSession,
+  onLogout,
 }: WorkbenchSidebarProps) {
   const storeApi = useWorkbenchStoreApi();
+  const params = useParams<{ threadId?: string }>();
+  const routeThreadId =
+    typeof params?.threadId === "string" && params.threadId
+      ? decodeURIComponent(params.threadId)
+      : null;
   const {
     authState,
     authLoaded,
@@ -113,15 +124,19 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
     }))
   );
 
+  const effectiveActiveThreadId = routeThreadId ?? activeThreadId;
+
   const activeSessionStatus = useMemo(
-    () => sessions.find((item) => item.id === activeThreadId)?.status ?? null,
-    [activeThreadId, sessions]
+    () =>
+      sessions.find((item) => item.id === effectiveActiveThreadId)?.status ??
+      null,
+    [effectiveActiveThreadId, sessions]
   );
 
   // 当前激活会话与右侧详情页 Header / StatusBar 共享同一份状态推导，保证左右 100% 一致
   const activeStatusMeta = useMemo(
     () =>
-      activeThreadId
+      effectiveActiveThreadId
         ? resolveActiveSessionStatusMeta({
             running,
             hasError,
@@ -137,7 +152,7 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
       activePrNumber,
       activePrState,
       activeSessionStatus,
-      activeThreadId,
+      effectiveActiveThreadId,
       hasError,
       hasSandbox,
       pendingInterrupt,
@@ -166,8 +181,8 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
   }, [storeApi]);
 
   const handleLogout = useCallback(() => {
-    void storeApi.getState().logout();
-  }, [storeApi]);
+    onLogout();
+  }, [onLogout]);
 
   const handleToggleSetupGuide = useCallback(() => {
     storeApi.getState().toggleSetupGuide();
@@ -220,7 +235,11 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
           />
         </div>
 
-        <div className="relative z-10 flex min-w-0 items-center gap-2.5">
+        <Link
+          href="/"
+          onClick={handleCloseSidebar}
+          className="relative z-10 flex min-w-0 items-center gap-2.5 focus:outline-none"
+        >
           <div className="flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-cyan-300/30 bg-[#090B14] shadow-[0_0_12px_rgba(56,189,248,0.28)]">
             <img
               src="/cloudforge-logo.png"
@@ -238,7 +257,7 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
               Agent
             </span>
           </div>
-        </div>
+        </Link>
         <Button
           type="button"
           variant="ghost"
@@ -304,16 +323,17 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
             </div>
           ) : (
             sessions.map((session) => {
-              const isActive = session.id === activeThreadId;
+              const isActive = session.id === effectiveActiveThreadId;
               const isDeleting = Boolean(deletingSessionIds[session.id]);
               const statusMeta =
-                isActive && activeStatusMeta
+                isActive && activeThreadId === session.id && activeStatusMeta
                   ? activeStatusMeta
                   : resolveSessionListStatusMeta(session);
               const displayTitle =
                 session.taskPrompt && session.taskPrompt !== "新会话"
                   ? session.taskPrompt
                   : `${session.repoFullName} 新会话`;
+              const sessionHref = `/conversations/${encodeURIComponent(session.id)}`;
 
               return (
                 <div
@@ -336,11 +356,35 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
                     />
                   ) : null}
 
-                  <button
-                    type="button"
-                    disabled={isDeleting}
-                    onClick={() => onSelectSession(session.id)}
-                    className="min-w-0 flex-1 cursor-pointer text-left disabled:cursor-wait"
+                  <Link
+                    href={sessionHref}
+                    prefetch
+                    aria-disabled={isDeleting}
+                    aria-current={isActive ? "page" : undefined}
+                    onPointerEnter={() => onPrefetchSession(session.id)}
+                    onFocus={() => onPrefetchSession(session.id)}
+                    onClick={(e) => {
+                      if (isDeleting) {
+                        e.preventDefault();
+                        return;
+                      }
+                      // 仅在普通左键无修饰键点击时触发瞬时缓存预切换，保留 Cmd/Ctrl 新标签打开能力
+                      if (
+                        !e.metaKey &&
+                        !e.ctrlKey &&
+                        !e.shiftKey &&
+                        !e.altKey &&
+                        e.button === 0
+                      ) {
+                        onPrepareSessionSwitch(session.id);
+                      }
+                    }}
+                    className={cn(
+                      "min-w-0 flex-1 text-left focus:outline-none",
+                      isDeleting
+                        ? "pointer-events-none cursor-wait"
+                        : "cursor-pointer"
+                    )}
                   >
                     <div
                       className={cn(
@@ -367,7 +411,7 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
                         </span>
                       ) : null}
                     </div>
-                  </button>
+                  </Link>
 
                   <Button
                     type="button"

@@ -1,3 +1,4 @@
+import { revalidateTag } from "next/cache";
 import { NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
 import {
@@ -5,10 +6,8 @@ import {
   getAgentTaskByActiveRunId,
   getAgentTaskById,
 } from "@/lib/db";
+import { conversationCacheTag } from "@/lib/server/session-cache";
 import { cancelTriggerRunSafe } from "@/lib/trigger/server";
-
-export const runtime = "nodejs";
-export const dynamic = "force-dynamic";
 
 interface RouteContext {
   params: Promise<{ runId: string }>;
@@ -52,6 +51,7 @@ export async function POST(req: Request, context: RouteContext) {
   }
 
   await cancelTriggerRunSafe(runId);
+  revalidateTag(conversationCacheTag(task.id), { expire: 0 });
   await clearAgentTaskActiveRun({
     id: task.id,
     expectedRunId: runId,

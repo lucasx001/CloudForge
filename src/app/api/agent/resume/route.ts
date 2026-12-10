@@ -19,8 +19,6 @@ import type {
   ClarificationAnswerItem,
 } from "@/lib/unified-agent/graph";
 
-export const runtime = "nodejs";
-export const dynamic = "force-dynamic";
 
 interface AgentResumeBody {
   threadId?: string;

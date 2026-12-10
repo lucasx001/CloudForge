@@ -54,16 +54,69 @@ export function getPgPool(): pg.Pool {
 
   const pool = new Pool({
     connectionString,
-    // Vercel Serverless + Neon PgBouncer 友好配置：限制单实例连接数并快速回收空闲连接
+    // Vercel Serverless + Neon PgBouncer 友好配置：限制连接数、开启 TCP KeepAlive 并为冷启动预留充足连接超时
     max: 5,
     idleTimeoutMillis: 20_000,
-    connectionTimeoutMillis: 10_000,
+    connectionTimeoutMillis: 25_000,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 10_000,
     ssl: shouldUseSsl(connectionString)
       ? { rejectUnauthorized: false }
       : undefined,
   });
 
+  pool.on("error", (err) => {
+    console.error("[pg.Pool] Idle client error:", err.message);
+  });
+
   globalForPg.__neonPgPool = pool;
   globalForPg.__neonPgConnStr = connectionString;
   return pool;
+}
+
+function extractErrorText(err: unknown): string {
+  const parts: string[] = [];
+  let cur: unknown = err;
+  for (let depth = 0; depth < 4 && cur; depth += 1) {
+    if (cur instanceof Error) {
+      parts.push(cur.message);
+      const code = (cur as Error & { code?: string }).code;
+      if (code) parts.push(code);
+      cur = (cur as Error & { cause?: unknown }).cause;
+    } else if (typeof cur === "string") {
+      parts.push(cur);
+      break;
+    } else {
+      break;
+    }
+  }
+  return parts.join(" ").toLowerCase();
+}
+
+export function isTransientPgConnectionError(err: unknown): boolean {
+  const text = extractErrorText(err);
+  return (
+    text.includes("connection terminated") ||
+    text.includes("connection timeout") ||
+    text.includes("timeout exceeded when trying to connect") ||
+    text.includes("econnreset") ||
+    text.includes("etimedout") ||
+    text.includes("epipe") ||
+    text.includes("socket hang up")
+  );
+}
+
+/**
+ * 针对 Neon Serverless 冷启动或 PgBouncer 回收空闲连接引发的瞬断，对只读查询自动重试一次。
+ */
+export async function withPgRetry<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (!isTransientPgConnectionError(err)) {
+      throw err;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return await fn();
+  }
 }

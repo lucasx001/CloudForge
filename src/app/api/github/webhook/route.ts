@@ -7,8 +7,6 @@ import {
 } from "@/lib/db";
 import { verifyGitHubWebhookSignature } from "@/lib/github-app/client";
 
-export const runtime = "nodejs";
-export const dynamic = "force-dynamic";
 
 export async function POST(req: Request) {
   const webhookSecret = process.env.GITHUB_APP_WEBHOOK_SECRET?.trim();

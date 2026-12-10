@@ -47,28 +47,40 @@ export function useAuthBootstrap(): void {
     if (!didBootstrapAuth) {
       didBootstrapAuth = true;
 
-      const { setAuthNotice, loadAuthState } = storeApi.getState();
+      const state = storeApi.getState();
+      const { setAuthNotice, loadAuthState, loadAuthorizedRepos } = state;
       let autoOpenNewSession = false;
+      const cleanPath = window.location.pathname || "/";
 
       if (err) {
         setAuthNotice({ kind: "error", text: err });
-        window.history.replaceState({}, "", "/");
+        window.history.replaceState({}, "", cleanPath);
       } else if (installed) {
         autoOpenNewSession = true;
         setAuthNotice({
           kind: "success",
           text: "GitHub 仓库授权已同步，现在可以选择仓库并新建云端编码会话。",
         });
-        window.history.replaceState({}, "", "/");
+        window.history.replaceState({}, "", cleanPath);
       } else if (requested) {
         setAuthNotice({
           kind: "success",
           text: "已向组织管理员提交 GitHub App 安装申请，审批通过后点击刷新仓库列表即可使用。",
         });
-        window.history.replaceState({}, "", "/");
+        window.history.replaceState({}, "", cleanPath);
       }
 
-      void loadAuthState({ autoOpenNewSession });
+      const hasOAuthCallbackNotice = Boolean(err || installed || requested);
+
+      if (state.authLoaded && !hasOAuthCallbackNotice) {
+        // 服务端 layout.tsx 已在 SSR 阶段完成认证与会话列表注水：
+        // 仅在已登录时后台异步拉取外部 GitHub 授权仓库列表，彻底消除首屏请求瀑布
+        if (state.authState?.user) {
+          void loadAuthorizedRepos();
+        }
+      } else {
+        void loadAuthState({ autoOpenNewSession });
+      }
     }
 
     const handleMessage = (event: MessageEvent) => {

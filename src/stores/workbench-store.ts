@@ -1,8 +1,9 @@
 import { createStore } from "zustand/vanilla";
+import { getAuthBootstrapAction, logoutAction } from "@/actions/auth";
+import { listAuthorizedReposAction } from "@/actions/github";
+import { listSessionsAction } from "@/actions/sessions";
 import { DEFAULT_MODEL_LABEL } from "@/lib/chat/types";
-import type { AuthorizedRepository } from "@/lib/github-app/client";
 import type {
-  AuthMeResponse,
   SessionInitStatus,
   SessionItem,
   WorkbenchState,
@@ -103,18 +104,14 @@ export function createWorkbenchStore(
     ...defaultWorkbenchState,
     ...initState,
 
-    // --- Auth & GitHub async actions ---
+    // --- Auth & GitHub async actions (Next.js Server Actions) ---
     loadAuthorizedRepos: async () => {
       set({ loadingRepos: true });
       try {
-        const res = await fetch("/api/github/repos");
-        if (!res.ok) return [];
-        const data = (await res.json()) as {
-          repositories?: AuthorizedRepository[];
-        };
-        const repos = data.repositories ?? [];
-        set({ authorizedRepos: repos });
-        return repos;
+        const result = await listAuthorizedReposAction();
+        if (!result.ok) return [];
+        set({ authorizedRepos: result.repositories });
+        return result.repositories;
       } catch {
         return [];
       } finally {
@@ -125,10 +122,7 @@ export function createWorkbenchStore(
     loadSessions: async () => {
       set({ loadingSessions: true });
       try {
-        const res = await fetch("/api/agent/sessions");
-        if (!res.ok) return [];
-        const data = (await res.json()) as { sessions?: SessionItem[] };
-        const serverSessions = data.sessions ?? [];
+        const serverSessions = await listSessionsAction();
         set((state) => {
           const serverIds = new Set(serverSessions.map((s) => s.id));
           const pendingLocal = state.sessions.filter(
@@ -152,37 +146,56 @@ export function createWorkbenchStore(
     },
 
     loadAuthState: async (opts) => {
+      set({ loadingRepos: true, loadingSessions: true });
       try {
-        const res = await fetch("/api/auth/me");
-        if (!res.ok) return;
-        const data = (await res.json()) as AuthMeResponse;
-        set({ authState: data, authLoaded: true });
+        const { authState, sessions: serverSessions, repositories } =
+          await getAuthBootstrapAction();
 
-        if (data.user) {
-          const [repos] = await Promise.all([
-            get().loadAuthorizedRepos(),
-            get().loadSessions(),
-          ]);
-          if (
-            opts?.autoOpenNewSession &&
-            repos.length > 0 &&
-            !get().threadId
-          ) {
-            set({ newSessionDialogOpen: true });
+        set((state) => {
+          if (!authState.user) {
+            return {
+              authState,
+              authLoaded: true,
+              authorizedRepos: [],
+              sessions: [],
+            };
           }
-        } else {
-          set({
-            authorizedRepos: [],
-            sessions: [],
-          });
+
+          const serverIds = new Set(serverSessions.map((s) => s.id));
+          const pendingLocal = state.sessions.filter(
+            (s) =>
+              !serverIds.has(s.id) &&
+              (s.status === "initializing" || s.status === "cloning")
+          );
+
+          return {
+            authState,
+            authLoaded: true,
+            authorizedRepos: repositories,
+            sessions: sortSessionsByUpdatedAt([
+              ...pendingLocal,
+              ...serverSessions,
+            ]),
+          };
+        });
+
+        if (
+          authState.user &&
+          opts?.autoOpenNewSession &&
+          repositories.length > 0 &&
+          !get().threadId
+        ) {
+          set({ newSessionDialogOpen: true });
         }
       } catch {
         set({ authLoaded: true });
+      } finally {
+        set({ loadingRepos: false, loadingSessions: false });
       }
     },
 
     logout: async () => {
-      await fetch("/api/auth/logout", { method: "POST" });
+      await logoutAction();
       set({
         authNotice: null,
         authorizedRepos: [],

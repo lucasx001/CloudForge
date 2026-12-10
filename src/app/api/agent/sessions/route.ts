@@ -22,8 +22,6 @@ import {
 import { redactSecrets } from "@/lib/sandbox/types";
 import { getUnifiedAgentGraph } from "@/lib/unified-agent/graph";
 
-export const runtime = "nodejs";
-export const dynamic = "force-dynamic";
 export const maxDuration = 300;
 
 const UUID_REGEX =

@@ -1,4 +1,5 @@
 import { cookies } from "next/headers";
+import { connection } from "next/server";
 import { randomTokenHex } from "@/lib/auth/crypto";
 import { resolveValidGitHubUserAccessToken } from "@/lib/auth/user-token";
 import {
@@ -38,13 +39,10 @@ export async function deleteSessionRecord(sessionId: string): Promise<void> {
 }
 
 export async function getAuthenticatedUser(): Promise<AuthenticatedContext | null> {
-  let sessionId: string | null = null;
-  try {
-    const cookieStore = await cookies();
-    sessionId = cookieStore.get(SESSION_COOKIE_NAME)?.value?.trim() ?? null;
-  } catch {
-    sessionId = null;
-  }
+  // 显式声明依赖真实请求态（含会话与 Token 过期时间 `Date.now()` 校验），避免在 Cache Components 预渲染阶段报错
+  await connection();
+  const cookieStore = await cookies();
+  const sessionId = cookieStore.get(SESSION_COOKIE_NAME)?.value?.trim() ?? null;
   if (!sessionId) return null;
 
   const now = Date.now();
