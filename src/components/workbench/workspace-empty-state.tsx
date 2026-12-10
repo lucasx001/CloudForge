@@ -190,8 +190,14 @@ export const WorkspaceEmptyState = React.memo(function WorkspaceEmptyState({
 
     return (
       <div className="mx-auto flex w-full max-w-md flex-1 flex-col items-center justify-center gap-5 py-16 text-center">
-        <div className="flex size-12 items-center justify-center rounded-lg border border-border bg-secondary">
-          <Terminal className="size-5 text-foreground" />
+        <div className="flex size-12 items-center justify-center overflow-hidden rounded-xl border border-indigo-400/25 bg-[#090B14] shadow-[0_4px_18px_-4px_rgba(79,70,229,0.4)]">
+          <img
+            src="/cloudforge-logo.png"
+            alt="CloudForge Logo"
+            width={48}
+            height={48}
+            className="size-full object-cover"
+          />
         </div>
         <div className="space-y-2">
           <h2 className="text-lg font-semibold tracking-tight text-foreground">

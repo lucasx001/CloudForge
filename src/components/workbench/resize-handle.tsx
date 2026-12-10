@@ -120,8 +120,8 @@ export const ResizeHandle = React.memo(function ResizeHandle({
         className={cn(
           "h-full w-px transition-all duration-150",
           dragging
-            ? "w-0.5 bg-foreground/70"
-            : "bg-border group-hover:w-0.5 group-hover:bg-foreground/50 group-focus-visible:w-0.5 group-focus-visible:bg-foreground/60"
+            ? "w-0.5 bg-foreground/55"
+            : "bg-transparent group-hover:w-0.5 group-hover:bg-foreground/25 group-focus-visible:w-0.5 group-focus-visible:bg-foreground/40"
         )}
       />
     </div>

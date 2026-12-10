@@ -145,8 +145,8 @@ export const ConversationTimeline = React.memo(function ConversationTimeline({
       <ConversationContent
         className={
           diffPanelOpen
-            ? "gap-3 p-4"
-            : "mx-auto w-full max-w-4xl gap-3 px-4 py-5"
+            ? "gap-3 px-4 pt-4 pb-6"
+            : "mx-auto w-full max-w-4xl gap-3 px-4 pt-5 pb-6"
         }
       >
         {messages.length === 0 ? (
@@ -229,7 +229,11 @@ export const ConversationTimeline = React.memo(function ConversationTimeline({
           </Alert>
         ) : null}
       </ConversationContent>
-      <ConversationScrollButton />
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-6 bg-gradient-to-t from-background via-background/80 to-transparent"
+      />
+      <ConversationScrollButton className="z-20 shadow-sm" />
     </Conversation>
   );
 });

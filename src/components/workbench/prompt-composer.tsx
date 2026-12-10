@@ -197,20 +197,25 @@ export const PromptComposer = React.memo(function PromptComposer({
   }, [storeApi]);
 
   return (
-    <div className="relative shrink-0 border-t border-border bg-background p-3">
-      <div className={diffPanelOpen ? "w-full" : "mx-auto w-full max-w-4xl"}>
+    <div className="relative shrink-0 bg-background px-4 pt-1 pb-4">
+      <div
+        className={
+          diffPanelOpen ? "relative w-full" : "relative mx-auto w-full max-w-4xl"
+        }
+      >
         {showSlashMenu ? (
           <SlashCommandMenu
             commands={filteredCommands}
             selectedIndex={activeSlashIndex}
             onSelect={selectSlashCommand}
             onHoverIndex={setSelectedSlashIndex}
+            className="right-0 left-0"
           />
         ) : null}
 
         <PromptInput
           onSubmit={handlePromptSubmit}
-          className="rounded-lg border-border bg-card shadow-none"
+          className="[&_[data-slot=input-group]]:border-border [&_[data-slot=input-group]]:bg-muted/35 [&_[data-slot=input-group]]:shadow-[0_2px_16px_-4px_rgba(0,0,0,0.06)] dark:[&_[data-slot=input-group]]:bg-card/95 dark:[&_[data-slot=input-group]]:shadow-[0_4px_24px_-4px_rgba(0,0,0,0.45)]"
         >
           <PromptInputBody>
             <PromptInputTextarea

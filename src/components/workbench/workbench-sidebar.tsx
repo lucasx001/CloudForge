@@ -10,7 +10,6 @@ import {
   PanelLeftClose,
   Plus,
   Settings,
-  Terminal,
   Trash2,
   X,
 } from "lucide-react";
@@ -28,6 +27,41 @@ import {
   useWorkbenchStore,
   useWorkbenchStoreApi,
 } from "@/stores/workbench-store-provider";
+
+interface StarParticle {
+  left: string;
+  top: string;
+  size: number;
+  color: string;
+  glow: string;
+  duration: string;
+  delay: string;
+  dx: string;
+  dy: string;
+}
+
+const BRAND_STAR_PARTICLES: readonly StarParticle[] = [
+  { left: "6%", top: "22%", size: 2, color: "#e0f2fe", glow: "0 0 6px #38bdf8", duration: "3.1s", delay: "0s", dx: "3px", dy: "-3px" },
+  { left: "13%", top: "74%", size: 1.5, color: "#c4b5fd", glow: "0 0 4px #8b5cf6", duration: "4.2s", delay: "0.7s", dx: "-2px", dy: "-4px" },
+  { left: "21%", top: "16%", size: 2.5, color: "#ffffff", glow: "0 0 7px #7dd3fc", duration: "2.8s", delay: "1.4s", dx: "2px", dy: "3px" },
+  { left: "27%", top: "62%", size: 1.5, color: "#f0abfc", glow: "0 0 5px #d946ef", duration: "3.9s", delay: "0.3s", dx: "4px", dy: "-2px" },
+  { left: "34%", top: "30%", size: 1.5, color: "#bae6fd", glow: "0 0 4px #38bdf8", duration: "4.6s", delay: "1.9s", dx: "-3px", dy: "-2px" },
+  { left: "41%", top: "80%", size: 2, color: "#ffffff", glow: "0 0 6px #a78bfa", duration: "3.4s", delay: "0.5s", dx: "3px", dy: "-4px" },
+  { left: "48%", top: "18%", size: 2, color: "#7dd3fc", glow: "0 0 7px #06b6d4", duration: "2.9s", delay: "2.1s", dx: "-2px", dy: "3px" },
+  { left: "54%", top: "54%", size: 1.5, color: "#e9d5ff", glow: "0 0 4px #a855f7", duration: "4.4s", delay: "1.1s", dx: "2px", dy: "-3px" },
+  { left: "60%", top: "28%", size: 2.5, color: "#ffffff", glow: "0 0 8px #38bdf8", duration: "3.2s", delay: "0.2s", dx: "-3px", dy: "-3px" },
+  { left: "66%", top: "76%", size: 1.5, color: "#f5d0fe", glow: "0 0 5px #d946ef", duration: "3.7s", delay: "1.6s", dx: "4px", dy: "-2px" },
+  { left: "72%", top: "20%", size: 2, color: "#bae6fd", glow: "0 0 6px #38bdf8", duration: "4.1s", delay: "0.8s", dx: "-2px", dy: "2px" },
+  { left: "78%", top: "66%", size: 2.5, color: "#c4b5fd", glow: "0 0 7px #8b5cf6", duration: "2.7s", delay: "2.4s", dx: "3px", dy: "-3px" },
+  { left: "84%", top: "34%", size: 1.5, color: "#ffffff", glow: "0 0 5px #7dd3fc", duration: "3.6s", delay: "1.3s", dx: "-3px", dy: "-2px" },
+  { left: "89%", top: "78%", size: 2, color: "#7dd3fc", glow: "0 0 6px #06b6d4", duration: "4.5s", delay: "0.4s", dx: "2px", dy: "-4px" },
+  { left: "94%", top: "24%", size: 2, color: "#f0abfc", glow: "0 0 6px #d946ef", duration: "3.3s", delay: "1.8s", dx: "-2px", dy: "3px" },
+  { left: "17%", top: "46%", size: 1.5, color: "#ffffff", glow: "0 0 4px #e0f2fe", duration: "4.8s", delay: "2.6s", dx: "2px", dy: "-2px" },
+  { left: "45%", top: "42%", size: 1.5, color: "#7dd3fc", glow: "0 0 5px #38bdf8", duration: "3.5s", delay: "2.9s", dx: "-3px", dy: "2px" },
+  { left: "69%", top: "44%", size: 1.5, color: "#ffffff", glow: "0 0 5px #c4b5fd", duration: "4.0s", delay: "0.9s", dx: "3px", dy: "-2px" },
+  { left: "81%", top: "14%", size: 1.5, color: "#e0f2fe", glow: "0 0 5px #38bdf8", duration: "3.8s", delay: "2.2s", dx: "-2px", dy: "3px" },
+  { left: "92%", top: "54%", size: 1.5, color: "#c4b5fd", glow: "0 0 4px #8b5cf6", duration: "4.3s", delay: "1.5s", dx: "-3px", dy: "-3px" },
+];
 
 export interface WorkbenchSidebarProps {
   running?: boolean;
@@ -142,18 +176,65 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
   const hasUser = Boolean(authState?.user);
 
   const sidebarContent = (
-    <aside className="flex h-full w-[296px] shrink-0 flex-col border-r border-border bg-background lg:w-[var(--sidebar-width,296px)] lg:border-r-0">
+    <aside className="flex h-full w-[296px] shrink-0 flex-col bg-sidebar/80 shadow-2xl dark:bg-sidebar/35 lg:w-[var(--sidebar-width,296px)] lg:shadow-none">
       {/* Brand Header */}
-      <div className="flex h-14 items-center justify-between border-b border-border px-4">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <div className="flex size-7 shrink-0 items-center justify-center rounded-md border border-border bg-secondary text-foreground">
-            <Terminal className="size-4" />
+      <div className="brand-header-starry flex h-14 shrink-0 items-center justify-between px-4">
+        {/* Starfield particles & subtle shooting star */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 overflow-hidden"
+        >
+          {BRAND_STAR_PARTICLES.map((star, idx) => (
+            <span
+              key={idx}
+              className="brand-star-particle"
+              style={
+                {
+                  left: star.left,
+                  top: star.top,
+                  width: `${star.size}px`,
+                  height: `${star.size}px`,
+                  backgroundColor: star.color,
+                  boxShadow: star.glow,
+                  animationDuration: star.duration,
+                  animationDelay: star.delay,
+                  "--star-dx": star.dx,
+                  "--star-dy": star.dy,
+                } as React.CSSProperties
+              }
+            />
+          ))}
+          <span
+            className="brand-shooting-star"
+            style={{ top: "24%", right: "14%", width: "42px" }}
+          />
+          <span
+            className="brand-shooting-star"
+            style={{
+              top: "68%",
+              right: "36%",
+              width: "30px",
+              animationDelay: "3.6s",
+              animationDuration: "8.8s",
+            }}
+          />
+        </div>
+
+        <div className="relative z-10 flex min-w-0 items-center gap-2.5">
+          <div className="flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-cyan-300/30 bg-[#090B14] shadow-[0_0_12px_rgba(56,189,248,0.28)]">
+            <img
+              src="/cloudforge-logo.png"
+              alt="CloudForge Logo"
+              width={32}
+              height={32}
+              className="size-full object-cover"
+            />
           </div>
           <div className="flex min-w-0 items-baseline gap-1.5">
-            <span className="truncate text-[15px] font-semibold tracking-tight text-foreground">
+            <span className="truncate text-[15px] font-semibold tracking-tight text-white drop-shadow-[0_1px_6px_rgba(56,189,248,0.25)]">
               CloudForge
             </span>
-            <span className="font-mono text-[11px] tracking-wider text-muted-foreground uppercase">
+            <span className="font-mono text-[11px] tracking-wider text-sky-200/80 uppercase">
               Agent
             </span>
           </div>
@@ -165,7 +246,7 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
           onClick={handleCollapseDesktopSidebar}
           title="收起侧边栏"
           aria-label="收起侧边栏"
-          className="hidden shrink-0 text-muted-foreground hover:text-foreground lg:inline-flex"
+          className="relative z-10 hidden shrink-0 text-white/80 hover:bg-white/15 hover:text-white lg:inline-flex"
         >
           <PanelLeftClose className="size-4" />
         </Button>
@@ -174,7 +255,7 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
           variant="ghost"
           size="icon-xs"
           onClick={handleCloseSidebar}
-          className="shrink-0 text-muted-foreground hover:text-foreground lg:hidden"
+          className="relative z-10 shrink-0 text-white/80 hover:bg-white/15 hover:text-white lg:hidden"
           aria-label="收起侧边栏"
         >
           <X className="size-4" />
@@ -209,15 +290,15 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
               正在加载...
             </div>
           ) : !hasUser ? (
-            <div className="mx-1 rounded-md border border-dashed border-border p-3 text-[13px] leading-relaxed text-muted-foreground">
+            <div className="mx-1 rounded-lg bg-muted/45 p-3 text-[13px] leading-relaxed text-muted-foreground">
               登录 GitHub 并授权仓库后，即可在此创建独立的 E2B 云端编码会话。
             </div>
           ) : authorizedRepoCount === 0 && sessions.length === 0 ? (
-            <div className="mx-1 rounded-md border border-dashed border-border p-3 text-[13px] leading-relaxed text-muted-foreground">
+            <div className="mx-1 rounded-lg bg-muted/45 p-3 text-[13px] leading-relaxed text-muted-foreground">
               尚未检测到已授权仓库。请先前往 GitHub 选择允许访问的仓库。
             </div>
           ) : sessions.length === 0 ? (
-            <div className="mx-1 rounded-md border border-dashed border-border p-3 text-[13px] leading-relaxed text-muted-foreground">
+            <div className="mx-1 rounded-lg bg-muted/45 p-3 text-[13px] leading-relaxed text-muted-foreground">
               暂无会话。点击上方「新建会话」选择仓库并初始化 E2B 沙箱。
             </div>
           ) : (
@@ -319,7 +400,7 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
       </div>
 
       {/* Bottom GitHub Auth Footer */}
-      <div className="border-t border-border p-3">
+      <div className="p-3">
         {authState?.user ? (
           <div className="flex flex-col gap-2.5">
             <div className="flex items-center justify-between gap-2">

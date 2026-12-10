@@ -144,7 +144,7 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
     sessionInitStatus === "initializing" || sessionInitStatus === "cloning";
 
   return (
-    <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border bg-background px-4">
+    <header className="flex h-14 shrink-0 items-center justify-between gap-3 bg-background px-4">
       <div className="flex min-w-0 items-center gap-2.5">
         <Button
           type="button"

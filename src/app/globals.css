@@ -139,6 +139,175 @@
   }
 }
 
+@keyframes brand-starry-flow {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+@keyframes brand-nebula-drift {
+  0% {
+    transform: translate3d(-14%, -10%, 0) scale(1) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(14%, 10%, 0) scale(1.14) rotate(10deg);
+  }
+  100% {
+    transform: translate3d(-8%, 6%, 0) scale(0.96) rotate(-6deg);
+  }
+}
+
+@keyframes brand-aurora-sheen {
+  0% {
+    transform: translateX(-140%) skewX(-24deg);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.4;
+  }
+  50% {
+    opacity: 0.2;
+  }
+  80% {
+    opacity: 0;
+  }
+  100% {
+    transform: translateX(250%) skewX(-24deg);
+    opacity: 0;
+  }
+}
+
+@keyframes brand-star-twinkle {
+  0%,
+  100% {
+    opacity: 0.22;
+    transform: translate3d(0, 0, 0) scale(0.75);
+  }
+  50% {
+    opacity: 1;
+    transform: translate3d(var(--star-dx, 3px), var(--star-dy, -3px), 0) scale(1.25);
+  }
+}
+
+@keyframes brand-meteor {
+  0%,
+  72% {
+    opacity: 0;
+    transform: translate3d(0, 0, 0) rotate(-18deg) scaleX(0.4);
+  }
+  78% {
+    opacity: 0.85;
+    transform: translate3d(-24px, 8px, 0) rotate(-18deg) scaleX(1);
+  }
+  88%,
+  100% {
+    opacity: 0;
+    transform: translate3d(-110px, 36px, 0) rotate(-18deg) scaleX(0.6);
+  }
+}
+
+.brand-header-starry {
+  position: relative;
+  overflow: hidden;
+  background-image: linear-gradient(
+    125deg,
+    #050816 0%,
+    #0b1536 20%,
+    #1b1448 42%,
+    #2b1654 58%,
+    #0e244c 78%,
+    #070c22 100%
+  );
+  background-size: 300% 300%;
+  animation: brand-starry-flow 14s ease-in-out infinite;
+}
+
+.brand-header-starry::before {
+  content: "";
+  position: absolute;
+  inset: -45%;
+  pointer-events: none;
+  background:
+    radial-gradient(
+      38% 68% at 18% 35%,
+      rgba(56, 189, 248, 0.34) 0%,
+      transparent 70%
+    ),
+    radial-gradient(
+      46% 70% at 74% 62%,
+      rgba(139, 92, 246, 0.42) 0%,
+      transparent 72%
+    ),
+    radial-gradient(
+      32% 55% at 52% 24%,
+      rgba(217, 70, 239, 0.25) 0%,
+      transparent 70%
+    );
+  filter: blur(18px);
+  animation: brand-nebula-drift 11s ease-in-out infinite alternate;
+}
+
+.brand-header-starry::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 40%;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(186, 230, 253, 0.14) 50%,
+    transparent 100%
+  );
+  animation: brand-aurora-sheen 8s ease-in-out infinite;
+}
+
+.brand-star-particle {
+  position: absolute;
+  border-radius: 9999px;
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation-name: brand-star-twinkle;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+}
+
+.brand-shooting-star {
+  position: absolute;
+  height: 1.5px;
+  border-radius: 9999px;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    rgba(224, 242, 254, 0.95) 0%,
+    rgba(125, 211, 252, 0.45) 40%,
+    transparent 100%
+  );
+  box-shadow: 0 0 6px rgba(125, 211, 252, 0.65);
+  animation: brand-meteor 7.5s ease-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .brand-header-starry,
+  .brand-header-starry::before,
+  .brand-header-starry::after,
+  .brand-star-particle,
+  .brand-shooting-star {
+    animation: none;
+  }
+
+  .brand-header-starry::after,
+  .brand-shooting-star {
+    opacity: 0;
+  }
+}
+
 @layer base {
   * {
     @apply border-border outline-ring/50;

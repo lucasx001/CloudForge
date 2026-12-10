@@ -26,7 +26,7 @@ export const StatusBanner = React.memo(function StatusBanner({
   return (
     <div
       className={cn(
-        "flex items-center justify-between gap-3 border-b border-border bg-secondary/25 px-4 py-2 text-[13px] text-muted-foreground transition-colors",
+        "flex items-center justify-between gap-3 bg-secondary/25 px-4 py-2 text-[13px] text-muted-foreground transition-colors",
         className
       )}
     >
