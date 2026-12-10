@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ExternalLink,
   FolderGit2,
@@ -42,7 +42,11 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
   hasError = false,
 }: WorkbenchHeaderProps) {
   const storeApi = useWorkbenchStoreApi();
-  const [isDark, setIsDark] = useState(true);
+  const [isDark, setIsDark] = useState(false);
+
+  useEffect(() => {
+    setIsDark(document.documentElement.classList.contains("dark"));
+  }, []);
 
   const {
     threadId,
@@ -55,7 +59,6 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
     sessionInitStatus,
     pendingInterrupt,
     activeSessionStatus,
-    activeModel,
     changedFileCount,
     hasPendingInterrupt,
     diffPanelOpen,
@@ -73,7 +76,6 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
       pendingInterrupt: s.pendingInterrupt,
       activeSessionStatus:
         s.sessions.find((item) => item.id === s.threadId)?.status ?? null,
-      activeModel: s.activeModel,
       changedFileCount: s.changedFiles.length,
       hasPendingInterrupt: s.pendingInterrupt?.kind === "publish_pr",
       diffPanelOpen: s.diffPanelOpen,
@@ -262,13 +264,6 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
       </div>
 
       <div className="flex shrink-0 items-center gap-2">
-        <Badge
-          variant="outline"
-          className="hidden rounded-md border-border bg-transparent px-2.5 py-0.5 font-mono text-xs font-normal text-muted-foreground sm:inline-flex"
-        >
-          {activeModel}
-        </Badge>
-
         {threadId ? (
           <Button
             type="button"

@@ -178,6 +178,7 @@ export interface WorkbenchActions {
   clearActiveSession: () => void;
 
   // Composer actions
+  setActiveModel: (model: string) => void;
   setInputText: (text: string) => void;
   setLocalHint: (hint: string | null) => void;
   markCopied: (key: string, durationMs?: number) => void;

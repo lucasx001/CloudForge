@@ -452,6 +452,7 @@ export function createWorkbenchStore(
 
     // --- Composer actions ---
     setInputText: (inputText) => set({ inputText }),
+    setActiveModel: (activeModel) => set({ activeModel }),
     setLocalHint: (localHint) => set({ localHint }),
 
     markCopied: (key, durationMs = 1800) => {

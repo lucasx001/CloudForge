@@ -16,6 +16,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { preloadTimelineRow } from "@/components/workbench/conversation-timeline";
+import { ModelSelector } from "@/components/workbench/model-selector";
 import { SlashCommandMenu } from "@/components/workbench/slash-command-menu";
 import {
   type SlashCommandOption,
@@ -231,7 +232,7 @@ export const PromptComposer = React.memo(function PromptComposer({
                 tooltip="唤出内置斜杠命令（/plan）"
                 disabled={inputDisabled}
                 onClick={handleTriggerSlash}
-                className="h-8 gap-1 border border-border bg-transparent px-2.5 text-[13px] text-muted-foreground hover:bg-accent hover:text-foreground"
+                className="h-8 gap-1 border border-border bg-transparent px-2.5 text-[13px] text-muted-foreground hover:bg-muted hover:text-foreground"
               >
                 <Slash className="size-3.5" />
                 <span>命令</span>
@@ -277,13 +278,17 @@ export const PromptComposer = React.memo(function PromptComposer({
               ) : null}
             </PromptInputTools>
 
-            <PromptInputSubmit
-              status={status}
-              onStop={onStop}
-              disabled={!running && (!inputText.trim() || inputDisabled)}
-              variant={running ? "outline" : "default"}
-              className="h-9 px-3.5 shadow-none"
-            />
+            <div className="flex shrink-0 items-center gap-1.5">
+              <ModelSelector disabled={running} />
+
+              <PromptInputSubmit
+                status={status}
+                onStop={onStop}
+                disabled={!running && (!inputText.trim() || inputDisabled)}
+                variant={running ? "outline" : "default"}
+                className="h-9 px-3.5 shadow-none"
+              />
+            </div>
           </PromptInputFooter>
         </PromptInput>
       </div>

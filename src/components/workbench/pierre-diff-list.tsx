@@ -86,7 +86,7 @@ export const PierreDiffList = React.memo(function PierreDiffList({
   const [isDark, setIsDark] = useState(() =>
     typeof document !== "undefined"
       ? document.documentElement.classList.contains("dark")
-      : true
+      : false
   );
 
   useEffect(() => {
