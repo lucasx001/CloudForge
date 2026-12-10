@@ -748,7 +748,6 @@ export function useWorkbenchChat() {
 
       // 将离开的会话当前状态再刷一次入 QueryCache（不断流）
       if (store.threadId) {
-        store.closePlanDocPreview(store.threadId);
         const leavingChat = chatPoolRef.current.get(store.threadId)?.chat;
         updateQueryCacheSnapshot(store.threadId, {
           ...(leavingChat ? { messages: [...leavingChat.messages] } : {}),
@@ -896,7 +895,6 @@ export function useWorkbenchChat() {
     const store = storeApi.getState();
     if (!store.threadId) return;
 
-    store.closePlanDocPreview(store.threadId);
     const leavingChat = chatPoolRef.current.get(store.threadId)?.chat;
     updateQueryCacheSnapshot(store.threadId, {
       ...(leavingChat ? { messages: [...leavingChat.messages] } : {}),

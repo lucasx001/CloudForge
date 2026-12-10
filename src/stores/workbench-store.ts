@@ -268,12 +268,25 @@ export function createWorkbenchStore(
       set((state) => {
         const targetId = threadId ?? state.threadId;
         if (!targetId) return state;
-        if (state.diffPanelOpenByThread[targetId] === open) return state;
+        const shouldClosePlan =
+          open && Boolean(state.previewPlanDocByThread[targetId]);
+        if (
+          state.diffPanelOpenByThread[targetId] === open &&
+          !shouldClosePlan
+        ) {
+          return state;
+        }
+        let nextPlanMap = state.previewPlanDocByThread;
+        if (shouldClosePlan) {
+          nextPlanMap = { ...state.previewPlanDocByThread };
+          delete nextPlanMap[targetId];
+        }
         return {
           diffPanelOpenByThread: {
             ...state.diffPanelOpenByThread,
             [targetId]: open,
           },
+          previewPlanDocByThread: nextPlanMap,
         };
       }),
     toggleDiffPanel: (threadId) =>
@@ -281,11 +294,17 @@ export function createWorkbenchStore(
         const targetId = threadId ?? state.threadId;
         if (!targetId) return state;
         const nextOpen = !Boolean(state.diffPanelOpenByThread[targetId]);
+        let nextPlanMap = state.previewPlanDocByThread;
+        if (nextOpen && state.previewPlanDocByThread[targetId]) {
+          nextPlanMap = { ...state.previewPlanDocByThread };
+          delete nextPlanMap[targetId];
+        }
         return {
           diffPanelOpenByThread: {
             ...state.diffPanelOpenByThread,
             [targetId]: nextOpen,
           },
+          previewPlanDocByThread: nextPlanMap,
         };
       }),
     setSidebarOpen: (sidebarOpen) => set({ sidebarOpen }),
@@ -299,7 +318,14 @@ export function createWorkbenchStore(
       set((state) => {
         const targetId = threadId ?? state.threadId;
         if (!targetId) return state;
+        const nextDiffMap = state.diffPanelOpenByThread[targetId]
+          ? {
+              ...state.diffPanelOpenByThread,
+              [targetId]: false,
+            }
+          : state.diffPanelOpenByThread;
         return {
+          diffPanelOpenByThread: nextDiffMap,
           previewPlanDocByThread: {
             ...state.previewPlanDocByThread,
             [targetId]: doc,
@@ -645,17 +671,22 @@ export function createWorkbenchStore(
     applyDiff: (changedFiles, diffText) =>
       set((state) => {
         const hasDiff = changedFiles.length > 0 || Boolean(diffText.trim());
+        if (!state.threadId) {
+          return { changedFiles, diffText };
+        }
+        let nextPlanMap = state.previewPlanDocByThread;
+        if (hasDiff && state.previewPlanDocByThread[state.threadId]) {
+          nextPlanMap = { ...state.previewPlanDocByThread };
+          delete nextPlanMap[state.threadId];
+        }
         return {
           changedFiles,
           diffText,
-          ...(state.threadId
-            ? {
-                diffPanelOpenByThread: {
-                  ...state.diffPanelOpenByThread,
-                  [state.threadId]: hasDiff,
-                },
-              }
-            : {}),
+          diffPanelOpenByThread: {
+            ...state.diffPanelOpenByThread,
+            [state.threadId]: hasDiff,
+          },
+          previewPlanDocByThread: nextPlanMap,
         };
       }),
 
@@ -705,33 +736,41 @@ export function createWorkbenchStore(
         return;
       }
 
-      set((state) => ({
-        sessions: patchActiveSessionStatus(state),
-        activeRunId: null,
-        hadInterruptInTurn: true,
-        pendingInterrupt: payload,
-        changedFiles: payload.changedFiles ?? [],
-        diffText: payload.diff ?? "",
-        ...(state.threadId
-          ? {
-              diffPanelOpenByThread: {
-                ...state.diffPanelOpenByThread,
-                [state.threadId]: true,
-              },
-            }
-          : {}),
-        ...(payload.existingPrNumber
-          ? {
-              activePrNumber: payload.existingPrNumber,
-              activePrUrl: payload.existingPrUrl ?? state.activePrUrl,
-              activePrState: "open",
-              prTitle: `chore: update PR #${payload.existingPrNumber}`,
-            }
-          : {}),
-        phaseBanner: payload.existingPrNumber
-          ? `云端改动已就绪：请在右侧审阅 Diff，可推送更新到 PR #${payload.existingPrNumber} 或继续修改`
-          : "云端改动已就绪：请在右侧审阅 Diff，可创建 PR、继续修改或暂不推送",
-      }));
+      set((state) => {
+        let nextPlanMap = state.previewPlanDocByThread;
+        if (state.threadId && state.previewPlanDocByThread[state.threadId]) {
+          nextPlanMap = { ...state.previewPlanDocByThread };
+          delete nextPlanMap[state.threadId];
+        }
+        return {
+          sessions: patchActiveSessionStatus(state),
+          activeRunId: null,
+          hadInterruptInTurn: true,
+          pendingInterrupt: payload,
+          changedFiles: payload.changedFiles ?? [],
+          diffText: payload.diff ?? "",
+          ...(state.threadId
+            ? {
+                diffPanelOpenByThread: {
+                  ...state.diffPanelOpenByThread,
+                  [state.threadId]: true,
+                },
+                previewPlanDocByThread: nextPlanMap,
+              }
+            : {}),
+          ...(payload.existingPrNumber
+            ? {
+                activePrNumber: payload.existingPrNumber,
+                activePrUrl: payload.existingPrUrl ?? state.activePrUrl,
+                activePrState: "open",
+                prTitle: `chore: update PR #${payload.existingPrNumber}`,
+              }
+            : {}),
+          phaseBanner: payload.existingPrNumber
+            ? `云端改动已就绪：请在右侧审阅 Diff，可推送更新到 PR #${payload.existingPrNumber} 或继续修改`
+            : "云端改动已就绪：请在右侧审阅 Diff，可创建 PR、继续修改或暂不推送",
+        };
+      });
     },
 
     finishTurn: ({ isAbort, isError }) => {

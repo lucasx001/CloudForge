@@ -5,7 +5,7 @@ import { AlertTriangle, ArrowLeft, MessageSquareOff, RotateCcw } from "lucide-re
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef } from "react";
 import { useShallow } from "zustand/react/shallow";
 import ConversationLoading from "@/app/(workbench)/conversations/[threadId]/loading";
 import { Button } from "@/components/ui/button";
@@ -38,7 +38,17 @@ const PlanDocPreviewSheet = dynamic(
     import("@/components/workbench/plan-doc-preview-sheet").then(
       (m) => m.PlanDocPreviewSheet
     ),
-  { ssr: false }
+  {
+    ssr: false,
+    loading: () => (
+      <section className="flex min-h-0 w-full flex-1 flex-col bg-sidebar/50 dark:bg-sidebar/25 lg:w-[var(--diff-panel-width,560px)] lg:flex-none lg:shrink-0">
+        <div className="flex flex-1 flex-col gap-3 p-4">
+          <div className="h-5 w-44 animate-pulse rounded bg-secondary/60" />
+          <div className="h-32 w-full animate-pulse rounded-lg bg-secondary/40" />
+        </div>
+      </section>
+    ),
+  }
 );
 
 /**
@@ -100,15 +110,7 @@ export function ConversationRouteView() {
     }))
   );
 
-  // 一旦该会话首次打开过规划预览抽屉，就保持 Sheet 挂载直到切走会话，让 Radix 完整走完关闭动画与 body 解锁
-  const [mountedSheetThreadId, setMountedSheetThreadId] = useState<
-    string | null
-  >(null);
-  useEffect(() => {
-    if (hasPreviewPlanDoc && threadId) {
-      setMountedSheetThreadId(threadId);
-    }
-  }, [hasPreviewPlanDoc, threadId]);
+  const rightPanelOpen = diffPanelOpen || hasPreviewPlanDoc;
 
   const applyDiffPanelWidth = useCallback((rawWidth: number) => {
     const containerWidth = splitContainerRef.current?.clientWidth ?? 1200;
@@ -312,7 +314,7 @@ export function ConversationRouteView() {
         messages={displayMessages}
         running={running}
         error={chatError}
-        diffPanelOpen={diffPanelOpen}
+        diffPanelOpen={rightPanelOpen}
         overridePendingInterrupt={overridePendingInterrupt}
         overrideSessionContext={overrideSessionContext}
         onQuickSubmit={onQuickSubmit}
@@ -322,9 +324,6 @@ export function ConversationRouteView() {
       />
     );
   }
-
-  const showPlanSheet =
-    hasPreviewPlanDoc || mountedSheetThreadId === threadId;
 
   return (
     <div
@@ -336,16 +335,20 @@ export function ConversationRouteView() {
         <PromptComposer
           status={status}
           running={running}
-          diffPanelOpen={diffPanelOpen}
+          diffPanelOpen={rightPanelOpen}
           onSubmit={onSubmit}
           onStop={onStop}
         />
       </section>
 
-      {diffPanelOpen ? (
+      {rightPanelOpen ? (
         <ResizeHandle
           direction="left"
-          label="拖拽调整右侧 Diff 面板宽度"
+          label={
+            hasPreviewPlanDoc
+              ? "拖拽调整右侧规划文档面板宽度"
+              : "拖拽调整右侧 Diff 面板宽度"
+          }
           getCurrentWidth={getDiffPanelWidth}
           onResize={handleDiffResize}
           onResizeEnd={handleDiffResizeEnd}
@@ -353,24 +356,24 @@ export function ConversationRouteView() {
         />
       ) : null}
 
-      <ReviewDiffPanel
-        key={threadId}
-        threadId={threadId}
-        running={running}
-        fallbackChangedFiles={data?.changedFiles}
-        fallbackDiffText={data?.diff}
-        fallbackPendingInterrupt={data?.pendingInterrupt}
-        onResume={onResumePublish}
-      />
-
-      {showPlanSheet ? (
+      {hasPreviewPlanDoc ? (
         <PlanDocPreviewSheet
           key={`plan-sheet-${threadId}`}
           threadId={threadId}
           running={running}
           onResumePlanReview={onResumePlanReview}
         />
-      ) : null}
+      ) : (
+        <ReviewDiffPanel
+          key={threadId}
+          threadId={threadId}
+          running={running}
+          fallbackChangedFiles={data?.changedFiles}
+          fallbackDiffText={data?.diff}
+          fallbackPendingInterrupt={data?.pendingInterrupt}
+          onResume={onResumePublish}
+        />
+      )}
     </div>
   );
 }
