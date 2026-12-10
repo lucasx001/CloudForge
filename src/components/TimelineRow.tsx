@@ -111,7 +111,7 @@ export const TimelineRow = React.memo(function TimelineRow({
             /{slashCommand}
           </Badge>
         ) : null}
-        <MessageContent className="rounded-lg text-[15px] leading-relaxed whitespace-pre-wrap break-words group-[.is-user]:bg-primary group-[.is-user]:px-4 group-[.is-user]:py-2.5 group-[.is-user]:text-primary-foreground">
+        <MessageContent className="rounded-lg text-[15px] leading-relaxed whitespace-pre-wrap break-words selection:bg-sky-500/50 selection:text-white dark:selection:bg-sky-500/35 dark:selection:text-primary-foreground group-[.is-user]:bg-primary group-[.is-user]:px-4 group-[.is-user]:py-2.5 group-[.is-user]:text-primary-foreground">
           {text}
         </MessageContent>
       </Message>
@@ -370,7 +370,7 @@ export const TimelineRow = React.memo(function TimelineRow({
                 doc={part.data}
                 copied={copiedKey === docCopyKey}
                 onCopy={() => void handleCopyText(part.data.content, docCopyKey)}
-                onPreview={openPlanDocPreview}
+                onPreview={(doc) => openPlanDocPreview(doc)}
               />
             );
           }

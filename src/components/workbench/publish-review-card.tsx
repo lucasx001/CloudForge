@@ -102,7 +102,7 @@ export const PublishReviewCard = React.memo(function PublishReviewCard({
           size="sm"
           disabled={running}
           onClick={() => onAction("finish")}
-          className="h-9 border-border bg-background text-[13px] font-medium text-foreground shadow-none hover:bg-accent"
+          className="h-9 border-border bg-background text-[13px] font-medium text-foreground shadow-none hover:bg-accent hover:text-accent-foreground"
         >
           暂不推送（保留沙箱）
         </Button>

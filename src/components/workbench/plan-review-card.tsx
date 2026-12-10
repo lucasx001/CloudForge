@@ -86,7 +86,7 @@ export const PlanReviewCard = React.memo(function PlanReviewCard({
           variant="outline"
           size="sm"
           onClick={handlePreview}
-          className="h-9 gap-1.5 border-border bg-background text-[13px] font-medium text-foreground shadow-none hover:bg-accent"
+          className="h-9 gap-1.5 border-border bg-background text-[13px] font-medium text-foreground shadow-none hover:bg-accent hover:text-accent-foreground"
         >
           <PanelRightOpen className="size-4" />
           预览 {interrupt.filename}
@@ -98,7 +98,7 @@ export const PlanReviewCard = React.memo(function PlanReviewCard({
           size="sm"
           disabled={running}
           onClick={() => onAction("cancel_plan")}
-          className="h-9 gap-1.5 border-border bg-background text-[13px] font-medium text-foreground shadow-none hover:bg-accent"
+          className="h-9 gap-1.5 border-border bg-background text-[13px] font-medium text-foreground shadow-none hover:bg-accent hover:text-accent-foreground"
         >
           <Check className="size-4" />
           仅保留文档，暂不实施

@@ -397,8 +397,11 @@ export function useWorkbenchChat() {
           if (part.type === "data-diff") {
             const nextFiles = part.data.changedFiles ?? [];
             const nextDiff = part.data.diff ?? "";
+            const hasDiff = nextFiles.length > 0 || Boolean(nextDiff.trim());
             if (isCurrent) {
               store.applyDiff(nextFiles, nextDiff);
+            } else if (hasDiff) {
+              store.setDiffPanelOpen(true, threadId);
             }
             updateQueryCacheSnapshot(threadId, {
               changedFiles: nextFiles,
@@ -421,6 +424,9 @@ export function useWorkbenchChat() {
             if (isCurrent) {
               store.applyInterrupt(payload);
             } else {
+              if (payload.kind === "publish_pr") {
+                store.setDiffPanelOpen(true, threadId);
+              }
               store.patchLocalSession(threadId, {
                 status: nextStatus,
                 activeRunId: null,
@@ -455,8 +461,8 @@ export function useWorkbenchChat() {
           }
 
           if (part.type === "data-plan-doc") {
-            if (isCurrent && store.previewPlanDoc) {
-              store.openPlanDocPreview(part.data);
+            if (store.previewPlanDocByThread[threadId]) {
+              store.openPlanDocPreview(part.data, threadId);
             }
             return;
           }
@@ -475,6 +481,8 @@ export function useWorkbenchChat() {
                 prNumber: part.data.prNumber,
                 prState: "open",
               });
+            } else {
+              store.setDiffPanelOpen(false, threadId);
             }
             store.patchLocalSession(threadId, sessionPatch);
             updateQueryCacheSnapshot(threadId, {
@@ -740,6 +748,7 @@ export function useWorkbenchChat() {
 
       // 将离开的会话当前状态再刷一次入 QueryCache（不断流）
       if (store.threadId) {
+        store.closePlanDocPreview(store.threadId);
         const leavingChat = chatPoolRef.current.get(store.threadId)?.chat;
         updateQueryCacheSnapshot(store.threadId, {
           ...(leavingChat ? { messages: [...leavingChat.messages] } : {}),
@@ -887,6 +896,7 @@ export function useWorkbenchChat() {
     const store = storeApi.getState();
     if (!store.threadId) return;
 
+    store.closePlanDocPreview(store.threadId);
     const leavingChat = chatPoolRef.current.get(store.threadId)?.chat;
     updateQueryCacheSnapshot(store.threadId, {
       ...(leavingChat ? { messages: [...leavingChat.messages] } : {}),

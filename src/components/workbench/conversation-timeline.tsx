@@ -48,6 +48,7 @@ export interface ConversationTimelineProps {
   messages: CloudForgeUIMessage[];
   running: boolean;
   error: Error | undefined;
+  diffPanelOpen?: boolean;
   /** SSR 首屏水合前用于直接渲染服务端传入的待处理中断卡片 */
   overridePendingInterrupt?: AgentInterruptPayload | null;
   /** SSR 首屏水合前用于直接渲染空会话上下文（避免短暂闪回首页欢迎态） */
@@ -80,6 +81,7 @@ export const ConversationTimeline = React.memo(function ConversationTimeline({
   messages,
   running,
   error,
+  diffPanelOpen = false,
   overridePendingInterrupt,
   overrideSessionContext,
   onQuickSubmit,
@@ -102,7 +104,6 @@ export const ConversationTimeline = React.memo(function ConversationTimeline({
     sessionInitStatus,
     sessionInitMessage,
     loadingSessionDetail,
-    diffPanelOpen,
     pendingInterrupt,
   } = useWorkbenchStore(
     useShallow((s) => ({
@@ -119,7 +120,6 @@ export const ConversationTimeline = React.memo(function ConversationTimeline({
       sessionInitStatus: s.sessionInitStatus,
       sessionInitMessage: s.sessionInitMessage,
       loadingSessionDetail: s.loadingSessionDetail,
-      diffPanelOpen: s.diffPanelOpen,
       pendingInterrupt: s.pendingInterrupt,
     }))
   );
@@ -155,13 +155,6 @@ export const ConversationTimeline = React.memo(function ConversationTimeline({
     [onQuickSubmit]
   );
 
-  const handlePreviewPlanDoc = useCallback(
-    (doc: PlanDocCardData) => {
-      storeApi.getState().openPlanDocPreview(doc);
-    },
-    [storeApi]
-  );
-
   const effectiveThreadId = overrideSessionContext?.threadId ?? activeThreadId;
   const effectiveRepoFullName =
     overrideSessionContext?.repoFullName ?? activeRepoFullName;
@@ -175,6 +168,15 @@ export const ConversationTimeline = React.memo(function ConversationTimeline({
     overridePendingInterrupt !== undefined
       ? overridePendingInterrupt
       : pendingInterrupt;
+
+  const handlePreviewPlanDoc = useCallback(
+    (doc: PlanDocCardData) => {
+      storeApi
+        .getState()
+        .openPlanDocPreview(doc, effectiveThreadId ?? undefined);
+    },
+    [effectiveThreadId, storeApi]
+  );
 
   return (
     <Conversation className="min-h-0 flex-1">

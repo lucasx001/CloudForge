@@ -54,10 +54,10 @@ export const defaultWorkbenchState: WorkbenchState = {
   loadingSessionDetail: false,
   deletingSessionIds: {},
   newSessionDialogOpen: false,
-  diffPanelOpen: false,
+  diffPanelOpenByThread: {},
   sidebarOpen: false,
   desktopSidebarCollapsed: false,
-  previewPlanDoc: null,
+  previewPlanDocByThread: {},
 
   // 3. Composer & Active Session Config
   activeRepoFullName: null,
@@ -215,8 +215,8 @@ export function createWorkbenchStore(
         changedFiles: [],
         diffText: "",
         pendingInterrupt: null,
-        diffPanelOpen: false,
-        previewPlanDoc: null,
+        diffPanelOpenByThread: {},
+        previewPlanDocByThread: {},
         phaseBanner: INITIAL_BANNER,
       });
       await get().loadAuthState();
@@ -264,7 +264,30 @@ export function createWorkbenchStore(
         activePrNumber: prNumber,
         activePrState: prState,
       }),
-    setDiffPanelOpen: (diffPanelOpen) => set({ diffPanelOpen }),
+    setDiffPanelOpen: (open, threadId) =>
+      set((state) => {
+        const targetId = threadId ?? state.threadId;
+        if (!targetId) return state;
+        if (state.diffPanelOpenByThread[targetId] === open) return state;
+        return {
+          diffPanelOpenByThread: {
+            ...state.diffPanelOpenByThread,
+            [targetId]: open,
+          },
+        };
+      }),
+    toggleDiffPanel: (threadId) =>
+      set((state) => {
+        const targetId = threadId ?? state.threadId;
+        if (!targetId) return state;
+        const nextOpen = !Boolean(state.diffPanelOpenByThread[targetId]);
+        return {
+          diffPanelOpenByThread: {
+            ...state.diffPanelOpenByThread,
+            [targetId]: nextOpen,
+          },
+        };
+      }),
     setSidebarOpen: (sidebarOpen) => set({ sidebarOpen }),
     setDesktopSidebarCollapsed: (desktopSidebarCollapsed) =>
       set({ desktopSidebarCollapsed }),
@@ -272,8 +295,25 @@ export function createWorkbenchStore(
       set((state) => ({
         desktopSidebarCollapsed: !state.desktopSidebarCollapsed,
       })),
-    openPlanDocPreview: (previewPlanDoc) => set({ previewPlanDoc }),
-    closePlanDocPreview: () => set({ previewPlanDoc: null }),
+    openPlanDocPreview: (doc, threadId) =>
+      set((state) => {
+        const targetId = threadId ?? state.threadId;
+        if (!targetId) return state;
+        return {
+          previewPlanDocByThread: {
+            ...state.previewPlanDocByThread,
+            [targetId]: doc,
+          },
+        };
+      }),
+    closePlanDocPreview: (threadId) =>
+      set((state) => {
+        const targetId = threadId ?? state.threadId;
+        if (!targetId || !state.previewPlanDocByThread[targetId]) return state;
+        const next = { ...state.previewPlanDocByThread };
+        delete next[targetId];
+        return { previewPlanDocByThread: next };
+      }),
     setLoadingSessionDetail: (loadingSessionDetail) =>
       set({ loadingSessionDetail }),
     setDeletingSession: (id, deleting) =>
@@ -304,9 +344,17 @@ export function createWorkbenchStore(
       })),
 
     removeLocalSession: (id) =>
-      set((state) => ({
-        sessions: state.sessions.filter((s) => s.id !== id),
-      })),
+      set((state) => {
+        const nextDiffMap = { ...state.diffPanelOpenByThread };
+        delete nextDiffMap[id];
+        const nextPlanMap = { ...state.previewPlanDocByThread };
+        delete nextPlanMap[id];
+        return {
+          sessions: state.sessions.filter((s) => s.id !== id),
+          diffPanelOpenByThread: nextDiffMap,
+          previewPlanDocByThread: nextPlanMap,
+        };
+      }),
 
     activateNewSession: (session, message) =>
       set((state) => {
@@ -335,8 +383,10 @@ export function createWorkbenchStore(
           changedFiles: [],
           diffText: "",
           pendingInterrupt: null,
-          diffPanelOpen: false,
-          previewPlanDoc: null,
+          diffPanelOpenByThread: {
+            ...state.diffPanelOpenByThread,
+            [session.id]: false,
+          },
           localHint: null,
           inputText: "",
           prTitle: "",
@@ -391,36 +441,49 @@ export function createWorkbenchStore(
                         ? `E2B 沙箱已就绪（${session.repoFullName} · ${sandboxMeta.workBranch}）`
                         : `已切换至会话 ${session.repoFullName}`;
 
-      set({
-        threadId: session.id,
-        activeRunId: session.activeRunId ?? null,
-        activeRepoFullName: session.repoFullName,
-        activeBaseBranch: session.baseBranch,
-        authMode: "github_app",
-        sandboxMeta: isPrMerged || isPrClosed ? null : sandboxMeta,
-        activePrUrl: session.prUrl ?? null,
-        activePrNumber: session.prNumber ?? null,
-        activePrState: prState,
-        closedPrDialogOpen: isPrClosed,
-        reopeningPr: false,
-        sessionInitStatus: initStatus,
-        sessionInitMessage: banner,
-        phaseBanner: banner,
-        activeTurnMode: null,
-        hadInterruptInTurn: Boolean(pendingInterrupt) && !isPrMerged && !isPrClosed,
-        changedFiles,
-        diffText,
-        pendingInterrupt: isPrMerged || isPrClosed ? null : pendingInterrupt,
-        diffPanelOpen: hasDiff,
-        previewPlanDoc: null,
-        localHint: null,
-        prTitle: isPublishInterrupt
-          ? session.prNumber
-            ? `chore: update PR #${session.prNumber}`
-            : `[CloudForge] ${(session.taskPrompt || "Update").slice(0, 60)}`
-          : "",
-        reviseFeedback: "",
-        sidebarOpen: false,
+      set((state) => {
+        const existingDiffOpen = state.diffPanelOpenByThread[session.id];
+        const nextDiffPanelOpen =
+          existingDiffOpen !== undefined ? existingDiffOpen : hasDiff;
+        const nextDiffMap =
+          existingDiffOpen === nextDiffPanelOpen
+            ? state.diffPanelOpenByThread
+            : {
+                ...state.diffPanelOpenByThread,
+                [session.id]: nextDiffPanelOpen,
+              };
+
+        return {
+          threadId: session.id,
+          activeRunId: session.activeRunId ?? null,
+          activeRepoFullName: session.repoFullName,
+          activeBaseBranch: session.baseBranch,
+          authMode: "github_app",
+          sandboxMeta: isPrMerged || isPrClosed ? null : sandboxMeta,
+          activePrUrl: session.prUrl ?? null,
+          activePrNumber: session.prNumber ?? null,
+          activePrState: prState,
+          closedPrDialogOpen: isPrClosed,
+          reopeningPr: false,
+          sessionInitStatus: initStatus,
+          sessionInitMessage: banner,
+          phaseBanner: banner,
+          activeTurnMode: null,
+          hadInterruptInTurn:
+            Boolean(pendingInterrupt) && !isPrMerged && !isPrClosed,
+          changedFiles,
+          diffText,
+          pendingInterrupt: isPrMerged || isPrClosed ? null : pendingInterrupt,
+          diffPanelOpenByThread: nextDiffMap,
+          localHint: null,
+          prTitle: isPublishInterrupt
+            ? session.prNumber
+              ? `chore: update PR #${session.prNumber}`
+              : `[CloudForge] ${(session.taskPrompt || "Update").slice(0, 60)}`
+            : "",
+          reviseFeedback: "",
+          sidebarOpen: false,
+        };
       });
     },
 
@@ -455,8 +518,6 @@ export function createWorkbenchStore(
         changedFiles: [],
         diffText: "",
         pendingInterrupt: null,
-        diffPanelOpen: false,
-        previewPlanDoc: null,
         localHint: null,
         inputText: "",
         prTitle: "",
@@ -582,11 +643,20 @@ export function createWorkbenchStore(
     setActiveTurnMode: (activeTurnMode) => set({ activeTurnMode }),
 
     applyDiff: (changedFiles, diffText) =>
-      set({
-        changedFiles,
-        diffText,
-        diffPanelOpen:
-          changedFiles.length > 0 || Boolean(diffText.trim()),
+      set((state) => {
+        const hasDiff = changedFiles.length > 0 || Boolean(diffText.trim());
+        return {
+          changedFiles,
+          diffText,
+          ...(state.threadId
+            ? {
+                diffPanelOpenByThread: {
+                  ...state.diffPanelOpenByThread,
+                  [state.threadId]: hasDiff,
+                },
+              }
+            : {}),
+        };
       }),
 
     applyInterrupt: (payload) => {
@@ -642,7 +712,14 @@ export function createWorkbenchStore(
         pendingInterrupt: payload,
         changedFiles: payload.changedFiles ?? [],
         diffText: payload.diff ?? "",
-        diffPanelOpen: true,
+        ...(state.threadId
+          ? {
+              diffPanelOpenByThread: {
+                ...state.diffPanelOpenByThread,
+                [state.threadId]: true,
+              },
+            }
+          : {}),
         ...(payload.existingPrNumber
           ? {
               activePrNumber: payload.existingPrNumber,
@@ -677,17 +754,24 @@ export function createWorkbenchStore(
 
       if (lastRequestType === "resume" && lastResumeAction === "approve_pr") {
         const prNum = get().activePrNumber;
-        set({
+        set((state) => ({
           activeTurnMode: null,
           activeRunId: null,
           pendingInterrupt: null,
           changedFiles: [],
           diffText: "",
-          diffPanelOpen: false,
+          ...(state.threadId
+            ? {
+                diffPanelOpenByThread: {
+                  ...state.diffPanelOpenByThread,
+                  [state.threadId]: false,
+                },
+              }
+            : {}),
           phaseBanner: prNum
             ? `PR #${prNum} 已同步到 GitHub，云端沙箱继续保留，可随时在当前会话继续修改该 PR`
             : "PR 已同步到 GitHub，云端沙箱继续保留，可随时在当前会话继续修改该 PR",
-        });
+        }));
         return;
       }
 

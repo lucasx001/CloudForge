@@ -7,44 +7,56 @@ import { DiffViewer } from "@/components/DiffViewer";
 import { Button } from "@/components/ui/button";
 import { PublishReviewCard } from "@/components/workbench/publish-review-card";
 import type { PublishResumeAction } from "@/hooks/use-workbench-chat";
+import type { ChangedFileEntry } from "@/lib/sandbox/types";
+import type { AgentInterruptPayload } from "@/lib/unified-agent/graph";
 import {
   useWorkbenchStore,
   useWorkbenchStoreApi,
 } from "@/stores/workbench-store-provider";
 
 export interface ReviewDiffPanelProps {
+  threadId: string;
   running: boolean;
+  fallbackChangedFiles?: ChangedFileEntry[];
+  fallbackDiffText?: string;
+  fallbackPendingInterrupt?: AgentInterruptPayload | null;
   onResume: (action: PublishResumeAction) => void;
 }
 
 export const ReviewDiffPanel = React.memo(function ReviewDiffPanel({
+  threadId,
   running,
+  fallbackChangedFiles,
+  fallbackDiffText,
+  fallbackPendingInterrupt,
   onResume,
 }: ReviewDiffPanelProps) {
   const storeApi = useWorkbenchStoreApi();
   const {
     diffPanelOpen,
-    pendingInterrupt,
+    isCurrentThread,
+    storePendingInterrupt,
     authMode,
-    changedFiles,
-    diffText,
+    storeChangedFiles,
+    storeDiffText,
     prTitle,
     reviseFeedback,
   } = useWorkbenchStore(
     useShallow((s) => ({
-      diffPanelOpen: s.diffPanelOpen,
-      pendingInterrupt: s.pendingInterrupt,
+      diffPanelOpen: Boolean(s.diffPanelOpenByThread[threadId]),
+      isCurrentThread: s.threadId === threadId,
+      storePendingInterrupt: s.pendingInterrupt,
       authMode: s.authMode,
-      changedFiles: s.changedFiles,
-      diffText: s.diffText,
+      storeChangedFiles: s.changedFiles,
+      storeDiffText: s.diffText,
       prTitle: s.prTitle,
       reviseFeedback: s.reviseFeedback,
     }))
   );
 
   const handleClose = useCallback(() => {
-    storeApi.getState().setDiffPanelOpen(false);
-  }, [storeApi]);
+    storeApi.getState().setDiffPanelOpen(false, threadId);
+  }, [storeApi, threadId]);
 
   const handlePrTitleChange = useCallback(
     (value: string) => {
@@ -61,6 +73,14 @@ export const ReviewDiffPanel = React.memo(function ReviewDiffPanel({
   );
 
   if (!diffPanelOpen) return null;
+
+  const changedFiles = isCurrentThread
+    ? storeChangedFiles
+    : (fallbackChangedFiles ?? []);
+  const diffText = isCurrentThread ? storeDiffText : (fallbackDiffText ?? "");
+  const pendingInterrupt = isCurrentThread
+    ? storePendingInterrupt
+    : (fallbackPendingInterrupt ?? null);
 
   const publishInterrupt =
     pendingInterrupt?.kind === "publish_pr" ? pendingInterrupt : null;
@@ -103,7 +123,11 @@ export const ReviewDiffPanel = React.memo(function ReviewDiffPanel({
           />
         ) : null}
 
-        <DiffViewer changedFiles={changedFiles} diff={diffText} />
+        <DiffViewer
+          key={threadId}
+          changedFiles={changedFiles}
+          diff={diffText}
+        />
       </div>
     </section>
   );

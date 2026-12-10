@@ -2,14 +2,18 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, ArrowLeft, MessageSquareOff, RotateCcw } from "lucide-react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import React, { useEffect, useMemo } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import ConversationLoading from "@/app/(workbench)/conversations/[threadId]/loading";
 import { Button } from "@/components/ui/button";
 import { ConversationTimeline } from "@/components/workbench/conversation-timeline";
 import { HomeRouteView } from "@/components/workbench/home-route-view";
+import { PromptComposer } from "@/components/workbench/prompt-composer";
+import { ResizeHandle } from "@/components/workbench/resize-handle";
+import { ReviewDiffPanel } from "@/components/workbench/review-diff-panel";
 import { useWorkbenchChatContext } from "@/components/workbench/workbench-chat-context";
 import {
   ConversationFetchError,
@@ -20,12 +24,29 @@ import {
 import { useWorkbenchStore } from "@/stores/workbench-store-provider";
 
 const CONVERSATION_STALE_TIME_MS = 30_000;
+const DEFAULT_DIFF_PANEL_WIDTH = 560;
+const MIN_DIFF_PANEL_WIDTH = 340;
+const MIN_CONVERSATION_WIDTH = 320;
+const DIFF_WIDTH_STORAGE_KEY = "cloudforge.diffPanelWidth";
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(Math.max(Math.round(value), min), Math.max(min, max));
+}
+
+const PlanDocPreviewSheet = dynamic(
+  () =>
+    import("@/components/workbench/plan-doc-preview-sheet").then(
+      (m) => m.PlanDocPreviewSheet
+    ),
+  { ssr: false }
+);
 
 /**
  * `/conversations/[threadId]` 客户端会话视图：
  * - 与多会话 `Chat` 实例池协同：后台正在流式输出的会话切回即 0ms 呈现最新逐字进度，无需重连或重放；
- * - 已稳定会话借助 TanStack Query（`staleTime: 30_000` + `refetchOnMount: true`）实现 0ms 切回且避免悬停预取后重复发请求；
- * - 脏会话或超期会话先 0ms 展示缓存再静默 SWR 刷新。
+ * - 每个会话内嵌独立的 `<ReviewDiffPanel key={threadId}>` 与 `<PlanDocPreviewSheet key={threadId}>`，
+ *   开关状态与 Diff 视图按 `threadId` 完全隔离，跨会话互不干扰；
+ * - 已稳定会话借助 TanStack Query（`staleTime: 30_000` + `refetchOnMount: true`）实现 0ms 切回。
  */
 export function ConversationRouteView() {
   const params = useParams<{ threadId?: string }>();
@@ -37,8 +58,12 @@ export function ConversationRouteView() {
     [params?.threadId]
   );
 
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const diffPanelWidthRef = useRef(DEFAULT_DIFF_PANEL_WIDTH);
+
   const {
     messages,
+    status,
     running,
     error: chatError,
     isInitializingSession,
@@ -46,21 +71,103 @@ export function ConversationRouteView() {
     shouldBypassServerCache,
     waitForPendingDispatch,
     syncConversationSnapshot,
+    onSubmit,
+    onStop,
     onQuickSubmit,
     onDeleteSession,
+    onResumePublish,
     onResumeClarification,
     onResumePlanReview,
   } = useWorkbenchChatContext();
 
-  const { authLoaded, hasUser, activeThreadId, sidebarSession } =
-    useWorkbenchStore(
-      useShallow((s) => ({
-        authLoaded: s.authLoaded,
-        hasUser: Boolean(s.authState?.user),
-        activeThreadId: s.threadId,
-        sidebarSession: s.sessions.find((item) => item.id === threadId) ?? null,
-      }))
+  const {
+    authLoaded,
+    hasUser,
+    activeThreadId,
+    sidebarSession,
+    diffPanelOpen,
+    hasPreviewPlanDoc,
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      authLoaded: s.authLoaded,
+      hasUser: Boolean(s.authState?.user),
+      activeThreadId: s.threadId,
+      sidebarSession: s.sessions.find((item) => item.id === threadId) ?? null,
+      diffPanelOpen: Boolean(threadId && s.diffPanelOpenByThread[threadId]),
+      hasPreviewPlanDoc: Boolean(
+        threadId && s.previewPlanDocByThread[threadId]
+      ),
+    }))
+  );
+
+  // 一旦该会话首次打开过规划预览抽屉，就保持 Sheet 挂载直到切走会话，让 Radix 完整走完关闭动画与 body 解锁
+  const [mountedSheetThreadId, setMountedSheetThreadId] = useState<
+    string | null
+  >(null);
+  useEffect(() => {
+    if (hasPreviewPlanDoc && threadId) {
+      setMountedSheetThreadId(threadId);
+    }
+  }, [hasPreviewPlanDoc, threadId]);
+
+  const applyDiffPanelWidth = useCallback((rawWidth: number) => {
+    const containerWidth = splitContainerRef.current?.clientWidth ?? 1200;
+    const maxAllowed = Math.max(
+      MIN_DIFF_PANEL_WIDTH,
+      Math.min(
+        containerWidth - MIN_CONVERSATION_WIDTH,
+        Math.floor(containerWidth * 0.72)
+      )
     );
+    const clamped = clamp(rawWidth, MIN_DIFF_PANEL_WIDTH, maxAllowed);
+    diffPanelWidthRef.current = clamped;
+    splitContainerRef.current?.style.setProperty(
+      "--diff-panel-width",
+      `${clamped}px`
+    );
+    return clamped;
+  }, []);
+
+  useEffect(() => {
+    try {
+      const savedDiffWidth = Number.parseInt(
+        window.localStorage.getItem(DIFF_WIDTH_STORAGE_KEY) ?? "",
+        10
+      );
+      if (Number.isFinite(savedDiffWidth)) {
+        applyDiffPanelWidth(savedDiffWidth);
+      }
+    } catch {
+      // 忽略隐私模式 localStorage 异常
+    }
+  }, [applyDiffPanelWidth]);
+
+  const getDiffPanelWidth = useCallback(() => diffPanelWidthRef.current, []);
+  const handleDiffResize = useCallback(
+    (nextWidth: number) => {
+      applyDiffPanelWidth(nextWidth);
+    },
+    [applyDiffPanelWidth]
+  );
+  const handleDiffResizeEnd = useCallback(
+    (finalWidth: number) => {
+      const clamped = applyDiffPanelWidth(finalWidth);
+      try {
+        window.localStorage.setItem(DIFF_WIDTH_STORAGE_KEY, String(clamped));
+      } catch {
+        // ignore
+      }
+    },
+    [applyDiffPanelWidth]
+  );
+  const handleDiffWidthReset = useCallback(() => {
+    const clamped = applyDiffPanelWidth(DEFAULT_DIFF_PANEL_WIDTH);
+    try {
+      window.localStorage.setItem(DIFF_WIDTH_STORAGE_KEY, String(clamped));
+    } catch {
+      // ignore
+    }
+  }, [applyDiffPanelWidth]);
 
   const isLocallyInitializing = threadId
     ? isInitializingSession(threadId)
@@ -120,34 +227,32 @@ export function ConversationRouteView() {
     return <HomeRouteView />;
   }
 
+  let timelineSlot: React.ReactNode;
+
   if (!data && !isStreamingThisThread && queryError) {
     const isNotFoundOrForbidden =
       queryError instanceof ConversationFetchError &&
       (queryError.status === 404 || queryError.status === 403);
 
-    if (isNotFoundOrForbidden) {
-      return (
-        <div className="flex min-h-0 flex-1 flex-col items-center justify-center px-4 py-16 text-center">
-          <div className="flex size-12 items-center justify-center rounded-xl bg-secondary/70 text-muted-foreground">
-            <MessageSquareOff className="size-5" />
-          </div>
-          <h2 className="mt-4 text-base font-semibold tracking-tight text-foreground">
-            未找到该会话或无权访问
-          </h2>
-          <p className="mt-1.5 max-w-sm text-sm leading-relaxed text-muted-foreground">
-            该会话可能已被删除，或不属于当前登录的 GitHub 账号。
-          </p>
-          <Button asChild variant="outline" size="sm" className="mt-5 gap-1.5">
-            <Link href="/">
-              <ArrowLeft className="size-3.5" />
-              返回工作区首页
-            </Link>
-          </Button>
+    timelineSlot = isNotFoundOrForbidden ? (
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center px-4 py-16 text-center">
+        <div className="flex size-12 items-center justify-center rounded-xl bg-secondary/70 text-muted-foreground">
+          <MessageSquareOff className="size-5" />
         </div>
-      );
-    }
-
-    return (
+        <h2 className="mt-4 text-base font-semibold tracking-tight text-foreground">
+          未找到该会话或无权访问
+        </h2>
+        <p className="mt-1.5 max-w-sm text-sm leading-relaxed text-muted-foreground">
+          该会话可能已被删除，或不属于当前登录的 GitHub 账号。
+        </p>
+        <Button asChild variant="outline" size="sm" className="mt-5 gap-1.5">
+          <Link href="/">
+            <ArrowLeft className="size-3.5" />
+            返回工作区首页
+          </Link>
+        </Button>
+      </div>
+    ) : (
       <div className="flex min-h-0 flex-1 flex-col items-center justify-center px-4 py-16 text-center">
         <div className="flex size-12 items-center justify-center rounded-xl bg-destructive/10 text-destructive">
           <AlertTriangle className="size-5" />
@@ -172,45 +277,100 @@ export function ConversationRouteView() {
         </Button>
       </div>
     );
+  } else if (
+    !data &&
+    !isStreamingThisThread &&
+    isLoading &&
+    !isLocallyInitializing
+  ) {
+    // 正在流式运行的会话直接走活 Chat 实例渲染，不显示骨架屏；仅首次冷加载展示骨架屏
+    timelineSlot = <ConversationLoading />;
+  } else {
+    // `useChat({ chat: activeChat })` 已按 routeThreadId 同步绑定对应 Chat 实例，
+    // 优先展示活 Chat 实例的实时 messages，未填充时兜底展示 QueryCache 的 messages
+    const displayMessages =
+      messages.length > 0 || isStreamingThisThread
+        ? messages
+        : (data?.messages ?? []);
+
+    const isHydratedForRoute = activeThreadId === threadId;
+    const overridePendingInterrupt = isHydratedForRoute
+      ? undefined
+      : (data?.pendingInterrupt ?? null);
+    const overrideSessionContext =
+      !isHydratedForRoute && data
+        ? {
+            threadId: data.session.id,
+            repoFullName: data.session.repoFullName,
+            sandboxMeta: data.sandboxMeta,
+            status: data.session.status,
+          }
+        : undefined;
+
+    timelineSlot = (
+      <ConversationTimeline
+        messages={displayMessages}
+        running={running}
+        error={chatError}
+        diffPanelOpen={diffPanelOpen}
+        overridePendingInterrupt={overridePendingInterrupt}
+        overrideSessionContext={overrideSessionContext}
+        onQuickSubmit={onQuickSubmit}
+        onDeleteSession={onDeleteSession}
+        onResumeClarification={onResumeClarification}
+        onResumePlanReview={onResumePlanReview}
+      />
+    );
   }
 
-  // 正在流式运行的会话直接走活 Chat 实例渲染，不显示骨架屏；仅首次冷加载展示骨架屏
-  if (!data && !isStreamingThisThread && isLoading && !isLocallyInitializing) {
-    return <ConversationLoading />;
-  }
-
-  // `useChat({ chat: activeChat })` 已按 routeThreadId 同步绑定对应 Chat 实例，
-  // 优先展示活 Chat 实例的实时 messages，未填充时兜底展示 QueryCache 的 messages
-  const displayMessages =
-    messages.length > 0 || isStreamingThisThread
-      ? messages
-      : (data?.messages ?? []);
-
-  const isHydratedForRoute = activeThreadId === threadId;
-  const overridePendingInterrupt = isHydratedForRoute
-    ? undefined
-    : (data?.pendingInterrupt ?? null);
-  const overrideSessionContext =
-    !isHydratedForRoute && data
-      ? {
-          threadId: data.session.id,
-          repoFullName: data.session.repoFullName,
-          sandboxMeta: data.sandboxMeta,
-          status: data.session.status,
-        }
-      : undefined;
+  const showPlanSheet =
+    hasPreviewPlanDoc || mountedSheetThreadId === threadId;
 
   return (
-    <ConversationTimeline
-      messages={displayMessages}
-      running={running}
-      error={chatError}
-      overridePendingInterrupt={overridePendingInterrupt}
-      overrideSessionContext={overrideSessionContext}
-      onQuickSubmit={onQuickSubmit}
-      onDeleteSession={onDeleteSession}
-      onResumeClarification={onResumeClarification}
-      onResumePlanReview={onResumePlanReview}
-    />
+    <div
+      ref={splitContainerRef}
+      className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row"
+    >
+      <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        {timelineSlot}
+        <PromptComposer
+          status={status}
+          running={running}
+          diffPanelOpen={diffPanelOpen}
+          onSubmit={onSubmit}
+          onStop={onStop}
+        />
+      </section>
+
+      {diffPanelOpen ? (
+        <ResizeHandle
+          direction="left"
+          label="拖拽调整右侧 Diff 面板宽度"
+          getCurrentWidth={getDiffPanelWidth}
+          onResize={handleDiffResize}
+          onResizeEnd={handleDiffResizeEnd}
+          onReset={handleDiffWidthReset}
+        />
+      ) : null}
+
+      <ReviewDiffPanel
+        key={threadId}
+        threadId={threadId}
+        running={running}
+        fallbackChangedFiles={data?.changedFiles}
+        fallbackDiffText={data?.diff}
+        fallbackPendingInterrupt={data?.pendingInterrupt}
+        onResume={onResumePublish}
+      />
+
+      {showPlanSheet ? (
+        <PlanDocPreviewSheet
+          key={`plan-sheet-${threadId}`}
+          threadId={threadId}
+          running={running}
+          onResumePlanReview={onResumePlanReview}
+        />
+      ) : null}
+    </div>
   );
 }

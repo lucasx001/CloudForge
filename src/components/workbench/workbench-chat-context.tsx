@@ -1,13 +1,18 @@
 "use client";
 
+import type { ChatStatus } from "ai";
 import React, { createContext, useContext } from "react";
-import type { PlanReviewResumeAction } from "@/hooks/use-workbench-chat";
+import type {
+  PlanReviewResumeAction,
+  PublishResumeAction,
+} from "@/hooks/use-workbench-chat";
 import type { CloudForgeUIMessage } from "@/lib/chat/types";
 import type { SessionDetailSnapshot } from "@/lib/server/session-cache";
 import type { ClarificationAnswerItem } from "@/lib/unified-agent/graph";
 
 export interface WorkbenchChatContextValue {
   messages: CloudForgeUIMessage[];
+  status: ChatStatus;
   running: boolean;
   error: Error | undefined;
   isInitializingSession: (threadId: string) => boolean;
@@ -19,8 +24,11 @@ export interface WorkbenchChatContextValue {
     options?: { isFreshServerData?: boolean }
   ) => void;
   activateHomeRoute: () => void;
+  onSubmit: (rawText?: string) => void;
+  onStop: () => void;
   onQuickSubmit: (prompt: string) => void;
   onDeleteSession: (sessionId: string) => void;
+  onResumePublish: (action: PublishResumeAction) => void;
   onResumeClarification: (
     answers: ClarificationAnswerItem[],
     note?: string

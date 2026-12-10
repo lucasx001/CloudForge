@@ -34,6 +34,7 @@ import {
 export interface PromptComposerProps {
   status: ChatStatus;
   running: boolean;
+  diffPanelOpen?: boolean;
   onSubmit: (rawText?: string) => void;
   onStop: () => void;
 }
@@ -41,6 +42,7 @@ export interface PromptComposerProps {
 export const PromptComposer = React.memo(function PromptComposer({
   status,
   running,
+  diffPanelOpen = false,
   onSubmit,
   onStop,
 }: PromptComposerProps) {
@@ -60,7 +62,6 @@ export const PromptComposer = React.memo(function PromptComposer({
     isInitError,
     activePrState,
     activePrNumber,
-    diffPanelOpen,
   } = useWorkbenchStore(
     useShallow((s) => ({
       inputText: s.inputText,
@@ -72,7 +73,6 @@ export const PromptComposer = React.memo(function PromptComposer({
       isInitError: s.sessionInitStatus === "error",
       activePrState: s.activePrState,
       activePrNumber: s.activePrNumber,
-      diffPanelOpen: s.diffPanelOpen,
     }))
   );
 

@@ -32,6 +32,7 @@ import {
 } from "@/stores/workbench-store-provider";
 
 export interface PlanDocPreviewSheetProps {
+  threadId: string;
   running: boolean;
   onResumePlanReview: (
     action: PlanReviewResumeAction,
@@ -40,14 +41,15 @@ export interface PlanDocPreviewSheetProps {
 }
 
 export const PlanDocPreviewSheet = React.memo(function PlanDocPreviewSheet({
+  threadId,
   running,
   onResumePlanReview,
 }: PlanDocPreviewSheetProps) {
   const storeApi = useWorkbenchStoreApi();
   const { previewPlanDoc, pendingInterrupt, copiedKey } = useWorkbenchStore(
     useShallow((s) => ({
-      previewPlanDoc: s.previewPlanDoc,
-      pendingInterrupt: s.pendingInterrupt,
+      previewPlanDoc: s.previewPlanDocByThread[threadId] ?? null,
+      pendingInterrupt: s.threadId === threadId ? s.pendingInterrupt : null,
       copiedKey: s.copiedKey,
     }))
   );
@@ -55,7 +57,7 @@ export const PlanDocPreviewSheet = React.memo(function PlanDocPreviewSheet({
   const [viewMode, setViewMode] = useState<"preview" | "source">("preview");
   const [feedback, setFeedback] = useState("");
 
-  const copyKey = "plan-doc-sheet";
+  const copyKey = `plan-doc-sheet-${threadId}`;
   const copied = copiedKey === copyKey;
   const isOpen = Boolean(previewPlanDoc);
   const canReviewInSheet = pendingInterrupt?.kind === "plan_review";
@@ -63,14 +65,15 @@ export const PlanDocPreviewSheet = React.memo(function PlanDocPreviewSheet({
   const handleOpenChange = useCallback(
     (open: boolean) => {
       if (!open) {
-        storeApi.getState().closePlanDocPreview();
+        storeApi.getState().closePlanDocPreview(threadId);
       }
     },
-    [storeApi]
+    [storeApi, threadId]
   );
 
   const handleCopy = useCallback(async () => {
-    const content = storeApi.getState().previewPlanDoc?.content;
+    const content =
+      storeApi.getState().previewPlanDocByThread[threadId]?.content;
     if (!content) return;
     try {
       await navigator.clipboard.writeText(content);
@@ -78,10 +81,10 @@ export const PlanDocPreviewSheet = React.memo(function PlanDocPreviewSheet({
     } catch {
       // 忽略剪贴板权限异常
     }
-  }, [storeApi]);
+  }, [copyKey, storeApi, threadId]);
 
   const handleDownload = useCallback(() => {
-    const doc = storeApi.getState().previewPlanDoc;
+    const doc = storeApi.getState().previewPlanDocByThread[threadId];
     if (!doc) return;
     const blob = new Blob([doc.content], {
       type: "text/markdown;charset=utf-8",
@@ -94,27 +97,27 @@ export const PlanDocPreviewSheet = React.memo(function PlanDocPreviewSheet({
     link.click();
     link.remove();
     URL.revokeObjectURL(url);
-  }, [storeApi]);
+  }, [storeApi, threadId]);
 
   const handleApprove = useCallback(() => {
     if (running) return;
-    storeApi.getState().closePlanDocPreview();
+    storeApi.getState().closePlanDocPreview(threadId);
     onResumePlanReview("approve_plan");
-  }, [onResumePlanReview, running, storeApi]);
+  }, [onResumePlanReview, running, storeApi, threadId]);
 
   const handleCancel = useCallback(() => {
     if (running) return;
-    storeApi.getState().closePlanDocPreview();
+    storeApi.getState().closePlanDocPreview(threadId);
     onResumePlanReview("cancel_plan");
-  }, [onResumePlanReview, running, storeApi]);
+  }, [onResumePlanReview, running, storeApi, threadId]);
 
   const handleRevise = useCallback(() => {
     const trimmed = feedback.trim();
     if (!trimmed || running) return;
     setFeedback("");
-    storeApi.getState().closePlanDocPreview();
+    storeApi.getState().closePlanDocPreview(threadId);
     onResumePlanReview("revise_plan", trimmed);
-  }, [feedback, onResumePlanReview, running, storeApi]);
+  }, [feedback, onResumePlanReview, running, storeApi, threadId]);
 
   return (
     <Sheet open={isOpen} onOpenChange={handleOpenChange}>
@@ -237,7 +240,7 @@ export const PlanDocPreviewSheet = React.memo(function PlanDocPreviewSheet({
                     size="sm"
                     disabled={running}
                     onClick={handleCancel}
-                    className="h-8 gap-1.5 border-border bg-background text-xs font-medium text-foreground shadow-none hover:bg-accent"
+                    className="h-8 gap-1.5 border-border bg-background text-xs font-medium text-foreground shadow-none hover:bg-accent hover:text-accent-foreground"
                   >
                     <Check className="size-3.5" />
                     仅保留文档，暂不实施

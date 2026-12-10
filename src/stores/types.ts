@@ -93,10 +93,10 @@ export interface WorkbenchState {
   loadingSessionDetail: boolean;
   deletingSessionIds: Record<string, boolean>;
   newSessionDialogOpen: boolean;
-  diffPanelOpen: boolean;
+  diffPanelOpenByThread: Record<string, boolean>;
   sidebarOpen: boolean;
   desktopSidebarCollapsed: boolean;
-  previewPlanDoc: PlanDocCardData | null;
+  previewPlanDocByThread: Record<string, PlanDocCardData | null>;
 
   // 3. Composer & Active Session Config
   activeRepoFullName: string | null;
@@ -153,12 +153,13 @@ export interface WorkbenchActions {
     prNumber: number | null;
     prState: GitHubPullRequestState | null;
   }) => void;
-  setDiffPanelOpen: (open: boolean) => void;
+  setDiffPanelOpen: (open: boolean, threadId?: string) => void;
+  toggleDiffPanel: (threadId?: string) => void;
   setSidebarOpen: (open: boolean) => void;
   setDesktopSidebarCollapsed: (collapsed: boolean) => void;
   toggleDesktopSidebar: () => void;
-  openPlanDocPreview: (doc: PlanDocCardData) => void;
-  closePlanDocPreview: () => void;
+  openPlanDocPreview: (doc: PlanDocCardData, threadId?: string) => void;
+  closePlanDocPreview: (threadId?: string) => void;
   setLoadingSessionDetail: (loading: boolean) => void;
   setDeletingSession: (id: string, deleting: boolean) => void;
 

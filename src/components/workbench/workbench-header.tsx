@@ -64,9 +64,9 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
     sessionInitStatus,
     pendingInterrupt,
     sessions,
-    changedFileCount,
-    hasPendingInterrupt,
-    diffPanelOpen,
+    storeChangedFileCount,
+    storeHasPendingInterrupt,
+    diffPanelOpenByThread,
     desktopSidebarCollapsed,
   } = useWorkbenchStore(
     useShallow((s) => ({
@@ -80,15 +80,23 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
       sessionInitStatus: s.sessionInitStatus,
       pendingInterrupt: s.pendingInterrupt,
       sessions: s.sessions,
-      changedFileCount: s.changedFiles.length,
-      hasPendingInterrupt: s.pendingInterrupt?.kind === "publish_pr",
-      diffPanelOpen: s.diffPanelOpen,
+      storeChangedFileCount: s.changedFiles.length,
+      storeHasPendingInterrupt: s.pendingInterrupt?.kind === "publish_pr",
+      diffPanelOpenByThread: s.diffPanelOpenByThread,
       desktopSidebarCollapsed: s.desktopSidebarCollapsed,
     }))
   );
 
-  // SSR 首屏直达 `/conversations/[threadId]` 时，先从服务端注入的 sessions 列表兜底读取标题与状态，避免先闪「工作区」
-  const effectiveThreadId = storeThreadId ?? routeThreadId;
+  // 优先以当前路由的 `routeThreadId` 为准，避免切换会话首帧误读上一个会话的状态或 diff 面板开关
+  const effectiveThreadId = routeThreadId ?? storeThreadId;
+  const isStoreSynced = Boolean(
+    effectiveThreadId && storeThreadId === effectiveThreadId
+  );
+  const diffPanelOpen = Boolean(
+    effectiveThreadId && diffPanelOpenByThread[effectiveThreadId]
+  );
+  const changedFileCount = isStoreSynced ? storeChangedFileCount : 0;
+  const hasPendingInterrupt = isStoreSynced && storeHasPendingInterrupt;
   const routeFallbackSession = useMemo(
     () =>
       effectiveThreadId && storeThreadId !== effectiveThreadId
@@ -181,9 +189,9 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
   }, [storeApi]);
 
   const handleToggleDiffPanel = useCallback(() => {
-    const store = storeApi.getState();
-    store.setDiffPanelOpen(!store.diffPanelOpen);
-  }, [storeApi]);
+    if (!effectiveThreadId) return;
+    storeApi.getState().toggleDiffPanel(effectiveThreadId);
+  }, [effectiveThreadId, storeApi]);
 
   const handleToggleTheme = useCallback(() => {
     const root = document.documentElement;
@@ -303,7 +311,7 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
       </div>
 
       <div className="flex shrink-0 items-center gap-2">
-        {threadId ? (
+        {routeThreadId ? (
           <Button
             type="button"
             variant={diffPanelOpen ? "secondary" : "outline"}
