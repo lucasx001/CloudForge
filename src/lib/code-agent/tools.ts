@@ -335,13 +335,6 @@ export function createSubmitPlanTool() {
   );
 }
 
-export function createSandboxTools(session: SandboxSession) {
-  return [
-    ...createReadOnlySandboxTools(session),
-    ...createWriteSandboxTools(session),
-  ];
-}
-
 export function createAgentTools(
   session: SandboxSession,
   mode: "agent" | "plan"

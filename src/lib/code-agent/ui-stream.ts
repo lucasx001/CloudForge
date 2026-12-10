@@ -1,6 +1,6 @@
 import { AIMessageChunk } from "@langchain/core/messages";
 import type { Command } from "@langchain/langgraph";
-import { createUIMessageStream, createUIMessageStreamResponse } from "ai";
+import { createUIMessageStream } from "ai";
 import {
   type CloudForgeUIMessage,
   type CloudForgeUIMessageChunk,
@@ -56,11 +56,6 @@ export interface CreateUnifiedAgentUiStreamParams {
   onFatalError?: (err: Error) => void;
 }
 
-export interface StreamUnifiedAgentParams
-  extends Omit<CreateUnifiedAgentUiStreamParams, "signal"> {
-  req: Request;
-}
-
 export function createUnifiedAgentUiStream({
   signal,
   runId,
@@ -89,7 +84,6 @@ export function createUnifiedAgentUiStream({
     },
     async execute({ writer }) {
       let interrupted = false;
-      let cleanedUpSandbox = false;
       let createdPr = false;
       let turnMode: AgentTurnMode | undefined;
       let usage: UsageInfo | undefined;
@@ -274,9 +268,6 @@ export function createUnifiedAgentUiStream({
 
             if (customEvent.type === "status") {
               const safeMessage = redactSecrets(customEvent.message, secrets);
-              if (customEvent.phase === "cleaning_up") {
-                cleanedUpSandbox = true;
-              }
               if (TRANSIENT_STATUS_PHASES.has(customEvent.phase)) {
                 writer.write({
                   type: "data-status",
@@ -494,34 +485,22 @@ export function createUnifiedAgentUiStream({
         closeActiveSegments();
 
         if (!interrupted) {
-          if (cleanedUpSandbox) {
-            await updateAgentTaskStatus({
-              id: threadId,
-              status: createdPr ? "pr_open" : "completed",
-              sandboxId: null,
-            });
-            await clearAgentTaskActiveRun({
-              id: threadId,
-              expectedRunId: runId,
-            });
-          } else {
-            let finalStatus = createdPr ? "pr_open" : "ready";
-            if (!createdPr) {
-              const existing = await getAgentTaskById(threadId).catch(() => null);
-              if (
-                existing?.pr_number &&
-                existing.status !== "pr_merged" &&
-                existing.status !== "pr_closed"
-              ) {
-                finalStatus = "pr_open";
-              }
+          let finalStatus = createdPr ? "pr_open" : "ready";
+          if (!createdPr) {
+            const existing = await getAgentTaskById(threadId).catch(() => null);
+            if (
+              existing?.pr_number &&
+              existing.status !== "pr_merged" &&
+              existing.status !== "pr_closed"
+            ) {
+              finalStatus = "pr_open";
             }
-            await clearAgentTaskActiveRun({
-              id: threadId,
-              expectedRunId: runId,
-              status: finalStatus,
-            });
           }
+          await clearAgentTaskActiveRun({
+            id: threadId,
+            expectedRunId: runId,
+            status: finalStatus,
+          });
         }
 
         writer.write({
@@ -557,24 +536,6 @@ export function createUnifiedAgentUiStream({
         onFatalError?.(safeError);
         throw safeError;
       }
-    },
-  });
-}
-
-export function createUnifiedAgentUiStreamResponse({
-  req,
-  ...rest
-}: StreamUnifiedAgentParams): Response {
-  const stream = createUnifiedAgentUiStream({
-    ...rest,
-    signal: req.signal,
-  });
-
-  return createUIMessageStreamResponse({
-    stream,
-    headers: {
-      "Cache-Control": "no-cache, no-transform",
-      "X-Accel-Buffering": "no",
     },
   });
 }

@@ -170,15 +170,6 @@ class E2BSandboxSession implements SandboxSession {
     this.lastKeepAliveAt = Date.now();
   }
 
-  async isAlive(): Promise<boolean> {
-    if (this.killed) return false;
-    try {
-      return await this.sandbox.isRunning({ requestTimeoutMs: 8_000 });
-    } catch {
-      return false;
-    }
-  }
-
   async kill(): Promise<void> {
     if (this.killed) return;
     this.killed = true;

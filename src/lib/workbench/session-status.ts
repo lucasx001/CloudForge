@@ -302,12 +302,7 @@ export function resolveSessionListStatusMeta(
   if (session.status === "failed") {
     return buildStatusMeta("failed", session.prNumber);
   }
-  if (
-    (session.status === "pr_open" ||
-      session.status === "pr_created" ||
-      session.prState === "open") &&
-    session.prNumber
-  ) {
+  if ((session.status === "pr_open" || session.prState === "open") && session.prNumber) {
     return buildStatusMeta("pr_open", session.prNumber);
   }
   if (session.sandboxId) {
@@ -372,9 +367,7 @@ export function resolveActiveSessionStatusMeta(params: {
     return buildStatusMeta("failed", activePrNumber);
   }
   if (
-    (activePrState === "open" ||
-      activeSessionStatus === "pr_open" ||
-      activeSessionStatus === "pr_created") &&
+    (activePrState === "open" || activeSessionStatus === "pr_open") &&
     activePrNumber
   ) {
     return buildStatusMeta("pr_open", activePrNumber);

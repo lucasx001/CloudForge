@@ -182,9 +182,6 @@ export type AgentResumePayload =
   | PlanReviewResumePayload
   | PublishResumePayload;
 
-/**
- * 兼容旧版未带 `kind` 字段的检查点中断载荷（历史检查点全部为 publish_pr）
- */
 export function normalizeInterruptPayload(
   raw: unknown
 ): AgentInterruptPayload | null {
@@ -199,20 +196,6 @@ export function normalizeInterruptPayload(
   }
   if (record.kind === "publish_pr") {
     return record as unknown as PublishInterruptPayload;
-  }
-  if (typeof record.repoFullName === "string" && "diff" in record) {
-    return {
-      kind: "publish_pr",
-      repoFullName: record.repoFullName,
-      baseBranch: typeof record.baseBranch === "string" ? record.baseBranch : "main",
-      workBranch: typeof record.workBranch === "string" ? record.workBranch : "",
-      changedFiles: Array.isArray(record.changedFiles)
-        ? (record.changedFiles as ChangedFileEntry[])
-        : [],
-      diff: typeof record.diff === "string" ? record.diff : "",
-      summary: typeof record.summary === "string" ? record.summary : "",
-      hasGithubToken: Boolean(record.hasGithubToken),
-    };
   }
   return null;
 }
@@ -258,8 +241,7 @@ export type UnifiedAgentCustomEvent =
         | "awaiting_clarification"
         | "awaiting_plan_review"
         | "awaiting_approval"
-        | "publishing"
-        | "cleaning_up";
+        | "publishing";
       message: string;
     }
   | {

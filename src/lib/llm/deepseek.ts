@@ -171,9 +171,6 @@ class DeepSeekChatCompletions extends ChatOpenAICompletions {
   }
 }
 
-export const DEFAULT_CHAT_SYSTEM_PROMPT =
-  "你是一个由 DeepSeek 与 LangGraph 驱动的智能编程与技术助手（类 Codex）。请用清晰、准确、简洁的中文 Markdown 回答用户问题。如果上下文中已有仓库信息、计划或代码改动记录，请自然衔接上下文作答。";
-
 export function resolveDeepSeekModel(model?: string): string {
   return (
     model?.trim() ||

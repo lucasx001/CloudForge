@@ -13,13 +13,9 @@ import {
 import { mintRepoScopedTokenForUser } from "@/lib/github-app/client";
 import { getDeepSeekApiKey, resolveDeepSeekModel } from "@/lib/llm/deepseek";
 import { getE2BApiKey } from "@/lib/sandbox/e2b-provider";
-import {
-  destroySandboxSession,
-  getSandboxProvider,
-} from "@/lib/sandbox/registry";
+import { getSandboxProvider } from "@/lib/sandbox/registry";
 import {
   assertTriggerConfigured,
-  cancelTriggerRunSafe,
   countHydratedMessagesForThread,
   inspectTriggerRun,
   triggerAgentTurnRun,
@@ -242,30 +238,4 @@ export async function POST(req: Request) {
       { status: 502 }
     );
   }
-}
-
-export async function DELETE(req: Request) {
-  const auth = await getAuthenticatedUser();
-  if (!auth) {
-    return NextResponse.json({ error: "请先使用 GitHub 登录" }, { status: 401 });
-  }
-
-  const url = new URL(req.url);
-  const threadId = url.searchParams.get("threadId")?.trim();
-
-  if (!threadId) {
-    return NextResponse.json({ error: "缺少 threadId" }, { status: 400 });
-  }
-
-  const task = await getAgentTaskById(threadId);
-  if (task && task.user_id && task.user_id !== auth.user.id) {
-    return NextResponse.json({ error: "无权操作该会话" }, { status: 403 });
-  }
-
-  if (task?.active_run_id) {
-    await cancelTriggerRunSafe(task.active_run_id);
-  }
-  await destroySandboxSession(threadId, task?.sandbox_id);
-  await clearAgentTaskActiveRun({ id: threadId, status: "stopped" });
-  return NextResponse.json({ ok: true, threadId });
 }

@@ -29,7 +29,6 @@
     "@streamdown/math": "^1.0.4",
     "@streamdown/mermaid": "^1.0.4",
     "@trigger.dev/core": "4.9.3",
-    "@trigger.dev/react-hooks": "4.9.3",
     "@trigger.dev/sdk": "4.9.3",
     "ai": "^7.1.1",
     "class-variance-authority": "^0.7.1",

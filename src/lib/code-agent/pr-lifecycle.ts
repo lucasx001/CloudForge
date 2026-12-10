@@ -201,9 +201,9 @@ export async function syncSessionPrState(params: {
       };
     }
 
-    // PR 在 GitHub 上处于 open 状态：若 DB 之前记为 pr_closed 或旧版 pr_created，同步回 pr_open
+    // PR 在 GitHub 上处于 open 状态：若 DB 之前记为 pr_closed，同步回 pr_open
     let nextStatus = task.status;
-    if (task.status === "pr_closed" || task.status === "pr_created") {
+    if (task.status === "pr_closed") {
       nextStatus = "pr_open";
       await updateAgentTaskStatus({
         id: task.id,

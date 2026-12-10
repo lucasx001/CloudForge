@@ -33,7 +33,6 @@ export interface SandboxSession {
   getChangedFiles(): Promise<ChangedFileEntry[]>;
   getGitDiff(): Promise<string>;
   keepAlive(timeoutMs?: number, opts?: { force?: boolean }): Promise<void>;
-  isAlive(): Promise<boolean>;
   kill(): Promise<void>;
 }
 
