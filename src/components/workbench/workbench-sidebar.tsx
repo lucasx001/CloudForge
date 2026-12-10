@@ -8,8 +8,8 @@ import {
   Loader2,
   LogOut,
   PanelLeftClose,
-  Plus,
   Settings,
+  SquarePen,
   Trash2,
   X,
 } from "lucide-react";
@@ -262,21 +262,22 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
         </Button>
       </div>
 
-      {/* New Session Button */}
-      <div className="p-3">
+      {/* New Session Action */}
+      <div className="px-2 pt-2.5 pb-1">
         <Button
           type="button"
+          variant="ghost"
           onClick={handleOpenNewSession}
-          className="h-10 w-full justify-start gap-2 rounded-md text-sm font-medium shadow-none"
+          className="group h-9 w-full justify-start gap-2.5 rounded-lg px-3 text-sm font-medium text-foreground/85 shadow-none transition-colors hover:bg-secondary/80 hover:text-foreground"
         >
-          <Plus className="size-4" />
-          新建会话
+          <SquarePen className="size-4 text-muted-foreground transition-colors group-hover:text-foreground" />
+          <span>新建会话</span>
         </Button>
       </div>
 
       {/* Session List */}
       <div className="flex min-h-0 flex-1 flex-col">
-        <div className="flex items-center justify-between px-4 pb-2 text-xs font-medium tracking-wide text-muted-foreground">
+        <div className="flex items-center justify-between px-4 pt-2.5 pb-2 text-xs font-medium tracking-wide text-muted-foreground">
           <span>会话 ({sessions.length})</span>
           {loadingSessions ? (
             <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
