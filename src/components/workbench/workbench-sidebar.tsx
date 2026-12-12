@@ -191,14 +191,14 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
   const hasUser = Boolean(authState?.user);
 
   const sidebarContent = (
-    <aside className="flex h-full w-[296px] shrink-0 flex-col bg-sidebar/80 shadow-2xl dark:bg-sidebar/35 lg:w-[var(--sidebar-width,296px)] lg:shadow-none">
-      {/* Brand Header */}
-      <div className="brand-header-starry flex h-14 shrink-0 items-center justify-between px-4">
+    <aside className="relative flex h-full w-[296px] shrink-0 flex-col bg-sidebar/80 shadow-2xl dark:bg-sidebar/35 lg:w-[var(--sidebar-width,296px)] lg:shadow-none">
+      {/* Starry Banner Backdrop — extends slightly below the header and fades seamlessly into the sidebar background */}
+      <div
+        aria-hidden="true"
+        className="brand-header-starry pointer-events-none absolute inset-x-0 top-0 z-0 h-[88px]"
+      >
         {/* Starfield particles & subtle shooting star */}
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-0 overflow-hidden"
-        >
+        <div className="pointer-events-none absolute inset-x-0 top-0 h-16 overflow-hidden">
           {BRAND_STAR_PARTICLES.map((star, idx) => (
             <span
               key={idx}
@@ -234,7 +234,10 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
             }}
           />
         </div>
+      </div>
 
+      {/* Brand Header */}
+      <div className="relative z-10 flex h-14 shrink-0 items-center justify-between px-4">
         <Link
           href="/"
           onClick={handleCloseSidebar}
@@ -282,7 +285,7 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
       </div>
 
       {/* New Session Action */}
-      <div className="px-2 pt-2.5 pb-1">
+      <div className="relative z-10 px-2 pt-3.5 pb-1">
         <Button
           type="button"
           variant="ghost"
