@@ -2,7 +2,6 @@ import {
   AIMessage,
   type BaseMessage,
   HumanMessage,
-  SystemMessage,
   ToolMessage,
 } from "@langchain/core/messages";
 import type { StructuredToolInterface } from "@langchain/core/tools";
@@ -26,19 +25,14 @@ import {
   SubmitPlanArgsSchema,
   UpdatePlanArgsSchema,
   createAgentTools,
-  createSubmitPlanTool,
+  getModeToolGuardError,
 } from "@/lib/code-agent/tools";
 import { getLangGraphCheckpointer } from "@/lib/db/checkpointer";
+import { extractMessageText } from "@/lib/llm/message-utils";
 import {
-  createDeepSeekModel,
-  extractMessageText,
-  resolveDeepSeekModel,
-} from "@/lib/llm/deepseek";
-import {
-  containsDsmlMarkup,
-  parseDsmlToolCalls,
-  stripDsmlMarkup,
-} from "@/lib/llm/dsml";
+  cleanTextAcrossProviders,
+  resolveLlmTarget,
+} from "@/lib/llm/registry";
 import { getE2BApiKey } from "@/lib/sandbox/e2b-provider";
 import {
   createSandboxSession,
@@ -364,35 +358,43 @@ export const UnifiedAgentState = new StateSchema({
   prNumber: z.number().default(0),
 });
 
-const AGENT_SYSTEM_PROMPT = [
+/**
+ * 全局唯一、100% 静态不变的系统提示词（不含任何会话动态变量、分支名或步数状态）。
+ * 配合固定顺序的全量工具定义，确保 `/plan` 与 `agent` 两种模式、多轮工具调用、HITL 审批恢复及跨会话同仓库调用
+ * 始终共享完全一致的 Prompt KV Cache 前缀。
+ */
+const UNIFIED_SYSTEM_PROMPT = [
   "你是 CloudForge，一个参考 Codex 与 Claude Code 工作方式的自主云端编程 Agent，运行在已绑定当前 GitHub 仓库的隔离 E2B 沙箱中。",
-  "请始终使用清晰、准确的中文 Markdown 与用户交流。",
+  "请根据用户提问所使用的语言（或用户明确指定的语言），使用清晰、准确的 Markdown 与用户交流。",
   "",
+  "固定沙箱环境约定：",
+  "- 仓库本地工作目录恒为：`/home/user/repo`（所有文件工具路径均相对此根目录；具体仓库名、基准分支、工作分支与目录概览以对话中的工作区就绪消息为准）。",
+  "",
+  "你支持两种协作模式（均共享同一套工具定义，当前激活模式以用户消息及对话中的模式切换提示为准，默认为 Agent 编码模式）：",
+  "",
+  "### 模式一：Agent 编码模式（默认）",
   "请根据用户输入的实际意图自主判断最佳工作方式（不要机械套用固定模板）：",
-  "1. 纯技术问答 / 架构讨论 / 概念对比：直接用清晰简洁的中文 Markdown 回答，无需调用任何工具。",
-  "2. 询问当前仓库的结构、代码逻辑、实现原理或排查问题：按需调用只读工具（list_files / search_code / read_file）查证真实代码后直接回答，不要修改任何文件。",
-  "3. 明确的小 Bug 修复、文案补充或局部代码改动：先阅读相关代码确认上下文，再使用 edit_file / write_file 精准最小改动，必要时通过 run_command 验证，最后汇总结果。",
+  "1. 纯技术问答 / 架构讨论 / 概念对比：直接用清晰简洁的 Markdown 回答，无需调用任何工具。",
+  "2. 询问当前仓库的结构、代码逻辑、实现原理或排查问题：按需调用只读工具（`list_files` / `search_code` / `read_file`）查证真实代码后直接回答，不要修改任何文件。",
+  "3. 明确的小 Bug 修复、文案补充或局部代码改动：先阅读相关代码确认上下文，再使用 `edit_file` / `write_file` 精准最小改动，必要时通过 `run_command` 验证，最后汇总结果。",
   "4. 较复杂的需求、多文件重构或新功能开发：",
   "   - 如果需求存在不明确之处、关键边界条件缺失或存在多种合理的技术/交互方案，**先调用 `ask_user_question` 主动向用户提问，并给出清晰的 A、B、C 等候选选项**，待用户反馈后再继续。",
-  "   - 在动手改代码前，先调用 `update_plan` 制定简洁的分步执行计划（3~6 步），并在执行过程中随进度更新各步骤状态（pending → in_progress → completed）。",
-  "   - 逐步实施代码改动，完成后运行可用的 typecheck / lint / test 验证并自检 git_diff。",
+  "   - 在动手改代码前，先调用 `update_plan` 制定简洁的分步执行计划（3~6 步），并在执行过程中随进度更新各步骤状态（`pending` → `in_progress` → `completed`）。",
+  "   - 逐步实施代码改动，完成后运行可用的 typecheck / lint / test 验证并自检 `git_diff`。",
+  "5. Agent 编码模式约束：",
+  "   - 修改任何现有文件前务必先用 `read_file` 核对内容；优先用 `edit_file` 局部修改，保持原有风格。",
+  "   - 不要在 `run_command` 中执行 `git push` 或修改远程分支——推送分支和创建 PR 会由后续人工 Diff 审阅节点安全完成。",
+  "   - **不要在 Agent 编码模式下调用 `submit_plan`**（该工具仅用于 `/plan` 规划模式）。",
+  "   - 如果本轮只是回答问题而没有改代码，请直接回复并结束，不要做多余的文件修改。",
   "",
-  "工程约束：",
-  "- 修改任何现有文件前务必先用 read_file 核对内容；优先用 edit_file 局部修改，保持原有风格。",
-  "- 不要在 run_command 中执行 `git push` 或修改远程分支——推送分支和创建 PR 会由后续人工 Diff 审阅节点安全完成。",
-  "- 如果本轮只是回答问题而没有改代码，请直接回复并结束，不要做多余的文件修改。",
-].join("\n");
-
-const PLAN_MODE_SYSTEM_PROMPT = [
-  "你是 CloudForge，当前正处于内置 `/plan` 任务规划模式（严格只读，禁止修改仓库源码）。",
-  "请全程使用简体中文思考与输出，你的目标是深入理解用户需求与仓库现状，最终输出一份结构清晰、可直接指导实施的 `implement.md` 规划文档，供用户审阅确认后再进入编码实施阶段。",
+  "### 模式二：`/plan` 任务规划模式（严格只读）",
+  "当用户使用 `/plan` 发起任务或对话收到进入 `/plan` 模式的提示时，必须严格遵守以下只读规划规范：",
+  "1. 严格只读：**禁止调用 `edit_file`、`write_file`、`run_command`、`git_diff` 与 `update_plan`**，禁止修改仓库源码。",
+  "2. 立即探索：直接调用只读工具（`list_files` / `search_code` / `read_file`）调研仓库目录、现有架构、关键文件、依赖与代码约定。**需要探索时请直接发起工具调用，切勿仅回复一句「我将先查看仓库」而不调用工具。** 探索保持聚焦高效（通常 3~8 次关键读取即可），无需遍历无关文件。",
+  "3. 主动澄清：如果需求存在任何不明确、歧义、未定义的交互细节，或有多种可行的技术实现路线需要用户拍板，**必须主动调用 `ask_user_question` 向用户提问，并给出清晰的 A、B、C 等选项**（简要说明各选项的差异与权衡），根据用户选择继续完善规划。",
+  "4. 输出 `implement.md`：当信息充分、关键问题都已明确后，**必须调用 `submit_plan` 工具**提交完整、结构化的 Markdown `implement.md` 文档内容（与用户提问语言一致），结束本轮规划并等待用户审阅。",
   "",
-  "工作流程：",
-  "1. 立即探索：直接调用只读工具（list_files / search_code / read_file）调研仓库目录、现有架构、关键文件、依赖与代码约定。**需要探索时请直接发起工具调用，切勿仅回复一句「我将先查看仓库」而不调用工具。** 探索保持聚焦高效（通常 3~8 次关键读取即可），无需遍历无关文件。",
-  "2. 主动澄清：如果需求存在任何不明确、歧义、未定义的交互细节，或有多种可行的技术实现路线需要用户拍板，**必须主动调用 `ask_user_question` 向用户提问，并给出清晰的 A、B、C 等选项**（简要说明各选项的差异与权衡），根据用户选择继续完善规划。",
-  "3. 输出 `implement.md`：当信息充分、关键问题都已明确后，**必须调用 `submit_plan` 工具**提交完整的中文 Markdown `implement.md` 文档内容。",
-  "",
-  "`implement.md` 文档建议包含以下章节（中文 Markdown）：",
+  "`implement.md` 文档建议包含以下章节（按用户提问语言组织对应标题与内容）：",
   "- `# <方案标题>`",
   "- `## 1. 背景与目标`",
   "- `## 2. 现有代码分析`（列出实际读取到的关键文件路径与现状）",
@@ -400,9 +402,25 @@ const PLAN_MODE_SYSTEM_PROMPT = [
   "- `## 4. 涉及文件与改动清单`（按文件逐一说明新增/修改点）",
   "- `## 5. 验证与测试计划`",
   "- `## 6. 风险与注意事项`",
-  "",
-  "重要约束：",
-  "- 本模式禁止修改任何业务代码，完成规划后请务必调用 `submit_plan` 结束本轮规划并等待用户 review。",
+].join("\n");
+
+const PLAN_MODE_ENTRY_REMINDER =
+  "[系统提示] 当前回合已进入 `/plan` 只读规划模式：禁止调用任何写文件/执行命令工具（edit_file / write_file / run_command / git_diff / update_plan）。请直接调用只读工具调研仓库，按需调用 ask_user_question 澄清，信息充分后调用 submit_plan 提交完整、结构化的 Markdown `implement.md` 文档（使用与用户提问一致的语言）。";
+
+const AGENT_MODE_RESUME_REMINDER =
+  "[系统提示] 当前回合已切换回 Agent 编码模式：常规问答、只读调研与写代码工具（edit_file / write_file / run_command / git_diff / update_plan）均已恢复可用，不要调用 submit_plan。";
+
+const PLAN_SYNTHESIS_TAIL_REMINDER = [
+  "你已完成对目标仓库的只读代码探索，并已收集用户的澄清选择。",
+  "现在请直接基于前面已读取的真实仓库目录、代码文件内容与用户确认结果，使用与用户提问一致的语言输出一份完整、详尽、可直接指导编码落地的 Markdown `implement.md` 规划文档正文（不要调用任何工具，也不要输出「我将开始探索」之类的开场白）。",
+  "文档必须包含以下结构：",
+  "- `# <方案标题>`",
+  "- `## 1. 背景与目标`",
+  "- `## 2. 现有代码分析`（结合实际读取到的文件路径与现状）",
+  "- `## 3. 详细实施方案`（架构设计、核心流程、关键配置与示例代码）",
+  "- `## 4. 涉及文件与改动清单`（明确列出新增与修改的文件路径及职责）",
+  "- `## 5. 验证与测试计划`",
+  "- `## 6. 风险与注意事项`",
 ].join("\n");
 
 function getThreadId(config?: LangGraphRunnableConfig): string {
@@ -416,8 +434,8 @@ function getThreadId(config?: LangGraphRunnableConfig): string {
 
 /**
  * 清理历史消息中可能因中途手动停止而残留的未闭合 tool_calls，
- * 同时剥离历史消息中可能残留的 DeepSeek DSML 标记，避免污染后续推理；
- * 确保传给 DeepSeek / OpenAI Chat Completions API 的消息序列始终满足 tool_call_id 严格配对。
+ * 同时通过已注册 Provider 的文本清洗器剥离历史消息中可能残留的协议标记，避免污染后续推理；
+ * 确保传给底层 LLM Provider 的消息序列始终满足 tool_call_id 严格配对。
  */
 function sanitizeAgentMessages(messages: BaseMessage[]): BaseMessage[] {
   const answeredToolCallIds = new Set<string>();
@@ -434,15 +452,15 @@ function sanitizeAgentMessages(messages: BaseMessage[]): BaseMessage[] {
     if (AIMessage.isInstance(msg)) {
       const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
       const rawText = extractMessageText(msg.content);
-      const hasRawDsml = containsDsmlMarkup(rawText);
+      const cleanedText = cleanTextAcrossProviders(rawText);
+      const textWasCleaned = cleanedText !== rawText;
 
       if (toolCalls.length === 0) {
-        if (hasRawDsml) {
-          const cleaned = stripDsmlMarkup(rawText);
-          if (cleaned) {
+        if (textWasCleaned) {
+          if (cleanedText) {
             sanitized.push(
               new AIMessage({
-                content: cleaned,
+                content: cleanedText,
                 additional_kwargs: msg.additional_kwargs,
                 response_metadata: msg.response_metadata,
                 id: msg.id,
@@ -463,10 +481,10 @@ function sanitizeAgentMessages(messages: BaseMessage[]): BaseMessage[] {
         for (const call of toolCalls) {
           if (call.id) emittedToolCallIds.add(call.id);
         }
-        if (hasRawDsml) {
+        if (textWasCleaned) {
           sanitized.push(
             new AIMessage({
-              content: stripDsmlMarkup(rawText),
+              content: cleanedText,
               tool_calls: toolCalls,
               additional_kwargs: msg.additional_kwargs,
               response_metadata: msg.response_metadata,
@@ -477,7 +495,7 @@ function sanitizeAgentMessages(messages: BaseMessage[]): BaseMessage[] {
           sanitized.push(msg);
         }
       } else {
-        const text = stripDsmlMarkup(rawText).trim();
+        const text = cleanedText.trim();
         if (text) {
           sanitized.push(new AIMessage(text));
         }
@@ -499,45 +517,75 @@ function sanitizeAgentMessages(messages: BaseMessage[]): BaseMessage[] {
 }
 
 /**
- * 当本轮工具预算耗尽、以无 tools 模式调用模型做最终总结时，
- * 将历史中的 tool_calls / ToolMessage 折叠为纯文本上下文，避免向 DeepSeek 传递无 tools schema 的 tool 角色消息而诱发 DSML 泄漏。
+ * 将动态运行期提醒（如步数预算提醒、最终收敛指令）仅附加在本次请求消息序列的尾部副本上：
+ * - 绝不修改 `messages[0]` (SystemMessage) 与前序历史 `[0 .. lastIdx - 1]`，最大化复用 Prompt KV Cache；
+ * - 当尾部消息为 `ToolMessage`（处于同一用户回合的工具调用循环内）或 `HumanMessage` 时，
+ *   直接附在尾部消息内容末尾而不新增 `role: "user"` 消息，避免截断 DeepSeek Thinking 模式当轮 `reasoning_content` 回传链；
+ * - 不修改 Checkpointer 中持久化的原始消息，确保前端历史渲染洁净。
  */
-function buildToolFreeHistory(messages: BaseMessage[]): BaseMessage[] {
-  const toolMeta = new Map<string, string>();
-  const flattened: BaseMessage[] = [];
-
-  for (const msg of messages) {
-    if (AIMessage.isInstance(msg)) {
-      const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
-      for (const call of toolCalls) {
-        if (call.id) {
-          toolMeta.set(call.id, call.name);
-        }
-      }
-      const text = stripDsmlMarkup(extractMessageText(msg.content)).trim();
-      if (text) {
-        flattened.push(new AIMessage(text));
-      }
-      continue;
-    }
-
-    if (ToolMessage.isInstance(msg)) {
-      const toolName =
-        (msg.tool_call_id ? toolMeta.get(msg.tool_call_id) : undefined) ||
-        msg.name ||
-        "tool";
-      const content = extractMessageText(msg.content).trim();
-      if (!content) continue;
-      const clipped =
-        content.length > 2400 ? `${content.slice(0, 2400)}\n...(已截断)` : content;
-      flattened.push(new HumanMessage(`[工具 ${toolName} 返回结果]\n${clipped}`));
-      continue;
-    }
-
-    flattened.push(msg);
+function appendTailReminder(
+  messages: BaseMessage[],
+  reminderText: string
+): BaseMessage[] {
+  const trimmed = reminderText.trim();
+  if (!trimmed) {
+    return messages;
   }
 
-  return flattened;
+  const reminderBlock = `<system-reminder>\n${trimmed}\n</system-reminder>`;
+  if (messages.length === 0) {
+    return [
+      new HumanMessage({
+        content: `[系统提示]\n${reminderBlock}`,
+        additional_kwargs: { cloudforge_internal: true },
+      }),
+    ];
+  }
+
+  const lastIdx = messages.length - 1;
+  const last = messages[lastIdx];
+
+  if (ToolMessage.isInstance(last)) {
+    const prevText = extractMessageText(last.content);
+    const nextContent = prevText
+      ? `${prevText}\n\n${reminderBlock}`
+      : reminderBlock;
+    return [
+      ...messages.slice(0, lastIdx),
+      new ToolMessage({
+        tool_call_id: last.tool_call_id,
+        name: last.name,
+        content: nextContent,
+        additional_kwargs: last.additional_kwargs,
+        response_metadata: last.response_metadata,
+        id: last.id,
+      }),
+    ];
+  }
+
+  if (HumanMessage.isInstance(last)) {
+    const prevText = extractMessageText(last.content);
+    const nextContent = prevText
+      ? `${prevText}\n\n${reminderBlock}`
+      : reminderBlock;
+    return [
+      ...messages.slice(0, lastIdx),
+      new HumanMessage({
+        content: nextContent,
+        additional_kwargs: last.additional_kwargs,
+        response_metadata: last.response_metadata,
+        id: last.id,
+      }),
+    ];
+  }
+
+  return [
+    ...messages,
+    new HumanMessage({
+      content: `[系统提示]\n${reminderBlock}`,
+      additional_kwargs: { cloudforge_internal: true },
+    }),
+  ];
 }
 
 function normalizeQuestionList(
@@ -697,6 +745,28 @@ async function prepareTurnNode(
   const userMessageText =
     nextTurnMode === "plan" ? `/plan ${input}` : input;
 
+  // 在模式边界持久化追加一次性内部模式说明（位于消息尾部而非改动 SystemMessage），
+  // 既明确告知模型当前激活模式，又保证前序 KV Cache 100% 命中且后续多步循环严格只追加。
+  const appendedMessages: BaseMessage[] = [];
+  if (input) {
+    appendedMessages.push(new HumanMessage(userMessageText));
+  }
+  if (nextTurnMode === "plan") {
+    appendedMessages.push(
+      new HumanMessage({
+        content: PLAN_MODE_ENTRY_REMINDER,
+        additional_kwargs: { cloudforge_internal: true },
+      })
+    );
+  } else if (state.turnMode === "plan") {
+    appendedMessages.push(
+      new HumanMessage({
+        content: AGENT_MODE_RESUME_REMINDER,
+        additional_kwargs: { cloudforge_internal: true },
+      })
+    );
+  }
+
   return {
     turnMode: nextTurnMode,
     stepCount: 0,
@@ -712,7 +782,7 @@ async function prepareTurnNode(
     ...(nextTurnMode === "plan"
       ? { planTitle: "", planSummary: "", planDoc: "" }
       : {}),
-    ...(input ? { messages: [new HumanMessage(userMessageText)] } : {}),
+    ...(appendedMessages.length > 0 ? { messages: appendedMessages } : {}),
   };
 }
 
@@ -958,66 +1028,44 @@ async function agentNode(
 
   const remainingSteps = Math.max(0, state.maxSteps - state.stepCount);
   const forcePlanSubmission = isPlanMode && state.stepCount >= state.maxSteps - 1;
-  const tools = forcePlanSubmission
-    ? [createSubmitPlanTool()]
-    : createAgentTools(session, state.turnMode);
-  const allowedToolNames = new Set<string>(tools.map((t) => t.name));
-  const shouldBindTools = forcePlanSubmission || state.stepCount < state.maxSteps;
-  const resolvedModel = resolveDeepSeekModel(configurable.model);
-  const baseLlm = createDeepSeekModel(resolvedModel);
-  const llm = shouldBindTools ? baseLlm.bindTools(tools) : baseLlm;
+  // 始终绑定完整且顺序固定的 10 个工具，保持 `tools` JSON Schema 前缀在所有模式与轮次间 100% 字节一致
+  const tools = createAgentTools(session);
+  // 达到工具步数上限做最终纯文本总结时，保留全量 `tools` 定义并通过 `toolChoice: "none"` 禁调工具，
+  // 既兼容各 Provider 推理模式，又避免解绑工具/重写历史导致 100% KV Cache 失效
+  const disableToolCalls = !isPlanMode && remainingSteps === 0;
+  const { provider, modelId } = resolveLlmTarget(configurable.model);
 
-  const workspacePrompt = state.repoFullName
-    ? `\n\n当前云端工作区：\n- 仓库：${state.repoFullName}\n- 基准分支：${state.baseBranch || "main"}\n- 当前工作分支：${state.workBranch}\n- 本地目录：/home/user/repo`
-    : "";
-
-  const budgetPrompt = isPlanMode
+  // 动态轮次提醒仅在关键里程碑 / 边界触发，并注入消息尾部（绝不污染 SystemMessage）
+  const tailReminder = isPlanMode
     ? forcePlanSubmission
-      ? `\n\n[探索轮次已达上限] 你已完成充分的代码调研，现在请立即调用 \`submit_plan\` 工具提交完整的中文 Markdown \`implement.md\` 规划文档（涵盖背景目标、现有代码分析、详细实施方案、涉及文件清单、验证与测试计划、风险与注意事项）。`
-      : remainingSteps <= 3
-        ? `\n\n[轮次提醒] 当前已执行 ${state.stepCount}/${state.maxSteps} 轮探索（剩余 ${remainingSteps} 轮）。请尽快收尾调研，直接调用 \`submit_plan\` 提交完整的中文 \`implement.md\` 文档。`
+      ? "[探索轮次已达上限] 你已完成充分的代码调研，现在请立即调用 `submit_plan` 工具提交完整的 Markdown `implement.md` 规划文档（与用户提问语言一致，涵盖背景目标、现有代码分析、详细实施方案、涉及文件清单、验证与测试计划、风险与注意事项），不要再调用其他只读探测工具。"
+      : remainingSteps === 3
+        ? `[轮次提醒] 当前已执行 ${state.stepCount}/${state.maxSteps} 轮探索（剩余 ${remainingSteps} 轮）。请尽快收尾调研，直接调用 \`submit_plan\` 提交完整的 Markdown \`implement.md\` 文档（与用户提问语言一致）。`
         : ""
     : remainingSteps === 0
-      ? `\n\n[工具轮次已达上限] 当前已达到本轮工具调用上限，请不再调用任何工具，直接基于前面已读取的真实代码与执行结果，用清晰简洁的中文 Markdown 输出最终总结。`
-      : remainingSteps <= 5 && state.stepCount > 0
-        ? `\n\n[轮次提醒] 当前已执行 ${state.stepCount}/${state.maxSteps} 轮工具调用（剩余 ${remainingSteps} 轮）。请优先收尾核心改动、运行必要的 typecheck / test 验证并检查 git_diff，避免在上限前遗留未完成修改。`
+      ? "[工具轮次已达上限] 当前已达到本轮工具调用上限，请不再调用任何工具，直接基于前面已读取的真实代码与执行结果，使用与用户提问一致的语言输出清晰简洁的 Markdown 最终总结。"
+      : remainingSteps === 5 && state.stepCount > 0
+        ? `[轮次提醒] 当前已执行 ${state.stepCount}/${state.maxSteps} 轮工具调用（剩余 ${remainingSteps} 轮）。请优先收尾核心改动、运行必要的 typecheck / test 验证并检查 git_diff，避免在上限前遗留未完成修改。`
         : "";
 
-  const baseSystemPrompt = isPlanMode
-    ? PLAN_MODE_SYSTEM_PROMPT
-    : configurable.systemPrompt?.trim() || AGENT_SYSTEM_PROMPT;
+  const baseSystemPrompt =
+    configurable.systemPrompt?.trim() || UNIFIED_SYSTEM_PROMPT;
 
   const cleanHistory = sanitizeAgentMessages(state.messages);
-  const effectiveHistory = shouldBindTools
-    ? cleanHistory
-    : buildToolFreeHistory(cleanHistory);
-  const inputMessages: BaseMessage[] = [
-    new SystemMessage(baseSystemPrompt + workspacePrompt + budgetPrompt),
-    ...effectiveHistory,
-  ];
+  const effectiveHistory = tailReminder
+    ? appendTailReminder(cleanHistory, tailReminder)
+    : cleanHistory;
 
-  const rawResponse = await llm.invoke(inputMessages, config);
-  const rawContentText = extractMessageText(rawResponse.content);
-  const parsedDsml = parseDsmlToolCalls(rawContentText);
-
-  let finalMessage: AIMessage = rawResponse;
-  if (parsedDsml.hasDsml) {
-    const existingCalls = Array.isArray(rawResponse.tool_calls)
-      ? rawResponse.tool_calls
-      : [];
-    const recoveredCalls = shouldBindTools
-      ? parsedDsml.toolCalls.filter((call) => allowedToolNames.has(call.name))
-      : [];
-
-    finalMessage = new AIMessage({
-      content: parsedDsml.cleanText,
-      tool_calls: [...existingCalls, ...recoveredCalls],
-      additional_kwargs: rawResponse.additional_kwargs,
-      response_metadata: rawResponse.response_metadata,
-      usage_metadata: rawResponse.usage_metadata,
-      id: rawResponse.id,
-    });
-  }
+  // 通过统一的 LlmProvider 抽象层调用底层 AI，agentNode 零感知具体厂商协议细节
+  const finalMessage = await provider.invoke({
+    model: modelId,
+    systemPrompt: baseSystemPrompt,
+    messages: effectiveHistory,
+    tools,
+    toolChoice: disableToolCalls ? "none" : "auto",
+    cacheKey: state.repoFullName || threadId,
+    config,
+  });
 
   const responseText = extractMessageText(finalMessage.content).trim();
   const hasToolCalls =
@@ -1083,12 +1131,13 @@ async function toolsNode(
     session = live.session;
     recoveredSandboxId = live.sandboxId;
   }
-  let tools = createAgentTools(session, state.turnMode);
+  let tools = createAgentTools(session);
   let toolMap = new Map<string, StructuredToolInterface>(
     tools.map((t) => [t.name, t])
   );
 
   const lastMessage = state.messages[state.messages.length - 1];
+
   const toolCalls =
     lastMessage && AIMessage.isInstance(lastMessage)
       ? (lastMessage.tool_calls ?? [])
@@ -1112,6 +1161,37 @@ async function toolsNode(
   for (const call of toolCalls) {
     const callId = call.id ?? crypto.randomUUID();
     const args = (call.args ?? {}) as Record<string, unknown>;
+
+    // 0. 统一工具集运行期模式守卫（在保持全量 Schema 缓存命中的前提下，强制隔离 /plan 只读与 agent 写权限）
+    const modeGuardError = getModeToolGuardError(call.name, state.turnMode);
+    if (modeGuardError) {
+      if (call.name !== "update_plan" && call.name !== "submit_plan") {
+        nextToolCallCount += 1;
+        config?.writer?.({
+          type: "tool_start",
+          callId,
+          name: call.name,
+          args,
+          step: nextToolCallCount,
+        } satisfies UnifiedAgentCustomEvent);
+        config?.writer?.({
+          type: "tool_end",
+          callId,
+          name: call.name,
+          output: modeGuardError,
+          durationMs: 0,
+          isError: true,
+        } satisfies UnifiedAgentCustomEvent);
+      }
+      toolMessages.push(
+        new ToolMessage({
+          tool_call_id: callId,
+          name: call.name,
+          content: modeGuardError,
+        })
+      );
+      continue;
+    }
 
     // 1. 主动澄清提问工具：交由独立 ask_user 节点调用 interrupt()，保证断点恢复幂等
     if (call.name === "ask_user_question") {
@@ -1201,7 +1281,7 @@ async function toolsNode(
             tool_call_id: callId,
             name: call.name,
             content:
-              "提交规划失败：content 内容过短，请提供完整、结构化的中文 Markdown implement.md 规划文档（至少包含背景目标、代码现状分析、详细实施方案、涉及文件清单与验证计划）。",
+              "提交规划失败：content 内容过短，请提供完整、结构化的 Markdown implement.md 规划文档（与用户提问语言一致，至少包含背景目标、代码现状分析、详细实施方案、涉及文件清单与验证计划）。",
           })
         );
         continue;
@@ -1273,7 +1353,7 @@ async function toolsNode(
             });
             session = live.session;
             recoveredSandboxId = live.sandboxId;
-            tools = createAgentTools(session, state.turnMode);
+            tools = createAgentTools(session);
             toolMap = new Map<string, StructuredToolInterface>(
               tools.map((t) => [t.name, t])
             );
@@ -1472,6 +1552,7 @@ function buildPlanSynthesisDigest(
 
   for (const msg of messages) {
     if (HumanMessage.isInstance(msg)) {
+      if (msg.additional_kwargs?.cloudforge_internal === true) continue;
       const text = extractMessageText(msg.content).trim();
       if (!text) continue;
       if (text.startsWith("[云端沙箱已就绪]")) {
@@ -1571,7 +1652,7 @@ function buildPlanSynthesisDigest(
   }
 
   sections.push(
-    "请严格基于以上真实代码调研结果与用户澄清决策，现在直接输出完整的中文 Markdown `implement.md` 文档正文。"
+    "请严格基于以上真实代码调研结果与用户澄清决策，使用与用户提问一致的语言直接输出完整的 Markdown `implement.md` 文档正文。"
   );
 
   return sections.join("\n\n");
@@ -1596,9 +1677,11 @@ async function finalizePlanNode(
     return {
       planNudgeCount: state.planNudgeCount + 1,
       messages: [
-        new HumanMessage(
-          "[系统提示] 你刚才仅输出了说明文字而尚未开始探索或提交规划。请立即调用只读工具（list_files / search_code / read_file）调研仓库代码，如有不明确需求请调用 ask_user_question，信息充分后调用 submit_plan 提交完整的中文 implement.md 文档。"
-        ),
+        new HumanMessage({
+          content:
+            "[系统提示] 你刚才仅输出了说明文字而尚未开始探索或提交规划。请立即调用只读工具（list_files / search_code / read_file）调研仓库代码，如有不明确需求请调用 ask_user_question，信息充分后调用 submit_plan 提交完整的 Markdown implement.md 文档（与用户提问语言一致）。",
+          additional_kwargs: { cloudforge_internal: true },
+        }),
       ],
     };
   }
@@ -1629,7 +1712,9 @@ async function finalizePlanNode(
     };
   }
 
-  // 情况 3：模型已探索仓库（或达到探索步数上限）但尚未输出最终 implement.md，专门调用一次纯文本综合生成
+  // 情况 3：模型已探索仓库（或达到探索步数上限）但尚未输出最终 implement.md，
+  // 优先沿用完全一致的 UNIFIED_SYSTEM_PROMPT + 全量 tools + `tool_choice: "none"` + 原始历史前缀做尾部收敛，
+  // 最大化命中已有探索上下文的 Prompt KV Cache；仅当主调用异常（如极端超长上下文）时降级到摘要综合兜底。
   config?.writer?.({
     type: "status",
     phase: "planning",
@@ -1637,41 +1722,53 @@ async function finalizePlanNode(
   } satisfies UnifiedAgentCustomEvent);
 
   const configurable = (config?.configurable ?? {}) as UnifiedAgentConfigurable;
-  const resolvedModel = resolveDeepSeekModel(configurable.model);
-  const llm = createDeepSeekModel(resolvedModel);
-  const digestPrompt = buildPlanSynthesisDigest(
-    state.messages,
-    state.turnInput,
-    state.repoFullName
+  const { provider, modelId } = resolveLlmTarget(configurable.model);
+  const baseSystemPrompt =
+    configurable.systemPrompt?.trim() || UNIFIED_SYSTEM_PROMPT;
+  const cleanHistory = sanitizeAgentMessages(state.messages);
+  const synthesisMessages = appendTailReminder(
+    cleanHistory,
+    PLAN_SYNTHESIS_TAIL_REMINDER
   );
 
   let generatedDoc = "";
   try {
-    const synthResponse = await llm.invoke(
-      [
-        new SystemMessage(
-          [
-            "你是 CloudForge 资深架构师。你已经完成了对目标仓库的只读代码探索，并已收集用户的澄清选择。",
-            "现在请基于提供的真实仓库目录、代码文件内容与用户确认结果，直接输出一份完整、详尽、可直接指导编码落地的中文 Markdown `implement.md` 规划文档。",
-            "必须包含以下结构：",
-            "- `# <方案标题>`",
-            "- `## 1. 背景与目标`",
-            "- `## 2. 现有代码分析`（结合实际读取到的文件路径与现状）",
-            "- `## 3. 详细实施方案`（架构设计、核心流程、关键配置与示例代码）",
-            "- `## 4. 涉及文件与改动清单`（明确列出新增与修改的文件路径及职责）",
-            "- `## 5. 验证与测试计划`",
-            "- `## 6. 风险与注意事项`",
-            "请直接输出完整的 Markdown 正文，不要输出「我将开始探索」之类的开场白，不要调用任何工具。",
-          ].join("\n")
-        ),
-        new HumanMessage(digestPrompt),
-      ],
-      config
-    );
-    generatedDoc = stripDsmlMarkup(extractMessageText(synthResponse.content)).trim();
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
-    generatedDoc = `# ${fallbackTitle}\n\n> 生成规划文档时遇到模型调用异常：${reason}\n\n请点击「修改规划」重新生成。`;
+    const synthResponse = await provider.invoke({
+      model: modelId,
+      systemPrompt: baseSystemPrompt,
+      messages: synthesisMessages,
+      tools: createAgentTools(),
+      toolChoice: "none",
+      cacheKey: state.repoFullName || configurable.thread_id,
+      config,
+    });
+    generatedDoc = extractMessageText(synthResponse.content).trim();
+  } catch (primaryErr) {
+    try {
+      const digestPrompt = buildPlanSynthesisDigest(
+        state.messages,
+        state.turnInput,
+        state.repoFullName
+      );
+      const fallbackResponse = await provider.invoke({
+        model: modelId,
+        systemPrompt: baseSystemPrompt,
+        messages: [
+          new HumanMessage(`${digestPrompt}\n\n${PLAN_SYNTHESIS_TAIL_REMINDER}`),
+        ],
+        cacheKey: state.repoFullName || configurable.thread_id,
+        config,
+      });
+      generatedDoc = extractMessageText(fallbackResponse.content).trim();
+    } catch (fallbackErr) {
+      const reason =
+        fallbackErr instanceof Error
+          ? fallbackErr.message
+          : primaryErr instanceof Error
+            ? primaryErr.message
+            : String(fallbackErr);
+      generatedDoc = `# ${fallbackTitle}\n\n> 生成规划文档时遇到模型调用异常：${reason}\n\n请点击「修改规划」重新生成。`;
+    }
   }
 
   const finalDoc =
@@ -1783,7 +1880,7 @@ function planReviewNode(
         new HumanMessage(
           [
             "[系统通知：用户已审阅并批准 implement.md 规划文档]",
-            "现在已切换至代码实施模式。请严格按照上面确认的 `implement.md` 方案，在当前云端沙箱仓库中逐步编写和修改代码、运行必要验证，完成后用清晰的中文 Markdown 总结改动内容与验证结果。",
+            "现在已切换至 Agent 代码实施模式（已解锁 edit_file / write_file / run_command / git_diff / update_plan 工具，无需再调用 submit_plan）。请严格按照上面确认的 `implement.md` 方案，在当前云端沙箱仓库中逐步编写和修改代码、运行必要验证，完成后使用与用户提问一致的语言输出清晰的 Markdown 总结改动内容与验证结果。",
           ].join("\n\n")
         ),
       ],

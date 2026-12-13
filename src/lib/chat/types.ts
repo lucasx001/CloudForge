@@ -9,7 +9,9 @@ import type {
   SlashCommand,
 } from "@/lib/unified-agent/graph";
 
-export const DEFAULT_MODEL_LABEL = "deepseek-flash";
+import { DEFAULT_LLM_MODEL } from "@/lib/llm/catalog";
+
+export const DEFAULT_MODEL_LABEL = DEFAULT_LLM_MODEL;
 
 export interface UsageInfo {
   inputTokens: number;

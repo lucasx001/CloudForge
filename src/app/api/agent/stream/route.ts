@@ -11,7 +11,7 @@ import {
   upsertAgentTask,
 } from "@/lib/db";
 import { mintRepoScopedTokenForUser } from "@/lib/github-app/client";
-import { getDeepSeekApiKey, resolveDeepSeekModel } from "@/lib/llm/deepseek";
+import { resolveLlmTarget } from "@/lib/llm/registry";
 import { getE2BApiKey } from "@/lib/sandbox/e2b-provider";
 import { getSandboxProvider } from "@/lib/sandbox/registry";
 import {
@@ -56,9 +56,12 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "请输入消息或编码任务" }, { status: 400 });
   }
 
+  let resolvedModel: string;
   try {
     assertTriggerConfigured();
-    getDeepSeekApiKey();
+    const target = resolveLlmTarget(body.model);
+    target.provider.assertConfigured();
+    resolvedModel = target.modelId;
     if (getSandboxProvider().name === "e2b") {
       getE2BApiKey();
     }
@@ -171,7 +174,7 @@ export async function POST(req: Request) {
 
   const effectiveBaseBranch =
     existingTask?.base_branch?.trim() || body.baseBranch?.trim() || undefined;
-  const model = resolveDeepSeekModel(body.model);
+  const model = resolvedModel;
   const displayPrompt =
     slashCommand === "plan" ? `/plan ${turnInput}` : turnInput;
 

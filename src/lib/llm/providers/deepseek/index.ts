@@ -3,9 +3,10 @@ import type { CallbackManagerForLLMRun } from "@langchain/core/callbacks/manager
 import type { ChatModelStreamEvent } from "@langchain/core/language_models/event";
 import {
   AIMessage,
-  AIMessageChunk,
+  type AIMessageChunk,
   type BaseMessage,
   HumanMessage,
+  SystemMessage,
 } from "@langchain/core/messages";
 import type { ChatGenerationChunk, ChatResult } from "@langchain/core/outputs";
 import {
@@ -14,9 +15,24 @@ import {
   ChatOpenAICompletions,
   type OpenAIClient,
 } from "@langchain/openai";
+import {
+  extractChunkText,
+  extractMessageText,
+  extractStandardMessageUsage,
+} from "@/lib/llm/message-utils";
+import {
+  createDsmlStreamFilter,
+  parseDsmlToolCalls,
+  stripDsmlMarkup,
+} from "@/lib/llm/providers/deepseek/dsml";
+import type {
+  LlmInvokeParams,
+  LlmProvider,
+  LlmStreamParser,
+  StepTokenUsage,
+} from "@/lib/llm/types";
 
 export const DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
-export const DEFAULT_DEEPSEEK_MODEL = "deepseek-flash";
 
 // 工具调用与代码生成场景使用较低温度，减少 DeepSeek 在 DSML 特殊分隔符上的采样漂移
 const DEFAULT_DEEPSEEK_TEMPERATURE = 0.2;
@@ -171,15 +187,7 @@ class DeepSeekChatCompletions extends ChatOpenAICompletions {
   }
 }
 
-export function resolveDeepSeekModel(model?: string): string {
-  return (
-    model?.trim() ||
-    process.env.DEEPSEEK_MODEL?.trim() ||
-    DEFAULT_DEEPSEEK_MODEL
-  );
-}
-
-export function getDeepSeekApiKey(): string {
+function getDeepSeekApiKey(): string {
   const apiKey = process.env.DEEPSEEK_API_KEY?.trim();
   if (!apiKey) {
     throw new Error(
@@ -189,18 +197,24 @@ export function getDeepSeekApiKey(): string {
   return apiKey;
 }
 
-export function createDeepSeekModel(
-  model?: string,
+function normalizeDeepSeekModelId(model: string): string {
+  const trimmed = model.trim();
+  return trimmed.toLowerCase().startsWith("deepseek/")
+    ? trimmed.slice("deepseek/".length)
+    : trimmed;
+}
+
+function createDeepSeekChatModel(
+  model: string,
   options?: { temperature?: number }
 ): ChatOpenAI {
   const apiKey = getDeepSeekApiKey();
   const baseURL =
     process.env.DEEPSEEK_BASE_URL?.trim() || DEFAULT_DEEPSEEK_BASE_URL;
-  const resolvedModel = resolveDeepSeekModel(model);
 
   const sharedFields: BaseChatOpenAIFields = {
     apiKey,
-    model: resolvedModel,
+    model: normalizeDeepSeekModelId(model),
     streaming: true,
     streamUsage: true,
     temperature: options?.temperature ?? DEFAULT_DEEPSEEK_TEMPERATURE,
@@ -218,34 +232,104 @@ export function createDeepSeekModel(
   });
 }
 
-export function extractMessageText(content: unknown): string {
-  if (typeof content === "string") {
-    return content;
-  }
-  if (!Array.isArray(content)) {
-    return "";
-  }
-  return content
-    .map((block) => {
-      if (typeof block === "string") return block;
-      if (
-        block &&
-        typeof block === "object" &&
-        "text" in block &&
-        typeof block.text === "string"
-      ) {
-        return block.text;
-      }
-      return "";
-    })
-    .join("");
-}
-
-export function extractChunkText(chunk: AIMessageChunk): string {
-  return extractMessageText(chunk.content);
-}
-
-export function extractReasoningText(chunk: AIMessageChunk): string {
+function extractDeepSeekReasoningText(chunk: AIMessageChunk): string {
   const reasoning = chunk.additional_kwargs?.reasoning_content;
   return typeof reasoning === "string" ? reasoning : "";
 }
+
+export class DeepSeekLlmProvider implements LlmProvider {
+  readonly id = "deepseek" as const;
+
+  assertConfigured(): void {
+    getDeepSeekApiKey();
+  }
+
+  getSecretsForRedaction(): Array<string | undefined> {
+    return [process.env.DEEPSEEK_API_KEY];
+  }
+
+  async invoke(params: LlmInvokeParams): Promise<AIMessage> {
+    const baseLlm = createDeepSeekChatModel(params.model, {
+      temperature: params.temperature,
+    });
+
+    const tools = params.tools ?? [];
+    const hasTools = tools.length > 0;
+    const disableToolCalls = params.toolChoice === "none";
+    const runnable = hasTools
+      ? disableToolCalls
+        ? baseLlm.bindTools(tools, { tool_choice: "none" })
+        : baseLlm.bindTools(tools)
+      : baseLlm;
+
+    const inputMessages: BaseMessage[] = [
+      new SystemMessage(params.systemPrompt),
+      ...params.messages,
+    ];
+
+    const rawResponse = await runnable.invoke(inputMessages, params.config);
+    const rawContentText = extractMessageText(rawResponse.content);
+    const parsedDsml = parseDsmlToolCalls(rawContentText);
+
+    if (!parsedDsml.hasDsml) {
+      return rawResponse;
+    }
+
+    const allowedToolNames = new Set<string>(tools.map((t) => t.name));
+    const existingCalls = Array.isArray(rawResponse.tool_calls)
+      ? rawResponse.tool_calls
+      : [];
+    const recoveredCalls =
+      hasTools && !disableToolCalls
+        ? parsedDsml.toolCalls.filter((call) => allowedToolNames.has(call.name))
+        : [];
+
+    return new AIMessage({
+      content: parsedDsml.cleanText,
+      tool_calls: [...existingCalls, ...recoveredCalls],
+      additional_kwargs: rawResponse.additional_kwargs,
+      response_metadata: rawResponse.response_metadata,
+      usage_metadata: rawResponse.usage_metadata,
+      id: rawResponse.id,
+    });
+  }
+
+  createStreamParser(): LlmStreamParser {
+    const textDsmlFilter = createDsmlStreamFilter();
+    const reasoningDsmlFilter = createDsmlStreamFilter();
+
+    return {
+      pushChunk(chunk: AIMessageChunk) {
+        const rawText = extractChunkText(chunk);
+        const rawReasoning = extractDeepSeekReasoningText(chunk);
+        return {
+          textDelta: rawText ? textDsmlFilter.push(rawText) : "",
+          reasoningDelta: rawReasoning
+            ? reasoningDsmlFilter.push(rawReasoning)
+            : "",
+          usage: extractStandardMessageUsage(chunk),
+        };
+      },
+      flush() {
+        return {
+          textDelta: textDsmlFilter.flush(),
+          reasoningDelta: reasoningDsmlFilter.flush(),
+        };
+      },
+      reset() {
+        textDsmlFilter.reset();
+        reasoningDsmlFilter.reset();
+      },
+    };
+  }
+
+  cleanMessageText(rawText: string): string {
+    return stripDsmlMarkup(rawText);
+  }
+
+  extractMessageUsage(msg: AIMessage | AIMessageChunk): StepTokenUsage | null {
+    return extractStandardMessageUsage(msg);
+  }
+}
+
+export const deepSeekProvider = new DeepSeekLlmProvider();

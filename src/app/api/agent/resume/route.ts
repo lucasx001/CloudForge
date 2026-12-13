@@ -7,7 +7,7 @@ import {
   setAgentTaskActiveRun,
   updateAgentTaskStatus,
 } from "@/lib/db";
-import { getDeepSeekApiKey, resolveDeepSeekModel } from "@/lib/llm/deepseek";
+import { resolveLlmModel, resolveLlmTarget } from "@/lib/llm/registry";
 import {
   assertTriggerConfigured,
   countHydratedMessagesForThread,
@@ -115,10 +115,13 @@ export async function POST(req: Request) {
     }
   }
 
+  let resolvedModel = resolveLlmModel(body.model);
   try {
     assertTriggerConfigured();
     if (LLM_RESUMING_ACTIONS.has(action)) {
-      getDeepSeekApiKey();
+      const target = resolveLlmTarget(body.model);
+      target.provider.assertConfigured();
+      resolvedModel = target.modelId;
     }
   } catch (err) {
     return NextResponse.json(
@@ -191,7 +194,7 @@ export async function POST(req: Request) {
   }
 
   const baseMsgCount = await countHydratedMessagesForThread(threadId);
-  const model = resolveDeepSeekModel(body.model);
+  const model = resolvedModel;
 
   const previousStatus = task?.status;
 

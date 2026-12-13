@@ -87,10 +87,48 @@ export const SubmitPlanArgsSchema = z.object({
 
 export type SubmitPlanArgs = z.infer<typeof SubmitPlanArgsSchema>;
 
-export function createReadOnlySandboxTools(session: SandboxSession) {
+export const PLAN_MODE_FORBIDDEN_TOOLS = new Set<string>([
+  "edit_file",
+  "write_file",
+  "run_command",
+  "git_diff",
+  "update_plan",
+]);
+
+export const AGENT_MODE_FORBIDDEN_TOOLS = new Set<string>(["submit_plan"]);
+
+/**
+ * 统一工具集模式下（所有模式绑定完全一致的工具 Schema 以保护 Prompt KV Cache 前缀），
+ * 在工具执行期强制校验当前模式权限。
+ */
+export function getModeToolGuardError(
+  toolName: string,
+  mode: "agent" | "plan"
+): string | null {
+  if (mode === "plan" && PLAN_MODE_FORBIDDEN_TOOLS.has(toolName)) {
+    return `当前处于 /plan 只读规划模式，禁止调用 ${toolName}。请仅使用只读工具（list_files / search_code / read_file）或 ask_user_question 完成调研，信息充分后调用 submit_plan 提交完整的 implement.md 规划文档。`;
+  }
+  if (mode === "agent" && AGENT_MODE_FORBIDDEN_TOOLS.has(toolName)) {
+    return "当前处于 Agent 编码模式，禁止调用 submit_plan（该工具仅用于 /plan 只读规划模式）。如需分步规划请调用 update_plan，或直接实施代码改动并向用户回复结果。";
+  }
+  return null;
+}
+
+function requireSandboxSession(
+  session: SandboxSession | undefined,
+  toolName: string
+): SandboxSession {
+  if (!session) {
+    throw new Error(`当前上下文未绑定活跃沙箱，无法执行工具 ${toolName}。`);
+  }
+  return session;
+}
+
+export function createReadOnlySandboxTools(session?: SandboxSession) {
   const listFilesTool = tool(
     async ({ directory, maxDepth }) => {
-      const files = await session.listFiles(directory ?? ".", maxDepth ?? 4);
+      const liveSession = requireSandboxSession(session, "list_files");
+      const files = await liveSession.listFiles(directory ?? ".", maxDepth ?? 4);
       if (files.length === 0) {
         return "（目录下未找到文件）";
       }
@@ -118,7 +156,8 @@ export function createReadOnlySandboxTools(session: SandboxSession) {
 
   const searchCodeTool = tool(
     async ({ query, directory }) => {
-      const targetDir = resolveRepoPath(session.repoDir, directory ?? ".");
+      const liveSession = requireSandboxSession(session, "search_code");
+      const targetDir = resolveRepoPath(liveSession.repoDir, directory ?? ".");
       // 优先使用 rg，不存在时降级 grep -rn
       const cmd = [
         `if command -v rg >/dev/null 2>&1; then`,
@@ -128,12 +167,12 @@ export function createReadOnlySandboxTools(session: SandboxSession) {
         `fi`,
       ].join(" ");
 
-      const res = await session.exec(cmd, {
-        cwd: session.repoDir,
+      const res = await liveSession.exec(cmd, {
+        cwd: liveSession.repoDir,
         timeoutMs: 20_000,
       });
 
-      const prefix = `${session.repoDir.replace(/\/$/, "")}/`;
+      const prefix = `${liveSession.repoDir.replace(/\/$/, "")}/`;
       const output = res.stdout
         .split(/\r?\n/)
         .map((line) => (line.startsWith(prefix) ? line.slice(prefix.length) : line))
@@ -158,7 +197,8 @@ export function createReadOnlySandboxTools(session: SandboxSession) {
 
   const readFileTool = tool(
     async ({ path, startLine, endLine }) => {
-      const content = await session.readFile(path);
+      const liveSession = requireSandboxSession(session, "read_file");
+      const content = await liveSession.readFile(path);
       const lines = content.split(/\r?\n/);
       const start = Math.max(1, startLine ?? 1);
       const end = Math.min(lines.length, endLine ?? start + 249);
@@ -195,10 +235,11 @@ export function createReadOnlySandboxTools(session: SandboxSession) {
   return [listFilesTool, searchCodeTool, readFileTool];
 }
 
-export function createWriteSandboxTools(session: SandboxSession) {
+export function createWriteSandboxTools(session?: SandboxSession) {
   const editFileTool = tool(
     async ({ path, oldText, newText }) => {
-      const current = await session.readFile(path);
+      const liveSession = requireSandboxSession(session, "edit_file");
+      const current = await liveSession.readFile(path);
       const firstIdx = current.indexOf(oldText);
       if (firstIdx === -1) {
         return `编辑失败：在 ${path} 中未找到完全匹配的 oldText，请先调用 read_file 核对精确文本和缩进。`;
@@ -212,13 +253,13 @@ export function createWriteSandboxTools(session: SandboxSession) {
         current.slice(0, firstIdx) +
         newText +
         current.slice(firstIdx + oldText.length);
-      await session.writeFile(path, updated);
+      await liveSession.writeFile(path, updated);
       return `已成功局部更新 ${path}。`;
     },
     {
       name: "edit_file",
       description:
-        "对仓库内已有文件进行精准局部替换（将唯一匹配的 oldText 替换为 newText）。优先使用此工具修改现有文件。",
+        "对仓库内已有文件进行精准局部替换（将唯一匹配的 oldText 替换为 newText）。优先使用此工具修改现有文件（仅 Agent 编码模式可用，/plan 只读模式禁止调用）。",
       schema: z.object({
         path: z.string().min(1).describe("相对仓库根目录的文件路径"),
         oldText: z.string().min(1).describe("文件中必须精确且唯一存在的原始片段"),
@@ -229,13 +270,14 @@ export function createWriteSandboxTools(session: SandboxSession) {
 
   const writeFileTool = tool(
     async ({ path, content }) => {
-      await session.writeFile(path, content);
+      const liveSession = requireSandboxSession(session, "write_file");
+      await liveSession.writeFile(path, content);
       return `已成功写入 ${path}（${content.length} 字符）。`;
     },
     {
       name: "write_file",
       description:
-        "新建文件或完整覆写文件。仅用于创建新文件或大幅重构小文件，修改大文件请优先用 edit_file。",
+        "新建文件或完整覆写文件。仅用于创建新文件或大幅重构小文件，修改大文件请优先用 edit_file（仅 Agent 编码模式可用，/plan 只读模式禁止调用）。",
       schema: z.object({
         path: z.string().min(1).describe("相对仓库根目录的文件路径"),
         content: z.string().describe("完整文件内容"),
@@ -245,9 +287,10 @@ export function createWriteSandboxTools(session: SandboxSession) {
 
   const runCommandTool = tool(
     async ({ command, timeoutSeconds }) => {
+      const liveSession = requireSandboxSession(session, "run_command");
       const timeoutMs = Math.min(Math.max(timeoutSeconds ?? 60, 5), 120) * 1000;
-      const res = await session.exec(command, {
-        cwd: session.repoDir,
+      const res = await liveSession.exec(command, {
+        cwd: liveSession.repoDir,
         timeoutMs,
       });
 
@@ -263,7 +306,7 @@ export function createWriteSandboxTools(session: SandboxSession) {
     {
       name: "run_command",
       description:
-        "在云端沙箱的仓库目录中执行非交互式 Shell 命令（如安装依赖、运行 typecheck / build / test / lint）。不要运行长时间阻塞的 dev server。",
+        "在云端沙箱的仓库目录中执行非交互式 Shell 命令（如安装依赖、运行 typecheck / build / test / lint）。不要运行长时间阻塞的 dev server（仅 Agent 编码模式可用，/plan 只读模式禁止调用）。",
       schema: z.object({
         command: z.string().min(1).describe("要执行的 bash 命令"),
         timeoutSeconds: z
@@ -279,8 +322,9 @@ export function createWriteSandboxTools(session: SandboxSession) {
 
   const gitDiffTool = tool(
     async () => {
-      const files = await session.getChangedFiles();
-      const diff = await session.getGitDiff();
+      const liveSession = requireSandboxSession(session, "git_diff");
+      const files = await liveSession.getChangedFiles();
+      const diff = await liveSession.getGitDiff();
       if (files.length === 0 && !diff) {
         return "当前工作区没有任何文件改动。";
       }
@@ -289,7 +333,8 @@ export function createWriteSandboxTools(session: SandboxSession) {
     },
     {
       name: "git_diff",
-      description: "查看当前沙箱仓库的 git status 和 unified diff，用于提交前自检。",
+      description:
+        "查看当前沙箱仓库的 git status 和 unified diff，用于提交前自检（仅 Agent 编码模式可用，/plan 只读模式禁止调用）。",
       schema: z.object({}),
     }
   );
@@ -316,7 +361,7 @@ export function createUpdatePlanTool() {
     {
       name: "update_plan",
       description:
-        "当遇到较复杂的多文件改动或新功能开发时，用于制定并实时更新分步执行计划（pending / in_progress / completed），让用户清晰看到你的规划与推进进度。",
+        "当遇到较复杂的多文件改动或新功能开发时，用于制定并实时更新分步执行计划（pending / in_progress / completed），让用户清晰看到你的规划与推进进度（仅 Agent 编码模式可用，/plan 只读模式禁止调用）。",
       schema: UpdatePlanArgsSchema,
     }
   );
@@ -329,27 +374,23 @@ export function createSubmitPlanTool() {
     {
       name: "submit_plan",
       description:
-        "在 /plan 规划模式下，完成代码探索和必要澄清后，提交完整的 implement.md 实施规划文档供用户审阅。调用此工具后将暂停等待用户决定确认实施或继续修改规划。",
+        "仅在 /plan 规划模式下可用：完成代码探索和必要澄清后，提交完整的 implement.md 实施规划文档供用户审阅。调用此工具后将暂停等待用户决定确认实施或继续修改规划。",
       schema: SubmitPlanArgsSchema,
     }
   );
 }
 
-export function createAgentTools(
-  session: SandboxSession,
-  mode: "agent" | "plan"
-) {
-  const readOnly = createReadOnlySandboxTools(session);
-  const askUser = createAskUserQuestionTool();
-
-  if (mode === "plan") {
-    return [...readOnly, askUser, createSubmitPlanTool()];
-  }
-
+/**
+ * 始终返回顺序严格固定、包含全部 10 个工具的完整工具集（无论当前处于 agent 还是 plan 模式）。
+ * 保持每次 LLM 请求的 `tools` JSON Schema 前缀 100% 字节一致，避免模式切换或收尾时触发 Prompt KV Cache 失效；
+ * 实际模式权限由 `getModeToolGuardError()` 在工具执行节点严格拦截。
+ */
+export function createAgentTools(session?: SandboxSession) {
   return [
-    ...readOnly,
+    ...createReadOnlySandboxTools(session),
     ...createWriteSandboxTools(session),
     createUpdatePlanTool(),
-    askUser,
+    createSubmitPlanTool(),
+    createAskUserQuestionTool(),
   ];
 }

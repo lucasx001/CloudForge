@@ -15,7 +15,7 @@ import {
   upsertAgentTask,
 } from "@/lib/db";
 import { mintRepoScopedTokenForUser } from "@/lib/github-app/client";
-import { getDeepSeekApiKey, resolveDeepSeekModel } from "@/lib/llm/deepseek";
+import { resolveLlmModel, resolveLlmTarget } from "@/lib/llm/registry";
 import { getE2BApiKey } from "@/lib/sandbox/e2b-provider";
 import { getSandboxProvider } from "@/lib/sandbox/registry";
 import { conversationCacheTag } from "@/lib/server/session-cache";
@@ -151,9 +151,12 @@ export async function dispatchAgentTurnAction(
   const body = parsed.data;
   const turnInput = body.message;
 
+  let resolvedModel: string;
   try {
     assertTriggerConfigured();
-    getDeepSeekApiKey();
+    const target = resolveLlmTarget(body.model);
+    target.provider.assertConfigured();
+    resolvedModel = target.modelId;
     if (getSandboxProvider().name === "e2b") {
       getE2BApiKey();
     }
@@ -265,7 +268,7 @@ export async function dispatchAgentTurnAction(
 
   const effectiveBaseBranch =
     existingTask?.base_branch?.trim() || body.baseBranch?.trim() || undefined;
-  const model = resolveDeepSeekModel(body.model);
+  const model = resolvedModel;
   const displayPrompt =
     slashCommand === "plan" ? `/plan ${turnInput}` : turnInput;
 
@@ -393,10 +396,13 @@ export async function dispatchAgentResumeAction(
     }
   }
 
+  let resolvedModel = resolveLlmModel(body.model);
   try {
     assertTriggerConfigured();
     if (LLM_RESUMING_ACTIONS.has(action)) {
-      getDeepSeekApiKey();
+      const target = resolveLlmTarget(body.model);
+      target.provider.assertConfigured();
+      resolvedModel = target.modelId;
     }
   } catch (err) {
     return {
@@ -458,7 +464,7 @@ export async function dispatchAgentResumeAction(
   }
 
   const baseMsgCount = await countHydratedMessagesForThread(threadId);
-  const model = resolveDeepSeekModel(body.model);
+  const model = resolvedModel;
   const previousStatus = task?.status;
 
   updateTag(conversationCacheTag(threadId));

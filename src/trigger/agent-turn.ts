@@ -5,7 +5,7 @@ import { parseGitHubRepoUrl } from "@/lib/code-agent/github";
 import { createUnifiedAgentUiStream } from "@/lib/code-agent/ui-stream";
 import { clearAgentTaskActiveRun, getAgentTaskById } from "@/lib/db";
 import { mintRepoScopedTokenForUser } from "@/lib/github-app/client";
-import { resolveDeepSeekModel } from "@/lib/llm/deepseek";
+import { resolveLlmModel } from "@/lib/llm/registry";
 import {
   type AgentResumePayload,
   getUnifiedAgentGraph,
@@ -74,7 +74,7 @@ export const cloudforgeAgentTurnTask = task({
   },
   run: async (payload: AgentTurnTaskPayload, { ctx, signal }) => {
     const runId = ctx.run.id;
-    const model = resolveDeepSeekModel(payload.model);
+    const model = resolveLlmModel(payload.model);
 
     logger.info("Starting CloudForge LangGraph turn", {
       runId,

@@ -12,8 +12,7 @@ import {
   getAgentTaskById,
   updateAgentTaskStatus,
 } from "@/lib/db";
-import { extractChunkText, extractReasoningText } from "@/lib/llm/deepseek";
-import { createDsmlStreamFilter } from "@/lib/llm/dsml";
+import { getAllLlmSecrets, resolveLlmTarget } from "@/lib/llm/registry";
 import { redactSecrets } from "@/lib/sandbox/types";
 import {
   type AgentTurnMode,
@@ -66,12 +65,13 @@ export function createUnifiedAgentUiStream({
   input,
   onFatalError,
 }: CreateUnifiedAgentUiStreamParams): ReadableStream<CloudForgeUIMessageChunk> {
+  const { provider, modelId } = resolveLlmTarget(model);
   const effectiveToken = githubToken?.trim() || undefined;
   const secrets = [
     effectiveToken,
     effectiveToken ? encodeURIComponent(effectiveToken) : undefined,
     process.env.E2B_API_KEY,
-    process.env.DEEPSEEK_API_KEY,
+    ...getAllLlmSecrets(),
     process.env.GITHUB_APP_CLIENT_SECRET,
     process.env.TRIGGER_SECRET_KEY,
   ];
@@ -93,9 +93,8 @@ export function createUnifiedAgentUiStream({
       let activeReasoningId: string | null = null;
       const toolStepMap = new Map<string, number>();
 
-      // 流式过滤 DeepSeek 可能泄漏的 DSML 工具调用原始标记（<｜DSML｜...> / <｜｜DSML｜｜...>）
-      const textDsmlFilter = createDsmlStreamFilter();
-      const reasoningDsmlFilter = createDsmlStreamFilter();
+      // 由对应 LlmProvider 提供的有状态流式解析器（屏蔽不同厂商思考块字段与协议过滤差异）
+      const streamParser = provider.createStreamParser();
 
       // Reconcile live checklist (update_plan) & implement.md doc (submit_plan) in-place per turn
       const livePlanPartId = `plan-${crypto.randomUUID()}`;
@@ -133,38 +132,25 @@ export function createUnifiedAgentUiStream({
       };
 
       const closeActiveReasoning = () => {
-        const trailing = reasoningDsmlFilter.flush();
-        if (trailing && activeReasoningId) {
-          writer.write({
-            type: "reasoning-delta",
-            id: activeReasoningId,
-            delta: trailing,
-          });
-        }
         if (!activeReasoningId) return;
         writer.write({ type: "reasoning-end", id: activeReasoningId });
         activeReasoningId = null;
       };
 
       const closeActiveText = () => {
-        const trailing = textDsmlFilter.flush();
-        if (trailing) {
-          if (!activeTextId) {
-            activeTextId = `text-${crypto.randomUUID()}`;
-            writer.write({ type: "text-start", id: activeTextId });
-          }
-          writer.write({
-            type: "text-delta",
-            id: activeTextId,
-            delta: trailing,
-          });
-        }
         if (!activeTextId) return;
         writer.write({ type: "text-end", id: activeTextId });
         activeTextId = null;
       };
 
       const closeActiveSegments = () => {
+        const trailing = streamParser.flush();
+        if (trailing.reasoningDelta) {
+          emitReasoningDelta(redactSecrets(trailing.reasoningDelta, secrets));
+        }
+        if (trailing.textDelta) {
+          emitTextDelta(redactSecrets(trailing.textDelta, secrets));
+        }
         closeActiveReasoning();
         closeActiveText();
       };
@@ -172,12 +158,12 @@ export function createUnifiedAgentUiStream({
       try {
         writer.write({
           type: "start",
-          messageMetadata: { model, threadId },
+          messageMetadata: { model: modelId, threadId },
         });
 
         writer.write({
           type: "data-meta",
-          data: { threadId, model, authMode },
+          data: { threadId, model: modelId, authMode },
           transient: true,
         });
 
@@ -186,7 +172,7 @@ export function createUnifiedAgentUiStream({
         const graphStream = await unifiedGraph.stream(input as never, {
           configurable: {
             thread_id: threadId,
-            model,
+            model: modelId,
             ...(effectiveToken ? { githubToken: effectiveToken } : {}),
           },
           recursionLimit: resolveGraphRecursionLimit(),
@@ -210,7 +196,7 @@ export function createUnifiedAgentUiStream({
               writer.write({
                 type: "message-metadata",
                 messageMetadata: {
-                  model,
+                  model: modelId,
                   threadId,
                   turnMode: customEvent.mode,
                 },
@@ -230,6 +216,7 @@ export function createUnifiedAgentUiStream({
                     status: s.status,
                   })),
                 },
+                // 将JS对象转换为sse stream；前端再针对该stream进行解析
               });
               continue;
             }
@@ -400,29 +387,26 @@ export function createUnifiedAgentUiStream({
                 ? metadata.langgraph_node
                 : "";
 
-            const tokenDelta = redactSecrets(extractChunkText(chunk), secrets);
-            const reasoningDelta = redactSecrets(
-              extractReasoningText(chunk),
-              secrets
-            );
-
-            if (chunk.usage_metadata) {
+            const stepUsage = provider.extractMessageUsage(chunk);
+            if (stepUsage) {
               usage = {
-                inputTokens: chunk.usage_metadata.input_tokens,
-                outputTokens: chunk.usage_metadata.output_tokens,
-                totalTokens: chunk.usage_metadata.total_tokens,
+                inputTokens: stepUsage.inputTokens,
+                outputTokens: stepUsage.outputTokens,
+                totalTokens: stepUsage.totalTokens,
               };
             }
 
             if (node === "agent") {
+              const { reasoningDelta, textDelta } =
+                streamParser.pushChunk(chunk);
               if (reasoningDelta) {
-                const safeReasoning = reasoningDsmlFilter.push(reasoningDelta);
+                const safeReasoning = redactSecrets(reasoningDelta, secrets);
                 if (safeReasoning) {
                   emitReasoningDelta(safeReasoning);
                 }
               }
-              if (tokenDelta) {
-                const safeText = textDsmlFilter.push(tokenDelta);
+              if (textDelta) {
+                const safeText = redactSecrets(textDelta, secrets);
                 if (safeText) {
                   emitTextDelta(safeText);
                 }
@@ -507,7 +491,7 @@ export function createUnifiedAgentUiStream({
           type: "finish",
           finishReason: "stop",
           messageMetadata: {
-            model,
+            model: modelId,
             threadId,
             ...(turnMode ? { turnMode } : {}),
             ...(usage ? { usage } : {}),

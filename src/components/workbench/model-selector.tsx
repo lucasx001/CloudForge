@@ -14,7 +14,7 @@ import {
 import { cn } from "@/lib/utils";
 import {
   getDisabledPlaceholderProviders,
-  getEnabledProviderModels,
+  getEnabledProviders,
 } from "@/lib/workbench/models";
 import {
   useWorkbenchStore,
@@ -33,8 +33,8 @@ export const ModelSelector = React.memo(function ModelSelector({
   const storeApi = useWorkbenchStoreApi();
   const activeModel = useWorkbenchStore((s) => s.activeModel);
 
-  const deepseekModels = useMemo(
-    () => getEnabledProviderModels(activeModel),
+  const enabledProviders = useMemo(
+    () => getEnabledProviders(activeModel),
     [activeModel]
   );
   const placeholderProviders = useMemo(
@@ -83,43 +83,50 @@ export const ModelSelector = React.memo(function ModelSelector({
         sideOffset={8}
         className="w-64 min-w-64 rounded-xl border border-border bg-popover p-1.5 shadow-lg ring-0"
       >
-        <DropdownMenuGroup>
-          <DropdownMenuLabel className="flex items-center justify-between px-2.5 py-1.5 text-[11px] font-medium tracking-wide text-muted-foreground">
-            <span>DeepSeek</span>
-            <span className="inline-flex items-center gap-1 text-[10px] font-normal text-emerald-600 dark:text-emerald-400">
-              <span className="size-1.5 rounded-full bg-emerald-500" />
-              已启用
-            </span>
-          </DropdownMenuLabel>
+        {enabledProviders.map((provider, providerIdx) => (
+          <React.Fragment key={provider.id}>
+            {providerIdx > 0 ? (
+              <DropdownMenuSeparator className="my-1.5 bg-border" />
+            ) : null}
+            <DropdownMenuGroup>
+              <DropdownMenuLabel className="flex items-center justify-between px-2.5 py-1.5 text-[11px] font-medium tracking-wide text-muted-foreground">
+                <span>{provider.name}</span>
+                <span className="inline-flex items-center gap-1 text-[10px] font-normal text-emerald-600 dark:text-emerald-400">
+                  <span className="size-1.5 rounded-full bg-emerald-500" />
+                  已启用
+                </span>
+              </DropdownMenuLabel>
 
-          {deepseekModels.map((model) => {
-            const isSelected = model.id === activeModel;
-            return (
-              <DropdownMenuItem
-                key={model.id}
-                onSelect={() => handleSelectModel(model.id)}
-                className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2"
-              >
-                <div className="flex min-w-0 flex-col gap-0.5">
-                  <span className="truncate font-mono text-xs font-medium">
-                    {model.label}
-                  </span>
-                  {model.description ? (
-                    <span className="truncate text-[11px] text-muted-foreground">
-                      {model.description}
-                    </span>
-                  ) : null}
-                </div>
-                <Check
-                  className={cn(
-                    "size-3.5 shrink-0 transition-opacity",
-                    isSelected ? "opacity-100" : "opacity-0"
-                  )}
-                />
-              </DropdownMenuItem>
-            );
-          })}
-        </DropdownMenuGroup>
+              {provider.models.map((model) => {
+                const isSelected = model.id === activeModel;
+                return (
+                  <DropdownMenuItem
+                    key={model.id}
+                    onSelect={() => handleSelectModel(model.id)}
+                    className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2"
+                  >
+                    <div className="flex min-w-0 flex-col gap-0.5">
+                      <span className="truncate font-mono text-xs font-medium">
+                        {model.label}
+                      </span>
+                      {model.description ? (
+                        <span className="truncate text-[11px] text-muted-foreground">
+                          {model.description}
+                        </span>
+                      ) : null}
+                    </div>
+                    <Check
+                      className={cn(
+                        "size-3.5 shrink-0 transition-opacity",
+                        isSelected ? "opacity-100" : "opacity-0"
+                      )}
+                    />
+                  </DropdownMenuItem>
+                );
+              })}
+            </DropdownMenuGroup>
+          </React.Fragment>
+        ))}
 
         <DropdownMenuSeparator className="my-1.5 bg-border" />
 

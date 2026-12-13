@@ -14,8 +14,8 @@ import {
   SubmitPlanArgsSchema,
   UpdatePlanArgsSchema,
 } from "@/lib/code-agent/tools";
-import { extractMessageText } from "@/lib/llm/deepseek";
-import { stripDsmlMarkup } from "@/lib/llm/dsml";
+import { extractMessageText } from "@/lib/llm/message-utils";
+import { cleanTextAcrossProviders } from "@/lib/llm/registry";
 
 /**
  * 将 LangGraph Checkpointer 持久化保存的 BaseMessage 序列还原为前端 AI SDK UIMessage 数组，
@@ -68,9 +68,10 @@ export function hydrateCheckpointMessages(
 
     if (HumanMessage.isInstance(msg)) {
       const text = extractMessageText(msg.content).trim();
-      // 跳过由 ensure_workspace / finalize_plan 自动注入的内部提示消息
+      // 跳过由 ensure_workspace / prepare_turn / finalize_plan 自动注入的内部提示消息
       if (
         !text ||
+        msg.additional_kwargs?.cloudforge_internal === true ||
         text.startsWith("[云端沙箱已就绪]") ||
         text.startsWith("[系统提示]")
       ) {
@@ -113,7 +114,9 @@ export function hydrateCheckpointMessages(
 
     if (AIMessage.isInstance(msg)) {
       const target = ensureAssistant(msg.id || `assistant-${threadId}-${i}`);
-      const text = stripDsmlMarkup(extractMessageText(msg.content)).trim();
+      const text = cleanTextAcrossProviders(
+        extractMessageText(msg.content)
+      ).trim();
       const synthPlanMeta = (
         msg.additional_kwargs as
           | {
@@ -152,6 +155,13 @@ export function hydrateCheckpointMessages(
         const args = (call.args ?? {}) as Record<string, unknown>;
 
         if (call.name === "update_plan") {
+          const toolOut = toolOutputs.get(callId);
+          if (
+            toolOut &&
+            (toolOut.startsWith("当前处于 ") || toolOut.startsWith("参数错误："))
+          ) {
+            continue;
+          }
           const parsed = UpdatePlanArgsSchema.safeParse(args);
           if (parsed.success) {
             const existingIdx = target.parts.findIndex(
@@ -175,6 +185,14 @@ export function hydrateCheckpointMessages(
         }
 
         if (call.name === "submit_plan") {
+          const toolOut = toolOutputs.get(callId);
+          if (
+            toolOut &&
+            (toolOut.startsWith("当前处于 ") ||
+              toolOut.startsWith("提交规划失败"))
+          ) {
+            continue;
+          }
           const parsed = SubmitPlanArgsSchema.safeParse(args);
           if (parsed.success) {
             target.parts.push({
