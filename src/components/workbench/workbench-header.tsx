@@ -33,11 +33,13 @@ import {
 } from "@/stores/workbench-store-provider";
 
 export interface WorkbenchHeaderProps {
+  activeBindThreadId?: string | null;
   running?: boolean;
   hasError?: boolean;
 }
 
 export const WorkbenchHeader = React.memo(function WorkbenchHeader({
+  activeBindThreadId = null,
   running = false,
   hasError = false,
 }: WorkbenchHeaderProps) {
@@ -87,8 +89,8 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
     }))
   );
 
-  // 优先以当前路由的 `routeThreadId` 为准，避免切换会话首帧误读上一个会话的状态或 diff 面板开关
-  const effectiveThreadId = routeThreadId ?? storeThreadId;
+  // 优先以当前绑定的 `activeBindThreadId` / `routeThreadId` 为准，避免切换或新建会话首帧误读上一个会话的状态
+  const effectiveThreadId = activeBindThreadId ?? routeThreadId ?? storeThreadId;
   const isStoreSynced = Boolean(
     effectiveThreadId && storeThreadId === effectiveThreadId
   );
@@ -146,20 +148,31 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
   const activeStatusMeta = useMemo(
     () =>
       resolveActiveSessionStatusMeta({
-        running,
-        hasError,
-        sessionInitStatus,
-        pendingInterrupt,
+        running: Boolean(
+          running &&
+            effectiveThreadId &&
+            activeBindThreadId === effectiveThreadId
+        ),
+        hasError: Boolean(
+          hasError &&
+            effectiveThreadId &&
+            activeBindThreadId === effectiveThreadId
+        ),
+        sessionInitStatus: isStoreSynced ? sessionInitStatus : "ready",
+        pendingInterrupt: isStoreSynced ? pendingInterrupt : null,
         activePrState,
         activePrNumber,
         activeSessionStatus,
         hasSandbox: Boolean(sandboxMeta),
       }),
     [
+      activeBindThreadId,
       activePrNumber,
       activePrState,
       activeSessionStatus,
+      effectiveThreadId,
       hasError,
+      isStoreSynced,
       pendingInterrupt,
       running,
       sandboxMeta,

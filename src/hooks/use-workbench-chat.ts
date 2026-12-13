@@ -114,9 +114,13 @@ export function useWorkbenchChat() {
       ? decodeURIComponent(params.threadId)
       : null;
 
-  // 新建会话在等待 DB `created` 落库并 router.push 之前的临时绑定 ID
+  // 新建会话在等待 DB `created` 落库并完成 router.push 跳转之前的临时绑定 ID
   const [creatingThreadId, setCreatingThreadId] = useState<string | null>(null);
   const pendingCreateNavigationRef = useRef<string | null>(null);
+  // 响应式记录正在初始化沙箱的会话集合，确保初始化结束后 ConversationRouteView 可靠重新同步
+  const [initializingThreadIds, setInitializingThreadIds] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
 
   // 按 threadId 管理独立的 AI SDK Chat 实例池（仅在删除/登出/超上限空闲回收时销毁）
   const chatPoolRef = useRef<Map<string, ChatPoolEntry>>(new Map());
@@ -130,7 +134,37 @@ export function useWorkbenchChat() {
   const mergedToastShownRef = useRef<Set<string>>(new Set());
   const initControllersRef = useRef<Map<string, AbortController>>(new Map());
 
-  const activeBindThreadId = routeThreadId ?? creatingThreadId;
+  // 优先绑定正在新建中的会话，避免在旧会话页点击「新建会话」时 activeChat 仍停留在旧会话
+  const activeBindThreadId = creatingThreadId ?? routeThreadId;
+  const activeBindThreadIdRef = useRef<string | null>(activeBindThreadId);
+  activeBindThreadIdRef.current = activeBindThreadId;
+
+  const setSessionInitializingFlag = useCallback(
+    (threadId: string, active: boolean) => {
+      setInitializingThreadIds((prev) => {
+        const has = prev.has(threadId);
+        if (has === active) return prev;
+        const next = new Set(prev);
+        if (active) {
+          next.add(threadId);
+        } else {
+          next.delete(threadId);
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  // 等待 router.push 真正落地到新建会话路由后再释放 creatingThreadId，消除过渡帧回跳旧路由的竞态
+  useEffect(() => {
+    if (creatingThreadId && routeThreadId === creatingThreadId) {
+      if (pendingCreateNavigationRef.current === creatingThreadId) {
+        pendingCreateNavigationRef.current = null;
+      }
+      setCreatingThreadId(null);
+    }
+  }, [creatingThreadId, routeThreadId]);
 
   /**
    * 原子更新指定会话在 TanStack Query 缓存中的快照（前台/后台会话通用）。
@@ -687,8 +721,10 @@ export function useWorkbenchChat() {
   }, [storeApi]);
 
   const isInitializingSession = useCallback(
-    (threadId: string) => initControllersRef.current.has(threadId),
-    []
+    (threadId: string) =>
+      initializingThreadIds.has(threadId) ||
+      initControllersRef.current.has(threadId),
+    [initializingThreadIds]
   );
 
   const isThreadStreaming = useCallback((threadId: string) => {
@@ -813,7 +849,22 @@ export function useWorkbenchChat() {
       const sessionId = data.session.id;
       const store = storeApi.getState();
 
+      // 正在新建另一个会话并等待跳转时，绝不允许旧路由快照抢占或覆写全局激活会话状态
+      if (
+        pendingCreateNavigationRef.current &&
+        pendingCreateNavigationRef.current !== sessionId
+      ) {
+        return;
+      }
+
       if (initControllersRef.current.has(sessionId)) {
+        return;
+      }
+
+      // 若该快照不属于当前绑定路由（例如路由切换间隙旧页面刚返回的请求），仅更新列表元信息，禁止覆写活跃会话
+      const boundThreadId = activeBindThreadIdRef.current;
+      if (boundThreadId && boundThreadId !== sessionId) {
+        store.upsertLocalSession(data.session);
         return;
       }
 
@@ -916,7 +967,11 @@ export function useWorkbenchChat() {
       const shortId =
         threadId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 8) || "task";
       const baseBranch = customBaseBranch?.trim() || repo.defaultBranch;
-      const now = Date.now();
+      const maxExistingUpdatedAt = store.sessions.reduce(
+        (max, item) => (item.updatedAt > max ? item.updatedAt : max),
+        0
+      );
+      const now = Math.max(Date.now(), maxExistingUpdatedAt + 1);
 
       const optimisticSession: SessionItem = {
         id: threadId,
@@ -933,6 +988,7 @@ export function useWorkbenchChat() {
       };
 
       pendingCreateNavigationRef.current = threadId;
+      activeBindThreadIdRef.current = threadId;
       setCreatingThreadId(threadId);
       dirtyThreadsRef.current.add(threadId);
       store.setNewSessionDialogOpen(false);
@@ -953,6 +1009,7 @@ export function useWorkbenchChat() {
 
       const controller = new AbortController();
       initControllersRef.current.set(threadId, controller);
+      setSessionInitializingFlag(threadId, true);
       let didNavigateToConversation = false;
 
       try {
@@ -984,22 +1041,33 @@ export function useWorkbenchChat() {
 
         const handleEvent = (ev: SessionStreamEvent) => {
           const latest = storeApi.getState();
-          const isActive = latest.threadId === threadId;
+          const isActive =
+            latest.threadId === threadId ||
+            activeBindThreadIdRef.current === threadId;
+          const localExisting = latest.sessions.find((s) => s.id === threadId);
 
           if (ev.type === "created" && ev.session) {
-            latest.upsertLocalSession(ev.session);
+            // 保留单调递增时间戳，避免客户端与服务端时钟偏差把刚创建的会话挤到第二位
+            const mergedCreated: SessionItem = {
+              ...ev.session,
+              createdAt: Math.max(
+                ev.session.createdAt,
+                localExisting?.createdAt ?? 0
+              ),
+              updatedAt: Math.max(
+                ev.session.updatedAt,
+                localExisting?.updatedAt ?? 0
+              ),
+            };
+            latest.upsertLocalSession(mergedCreated);
             updateQueryCacheSnapshot(threadId, {
-              session: ev.session,
+              session: mergedCreated,
               messages: [],
               sandboxMeta: null,
             });
             if (!didNavigateToConversation) {
               didNavigateToConversation = true;
-              if (pendingCreateNavigationRef.current === threadId) {
-                pendingCreateNavigationRef.current = null;
-              }
               router.push(`/conversations/${encodeURIComponent(threadId)}`);
-              setCreatingThreadId((prev) => (prev === threadId ? null : prev));
             }
             return;
           }
@@ -1010,7 +1078,7 @@ export function useWorkbenchChat() {
             latest.patchLocalSession(threadId, {
               status: nextStatus,
               ...(ev.sandboxId ? { sandboxId: ev.sandboxId } : {}),
-              updatedAt: Date.now(),
+              updatedAt: Math.max(Date.now(), localExisting?.updatedAt ?? 0),
             });
             if (isActive && ev.message) {
               latest.setSessionInitState(nextStatus, ev.message);
@@ -1019,19 +1087,39 @@ export function useWorkbenchChat() {
           }
 
           if (ev.type === "ready" && ev.session) {
-            latest.upsertLocalSession(ev.session);
+            const mergedReady: SessionItem = {
+              ...ev.session,
+              createdAt: Math.max(
+                ev.session.createdAt,
+                localExisting?.createdAt ?? 0
+              ),
+              updatedAt: Math.max(
+                ev.session.updatedAt,
+                localExisting?.updatedAt ?? 0,
+                Date.now()
+              ),
+            };
+            latest.upsertLocalSession(mergedReady);
             dirtyThreadsRef.current.delete(threadId);
             if (isActive) {
-              if (ev.sandboxMeta) {
+              if (latest.threadId !== threadId) {
+                latest.hydrateActiveSession({
+                  session: mergedReady,
+                  sandboxMeta: ev.sandboxMeta ?? null,
+                  changedFiles: [],
+                  diffText: "",
+                  pendingInterrupt: null,
+                });
+              } else if (ev.sandboxMeta) {
                 latest.setSandboxMeta(ev.sandboxMeta);
               }
               latest.setSessionInitState(
                 "ready",
-                `E2B 沙箱已就绪（${ev.session.repoFullName} · ${ev.session.workBranch ?? ""}），可直接提问、使用 /plan 规划或改代码`
+                `E2B 沙箱已就绪（${mergedReady.repoFullName} · ${mergedReady.workBranch ?? ""}），可直接提问、使用 /plan 规划或改代码`
               );
             }
             updateQueryCacheSnapshot(threadId, {
-              session: ev.session,
+              session: mergedReady,
               sandboxMeta: ev.sandboxMeta ?? null,
             });
             return;
@@ -1041,7 +1129,7 @@ export function useWorkbenchChat() {
             const errMsg = ev.error || "初始化 E2B 云端沙箱失败";
             latest.patchLocalSession(threadId, {
               status: "failed",
-              updatedAt: Date.now(),
+              updatedAt: Math.max(Date.now(), localExisting?.updatedAt ?? 0),
             });
             if (isActive) {
               latest.setSessionInitState("error", errMsg);
@@ -1080,22 +1168,35 @@ export function useWorkbenchChat() {
         const msg =
           err instanceof Error ? err.message : "初始化 E2B 云端沙箱失败";
         const latest = storeApi.getState();
+        const localExisting = latest.sessions.find((s) => s.id === threadId);
         latest.patchLocalSession(threadId, {
           status: "failed",
-          updatedAt: Date.now(),
+          updatedAt: Math.max(Date.now(), localExisting?.updatedAt ?? 0),
         });
-        if (latest.threadId === threadId) {
+        if (
+          latest.threadId === threadId ||
+          activeBindThreadIdRef.current === threadId
+        ) {
           latest.setSessionInitState("error", msg);
         }
       } finally {
-        if (pendingCreateNavigationRef.current === threadId) {
-          pendingCreateNavigationRef.current = null;
+        if (!didNavigateToConversation) {
+          if (pendingCreateNavigationRef.current === threadId) {
+            pendingCreateNavigationRef.current = null;
+          }
+          setCreatingThreadId((prev) => (prev === threadId ? null : prev));
         }
-        setCreatingThreadId((prev) => (prev === threadId ? null : prev));
         initControllersRef.current.delete(threadId);
+        setSessionInitializingFlag(threadId, false);
       }
     },
-    [getOrCreateChat, router, storeApi, updateQueryCacheSnapshot]
+    [
+      getOrCreateChat,
+      router,
+      setSessionInitializingFlag,
+      storeApi,
+      updateQueryCacheSnapshot,
+    ]
   );
 
   const deleteSession = useCallback(
@@ -1109,7 +1210,12 @@ export function useWorkbenchChat() {
       if (initController) {
         initController.abort();
         initControllersRef.current.delete(sessionId);
+        setSessionInitializingFlag(sessionId, false);
       }
+      if (pendingCreateNavigationRef.current === sessionId) {
+        pendingCreateNavigationRef.current = null;
+      }
+      setCreatingThreadId((prev) => (prev === sessionId ? null : prev));
 
       disposeChatInstance(sessionId);
       await transport.waitForPendingDispatch(sessionId);
@@ -1173,19 +1279,77 @@ export function useWorkbenchChat() {
     storeApi,
   ]);
 
+  /**
+   * 强一致性对齐：确保发消息 / 恢复中断时 Zustand 的激活会话与当前路由绑定的 Chat 实例为同一个 threadId，
+   * 彻底杜绝将 A 会话的 threadId / repoUrl 误派发到 B 会话。
+   */
+  const resolveAlignedActiveTarget = useCallback(() => {
+    const current = storeApi.getState();
+    const targetThreadId = activeBindThreadIdRef.current ?? current.threadId;
+    if (!targetThreadId) {
+      return { store: current, targetThreadId: null };
+    }
+
+    if (current.threadId !== targetThreadId) {
+      const cached = queryClient.getQueryData<SessionDetailSnapshot>(
+        conversationQueryKey(targetThreadId)
+      );
+      const localMeta = current.sessions.find((s) => s.id === targetThreadId);
+      const targetSession =
+        cached && localMeta && localMeta.updatedAt > cached.session.updatedAt
+          ? localMeta
+          : (cached?.session ?? localMeta ?? null);
+
+      if (targetSession) {
+        const sandboxMeta =
+          cached?.sandboxMeta ??
+          (targetSession.sandboxId && targetSession.workBranch
+            ? {
+                sandboxId: targetSession.sandboxId,
+                repoFullName: targetSession.repoFullName,
+                baseBranch: targetSession.baseBranch || "main",
+                workBranch: targetSession.workBranch,
+              }
+            : null);
+        current.hydrateActiveSession({
+          session: targetSession,
+          sandboxMeta,
+          changedFiles: cached?.changedFiles ?? [],
+          diffText: cached?.diff ?? "",
+          pendingInterrupt: cached?.pendingInterrupt ?? null,
+        });
+      }
+    }
+
+    return { store: storeApi.getState(), targetThreadId };
+  }, [queryClient, storeApi]);
+
   const submitMessage = useCallback(
     async (rawText?: string) => {
-      const store = storeApi.getState();
+      const { store, targetThreadId } = resolveAlignedActiveTarget();
       const raw = (rawText ?? store.inputText).trim();
       if (!raw || runningRef.current) return;
 
-      if (!store.threadId || !store.activeRepoFullName) {
+      const targetSession = targetThreadId
+        ? store.sessions.find((s) => s.id === targetThreadId)
+        : null;
+      const targetRepoFullName =
+        store.threadId === targetThreadId
+          ? store.activeRepoFullName
+          : (targetSession?.repoFullName ?? null);
+      const targetBaseBranch =
+        store.threadId === targetThreadId
+          ? store.activeBaseBranch
+          : (targetSession?.baseBranch ?? null);
+
+      if (!targetThreadId || !targetRepoFullName) {
         store.setNewSessionDialogOpen(true);
         store.setLocalHint("请先选择一个已授权的 GitHub 仓库并新建会话。");
         return;
       }
 
       if (
+        initControllersRef.current.has(targetThreadId) ||
         store.sessionInitStatus === "initializing" ||
         store.sessionInitStatus === "cloning"
       ) {
@@ -1239,7 +1403,7 @@ export function useWorkbenchChat() {
       }
 
       clearError();
-      store.prepareStreamTurn(parsed.slashCommand, parsed.content);
+      store.prepareStreamTurn(parsed.slashCommand, parsed.content, targetThreadId);
 
       await sendMessage(
         {
@@ -1256,30 +1420,30 @@ export function useWorkbenchChat() {
             requestType: "stream",
             message: parsed.content,
             slashCommand: parsed.slashCommand,
-            threadId: store.threadId,
+            threadId: targetThreadId,
             model: store.activeModel,
-            repoUrl: `https://github.com/${store.activeRepoFullName}`,
-            baseBranch: store.activeBaseBranch || undefined,
+            repoUrl: `https://github.com/${targetRepoFullName}`,
+            baseBranch: targetBaseBranch || undefined,
           },
         }
       );
     },
-    [clearError, sendMessage, storeApi]
+    [clearError, resolveAlignedActiveTarget, sendMessage]
   );
 
   const resumePublishInterrupt = useCallback(
     async (action: PublishResumeAction) => {
-      const store = storeApi.getState();
-      if (!store.threadId || runningRef.current) return;
+      const { store, targetThreadId } = resolveAlignedActiveTarget();
+      if (!targetThreadId || runningRef.current) return;
       if (action === "revise" && !store.reviseFeedback.trim()) return;
 
       const feedback = store.reviseFeedback.trim();
-      const currentThreadId = store.threadId;
+      const currentThreadId = targetThreadId;
       const currentPrTitle = store.prTitle.trim() || undefined;
       const currentModel = store.activeModel;
 
       clearError();
-      store.prepareResumeTurn(action);
+      store.prepareResumeTurn(action, currentThreadId);
 
       const displayText =
         action === "revise"
@@ -1313,21 +1477,21 @@ export function useWorkbenchChat() {
         }
       );
     },
-    [clearError, sendMessage, storeApi]
+    [clearError, resolveAlignedActiveTarget, sendMessage]
   );
 
   const resumePlanReview = useCallback(
     async (action: PlanReviewResumeAction, feedback?: string) => {
-      const store = storeApi.getState();
-      if (!store.threadId || runningRef.current) return;
+      const { store, targetThreadId } = resolveAlignedActiveTarget();
+      if (!targetThreadId || runningRef.current) return;
       const trimmedFeedback = feedback?.trim() ?? "";
       if (action === "revise_plan" && !trimmedFeedback) return;
 
-      const currentThreadId = store.threadId;
+      const currentThreadId = targetThreadId;
       const currentModel = store.activeModel;
 
       clearError();
-      store.prepareResumeTurn(action);
+      store.prepareResumeTurn(action, currentThreadId);
 
       const displayText =
         action === "approve_plan"
@@ -1358,19 +1522,19 @@ export function useWorkbenchChat() {
         }
       );
     },
-    [clearError, sendMessage, storeApi]
+    [clearError, resolveAlignedActiveTarget, sendMessage]
   );
 
   const resumeClarification = useCallback(
     async (answers: ClarificationAnswerItem[], note?: string) => {
-      const store = storeApi.getState();
-      if (!store.threadId || runningRef.current) return;
+      const { store, targetThreadId } = resolveAlignedActiveTarget();
+      if (!targetThreadId || runningRef.current) return;
       const currentInterrupt = store.pendingInterrupt;
       if (!currentInterrupt || currentInterrupt.kind !== "clarification") {
         return;
       }
 
-      const currentThreadId = store.threadId;
+      const currentThreadId = targetThreadId;
       const currentModel = store.activeModel;
       const displayText = formatClarificationUserDisplay(
         currentInterrupt,
@@ -1379,7 +1543,7 @@ export function useWorkbenchChat() {
       );
 
       clearError();
-      store.prepareResumeTurn("answer_clarification");
+      store.prepareResumeTurn("answer_clarification", currentThreadId);
 
       await sendMessage(
         {
@@ -1403,12 +1567,12 @@ export function useWorkbenchChat() {
         }
       );
     },
-    [clearError, sendMessage, storeApi]
+    [clearError, resolveAlignedActiveTarget, sendMessage]
   );
 
   const stopGeneration = useCallback(async () => {
     const store = storeApi.getState();
-    const threadId = store.threadId;
+    const threadId = activeBindThreadIdRef.current ?? store.threadId;
 
     await stop();
 
@@ -1549,6 +1713,7 @@ export function useWorkbenchChat() {
   void resumeStream;
 
   return {
+    activeBindThreadId,
     messages,
     status,
     running,

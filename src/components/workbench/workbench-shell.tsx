@@ -107,6 +107,7 @@ export function WorkbenchShell({ children }: WorkbenchShellProps) {
   }, [applySidebarWidth]);
 
   const {
+    activeBindThreadId,
     messages,
     status,
     running,
@@ -231,6 +232,7 @@ export function WorkbenchShell({ children }: WorkbenchShellProps) {
         className="flex h-screen w-screen overflow-hidden bg-background text-foreground"
       >
         <WorkbenchSidebar
+          activeBindThreadId={activeBindThreadId}
           running={running}
           hasError={Boolean(error)}
           onPrefetchSession={prefetchConversation}
@@ -251,7 +253,11 @@ export function WorkbenchShell({ children }: WorkbenchShellProps) {
         ) : null}
 
         <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          <WorkbenchHeader running={running} hasError={Boolean(error)} />
+          <WorkbenchHeader
+            activeBindThreadId={activeBindThreadId}
+            running={running}
+            hasError={Boolean(error)}
+          />
           <WorkbenchBanners />
           {children}
         </div>

@@ -187,9 +187,13 @@ export interface WorkbenchActions {
   // Streaming lifecycle actions
   prepareStreamTurn: (
     slashCommand: SlashCommand | null,
-    content: string
+    content: string,
+    targetThreadId?: string
   ) => void;
-  prepareResumeTurn: (action: AgentResumePayload["action"]) => void;
+  prepareResumeTurn: (
+    action: AgentResumePayload["action"],
+    targetThreadId?: string
+  ) => void;
   applyMeta: (meta: {
     threadId: string;
     model: string;

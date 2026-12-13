@@ -66,6 +66,7 @@ const BRAND_STAR_PARTICLES: readonly StarParticle[] = [
 ];
 
 export interface WorkbenchSidebarProps {
+  activeBindThreadId?: string | null;
   running?: boolean;
   hasError?: boolean;
   onPrefetchSession: (sessionId: string) => void;
@@ -75,6 +76,7 @@ export interface WorkbenchSidebarProps {
 }
 
 export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
+  activeBindThreadId = null,
   running = false,
   hasError = false,
   onPrefetchSession,
@@ -124,7 +126,8 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
     }))
   );
 
-  const effectiveActiveThreadId = routeThreadId ?? activeThreadId;
+  const effectiveActiveThreadId =
+    activeBindThreadId ?? routeThreadId ?? activeThreadId;
 
   const activeSessionStatus = useMemo(
     () =>
@@ -133,13 +136,21 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
     [effectiveActiveThreadId, sessions]
   );
 
+  // 仅当 running 明确归属于当前绑定的会话时才视为当前会话运行中，避免切换或新建会话过渡帧跨会话串状态
+  const activeSessionRunning = Boolean(
+    running &&
+      effectiveActiveThreadId &&
+      activeBindThreadId === effectiveActiveThreadId
+  );
+
   // 当前激活会话与右侧详情页 Header / StatusBar 共享同一份状态推导，保证左右 100% 一致
   const activeStatusMeta = useMemo(
     () =>
       effectiveActiveThreadId
         ? resolveActiveSessionStatusMeta({
-            running,
-            hasError,
+            running: activeSessionRunning,
+            hasError:
+              hasError && activeBindThreadId === effectiveActiveThreadId,
             sessionInitStatus,
             pendingInterrupt,
             activePrState,
@@ -149,14 +160,15 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
           })
         : null,
     [
+      activeBindThreadId,
       activePrNumber,
       activePrState,
+      activeSessionRunning,
       activeSessionStatus,
       effectiveActiveThreadId,
       hasError,
       hasSandbox,
       pendingInterrupt,
-      running,
       sessionInitStatus,
     ]
   );

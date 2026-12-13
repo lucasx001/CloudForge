@@ -35,7 +35,43 @@ function inferPrStateFromSession(
 }
 
 function sortSessionsByUpdatedAt(list: SessionItem[]): SessionItem[] {
-  return [...list].sort((a, b) => b.updatedAt - a.updatedAt);
+  return [...list].sort(
+    (a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt
+  );
+}
+
+function nextMonotonicTimestamp(list: SessionItem[], minTimestamp = 0): number {
+  let maxExisting = 0;
+  for (const item of list) {
+    if (item.updatedAt > maxExisting) {
+      maxExisting = item.updatedAt;
+    }
+  }
+  return Math.max(Date.now(), minTimestamp, maxExisting + 1);
+}
+
+function mergeServerSessions(
+  localSessions: SessionItem[],
+  serverSessions: SessionItem[]
+): SessionItem[] {
+  const serverIds = new Set(serverSessions.map((s) => s.id));
+  const maxServerUpdatedAt = serverSessions.reduce(
+    (max, item) => (item.updatedAt > max ? item.updatedAt : max),
+    0
+  );
+  // 本地尚在创建中且未落库的会话始终置顶，避免客户端时钟落后于服务端时钟导致新建会话被挤下去
+  const pendingLocal = localSessions
+    .filter(
+      (s) =>
+        !serverIds.has(s.id) &&
+        (s.status === "initializing" || s.status === "cloning")
+    )
+    .map((s) =>
+      s.updatedAt <= maxServerUpdatedAt
+        ? { ...s, updatedAt: maxServerUpdatedAt + 1 }
+        : s
+    );
+  return sortSessionsByUpdatedAt([...pendingLocal, ...serverSessions]);
 }
 
 export const defaultWorkbenchState: WorkbenchState = {
@@ -123,20 +159,9 @@ export function createWorkbenchStore(
       set({ loadingSessions: true });
       try {
         const serverSessions = await listSessionsAction();
-        set((state) => {
-          const serverIds = new Set(serverSessions.map((s) => s.id));
-          const pendingLocal = state.sessions.filter(
-            (s) =>
-              !serverIds.has(s.id) &&
-              (s.status === "initializing" || s.status === "cloning")
-          );
-          return {
-            sessions: sortSessionsByUpdatedAt([
-              ...pendingLocal,
-              ...serverSessions,
-            ]),
-          };
-        });
+        set((state) => ({
+          sessions: mergeServerSessions(state.sessions, serverSessions),
+        }));
         return serverSessions;
       } catch {
         return [];
@@ -161,21 +186,11 @@ export function createWorkbenchStore(
             };
           }
 
-          const serverIds = new Set(serverSessions.map((s) => s.id));
-          const pendingLocal = state.sessions.filter(
-            (s) =>
-              !serverIds.has(s.id) &&
-              (s.status === "initializing" || s.status === "cloning")
-          );
-
           return {
             authState,
             authLoaded: true,
             authorizedRepos: repositories,
-            sessions: sortSessionsByUpdatedAt([
-              ...pendingLocal,
-              ...serverSessions,
-            ]),
+            sessions: mergeServerSessions(state.sessions, serverSessions),
           };
         });
 
@@ -385,8 +400,14 @@ export function createWorkbenchStore(
     activateNewSession: (session, message) =>
       set((state) => {
         const filtered = state.sessions.filter((s) => s.id !== session.id);
+        const topUpdatedAt = nextMonotonicTimestamp(filtered, session.updatedAt);
+        const pinnedSession: SessionItem = {
+          ...session,
+          createdAt: Math.max(session.createdAt, topUpdatedAt),
+          updatedAt: topUpdatedAt,
+        };
         return {
-          sessions: sortSessionsByUpdatedAt([session, ...filtered]),
+          sessions: sortSessionsByUpdatedAt([pinnedSession, ...filtered]),
           threadId: session.id,
           activeRunId: null,
           activeRepoFullName: session.repoFullName,
@@ -569,11 +590,16 @@ export function createWorkbenchStore(
     },
 
     // --- Streaming lifecycle ---
-    prepareStreamTurn: (slashCommand, content) =>
+    prepareStreamTurn: (slashCommand, content, targetThreadId) =>
       set((state) => {
-        const activeId = state.threadId;
+        const activeId = targetThreadId ?? state.threadId;
         const displayPrompt =
           slashCommand === "plan" ? `/plan ${content}` : content;
+        const nextUpdatedAt = activeId
+          ? nextMonotonicTimestamp(
+              state.sessions.filter((s) => s.id !== activeId)
+            )
+          : Date.now();
         const nextSessions = activeId
           ? sortSessionsByUpdatedAt(
               state.sessions.map((s) =>
@@ -585,7 +611,7 @@ export function createWorkbenchStore(
                           ? displayPrompt.slice(0, 120)
                           : s.taskPrompt,
                       status: "running",
-                      updatedAt: Date.now(),
+                      updatedAt: nextUpdatedAt,
                     }
                   : s
               )
@@ -604,8 +630,9 @@ export function createWorkbenchStore(
         };
       }),
 
-    prepareResumeTurn: (action) =>
+    prepareResumeTurn: (action, targetThreadId) =>
       set((state) => {
+        const activeId = targetThreadId ?? state.threadId;
         const nextMode =
           action === "revise_plan"
             ? "plan"
@@ -628,8 +655,28 @@ export function createWorkbenchStore(
                     : action === "revise"
                       ? "已提交修改意见，Agent 正在继续调整代码..."
                       : "正在保留云端沙箱并结束本轮审阅...";
+        const nextUpdatedAt = activeId
+          ? nextMonotonicTimestamp(
+              state.sessions.filter((s) => s.id !== activeId)
+            )
+          : Date.now();
+        const nextSessions =
+          activeId && action !== "finish" && action !== "cancel_plan"
+            ? sortSessionsByUpdatedAt(
+                state.sessions.map((s) =>
+                  s.id === activeId
+                    ? {
+                        ...s,
+                        status: "running",
+                        updatedAt: nextUpdatedAt,
+                      }
+                    : s
+                )
+              )
+            : state.sessions;
 
         return {
+          sessions: nextSessions,
           localHint: null,
           pendingInterrupt: null,
           reviseFeedback: action === "revise" ? "" : state.reviseFeedback,
