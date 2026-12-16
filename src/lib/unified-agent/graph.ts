@@ -16,6 +16,11 @@ import {
 } from "@langchain/langgraph";
 import { z } from "zod";
 import {
+  buildTurnAttachmentPromptBundle,
+  enrichMessagesWithAttachmentImages,
+  syncThreadAttachmentsToSandbox,
+} from "@/lib/attachments/prompt-context";
+import {
   cloneRepoInSandbox,
   parseGitHubRepoUrl,
   pushBranchAndCreatePr,
@@ -51,9 +56,9 @@ export type SlashCommand = "plan";
 export type AgentTurnMode = "agent" | "plan";
 
 // 按「Agent 执行轮次」计步（同一轮并行调用多个工具仅计 1 轮），可通过环境变量覆盖
-export const DEFAULT_MAX_CODE_STEPS = 500;
-export const DEFAULT_MAX_PLAN_STEPS = 500;
-export const DEFAULT_RESUME_EXTRA_STEPS = 500;
+const DEFAULT_MAX_CODE_STEPS = 500;
+const DEFAULT_MAX_PLAN_STEPS = 500;
+const DEFAULT_RESUME_EXTRA_STEPS = 500;
 
 function parseEnvInt(
   raw: string | undefined,
@@ -66,7 +71,7 @@ function parseEnvInt(
   return Math.min(Math.max(parsed, min), max);
 }
 
-export function resolveMaxCodeSteps(): number {
+function resolveMaxCodeSteps(): number {
   return parseEnvInt(
     process.env.AGENT_MAX_CODE_STEPS,
     DEFAULT_MAX_CODE_STEPS,
@@ -75,7 +80,7 @@ export function resolveMaxCodeSteps(): number {
   );
 }
 
-export function resolveMaxPlanSteps(): number {
+function resolveMaxPlanSteps(): number {
   return parseEnvInt(
     process.env.AGENT_MAX_PLAN_STEPS,
     DEFAULT_MAX_PLAN_STEPS,
@@ -306,11 +311,12 @@ const PendingQuestionStateSchema = z.object({
  * - 支持内置 `/plan` 斜杠命令进入只读规划模式，输出 `implement.md` 供用户审阅后再实施
  * - 规划与编码过程中遇到不明确问题时，通过 `ask_user_question` 主动暂停提问（提供 A/B/C 选项），拿到用户选择后继续执行
  */
-export const UnifiedAgentState = new StateSchema({
+const UnifiedAgentState = new StateSchema({
   messages: MessagesValue,
 
   // 本轮请求控制
   turnInput: z.string().default(""),
+  turnAttachmentIds: z.array(z.string()).default(() => []),
   slashCommand: z.enum(["none", "plan"]).default("none"),
   turnMode: z.enum(["agent", "plan"]).default("agent"),
 
@@ -369,6 +375,7 @@ const UNIFIED_SYSTEM_PROMPT = [
   "",
   "固定沙箱环境约定：",
   "- 仓库本地工作目录恒为：`/home/user/repo`（所有文件工具路径均相对此根目录；具体仓库名、基准分支、工作分支与目录概览以对话中的工作区就绪消息为准）。",
+  "- 用户在对话中上传的本地附件同步存放于只读虚拟路径 `.attachments/`（实际映射到仓库外的 `/home/user/.cloudforge/attachments/`，不污染 Git 状态）；可通过只读工具 `read_file` / `search_code` / `list_files` 访问超长附件原文或 `.extracted.txt`。除非用户明确要求将某附件加入代码库，否则不要将其复制到仓库目录内。",
   "",
   "你支持两种协作模式（均共享同一套工具定义，当前激活模式以用户消息及对话中的模式切换提示为准，默认为 Agent 编码模式）：",
   "",
@@ -564,6 +571,20 @@ function appendTailReminder(
   }
 
   if (HumanMessage.isInstance(last)) {
+    if (Array.isArray(last.content)) {
+      return [
+        ...messages.slice(0, lastIdx),
+        new HumanMessage({
+          content: [
+            ...last.content,
+            { type: "text", text: `\n\n${reminderBlock}` },
+          ],
+          additional_kwargs: last.additional_kwargs,
+          response_metadata: last.response_metadata,
+          id: last.id,
+        }),
+      ];
+    }
     const prevText = extractMessageText(last.content);
     const nextContent = prevText
       ? `${prevText}\n\n${reminderBlock}`
@@ -733,7 +754,11 @@ async function prepareTurnNode(
   state: typeof UnifiedAgentState.State,
   config?: LangGraphRunnableConfig
 ) {
+  const threadId = getThreadId(config);
   const input = state.turnInput.trim();
+  const attachmentIds = Array.isArray(state.turnAttachmentIds)
+    ? state.turnAttachmentIds.filter((id) => Boolean(id?.trim()))
+    : [];
   const nextTurnMode: AgentTurnMode =
     state.slashCommand === "plan" ? "plan" : "agent";
 
@@ -745,11 +770,47 @@ async function prepareTurnNode(
   const userMessageText =
     nextTurnMode === "plan" ? `/plan ${input}` : input;
 
+  const attachmentBundle =
+    attachmentIds.length > 0
+      ? await buildTurnAttachmentPromptBundle({
+          threadId,
+          attachmentIds,
+        })
+      : null;
+
   // 在模式边界持久化追加一次性内部模式说明（位于消息尾部而非改动 SystemMessage），
   // 既明确告知模型当前激活模式，又保证前序 KV Cache 100% 命中且后续多步循环严格只追加。
   const appendedMessages: BaseMessage[] = [];
-  if (input) {
-    appendedMessages.push(new HumanMessage(userMessageText));
+  if (input || attachmentBundle) {
+    appendedMessages.push(
+      new HumanMessage({
+        content: userMessageText,
+        ...(attachmentBundle
+          ? {
+              additional_kwargs: {
+                cloudforge_attachments: attachmentBundle.serializedAttachments,
+              },
+            }
+          : {}),
+      })
+    );
+  }
+  if (attachmentBundle) {
+    appendedMessages.push(
+      new HumanMessage({
+        content: attachmentBundle.internalContextText,
+        additional_kwargs: {
+          cloudforge_internal: true,
+          cloudforge_attachment_context: true,
+          ...(attachmentBundle.imageAttachmentIds.length > 0
+            ? {
+                cloudforge_image_attachment_ids:
+                  attachmentBundle.imageAttachmentIds,
+              }
+            : {}),
+        },
+      })
+    );
   }
   if (nextTurnMode === "plan") {
     appendedMessages.push(
@@ -768,6 +829,7 @@ async function prepareTurnNode(
   }
 
   return {
+    turnAttachmentIds: [],
     turnMode: nextTurnMode,
     stepCount: 0,
     toolCallCount: 0,
@@ -948,9 +1010,17 @@ async function ensureWorkspaceNode(
   state: typeof UnifiedAgentState.State,
   config?: LangGraphRunnableConfig
 ) {
+  const threadId = getThreadId(config);
   const live = await ensureLiveSandbox(state, config, {
     forceKeepAlive: true,
     restoreDiff: true,
+  });
+
+  await syncThreadAttachmentsToSandbox({
+    threadId,
+    session: live.session,
+  }).catch((err) => {
+    console.warn("[ensureWorkspaceNode] Failed to sync R2 attachments:", err);
   });
 
   // 仅在首次进入会话时注入一次顶层目录概览，后续轮次或超时重建不重复注入噪声消息
@@ -1055,12 +1125,16 @@ async function agentNode(
   const effectiveHistory = tailReminder
     ? appendTailReminder(cleanHistory, tailReminder)
     : cleanHistory;
+  const multimodalHistory = await enrichMessagesWithAttachmentImages({
+    threadId,
+    messages: effectiveHistory,
+  });
 
   // 通过统一的 LlmProvider 抽象层调用底层 AI，agentNode 零感知具体厂商协议细节
   const finalMessage = await provider.invoke({
     model: modelId,
     systemPrompt: baseSystemPrompt,
-    messages: effectiveHistory,
+    messages: multimodalHistory,
     tools,
     toolChoice: disableToolCalls ? "none" : "auto",
     cacheKey: state.repoFullName || threadId,
@@ -1552,8 +1626,16 @@ function buildPlanSynthesisDigest(
 
   for (const msg of messages) {
     if (HumanMessage.isInstance(msg)) {
-      if (msg.additional_kwargs?.cloudforge_internal === true) continue;
       const text = extractMessageText(msg.content).trim();
+      if (msg.additional_kwargs?.cloudforge_attachment_context === true && text) {
+        findings.push({
+          label: "user_uploaded_attachments",
+          content:
+            text.length > 8000 ? `${text.slice(0, 8000)}\n...(已截断)` : text,
+        });
+        continue;
+      }
+      if (msg.additional_kwargs?.cloudforge_internal === true) continue;
       if (!text) continue;
       if (text.startsWith("[云端沙箱已就绪]")) {
         workspaceOverview = text;
@@ -1726,10 +1808,10 @@ async function finalizePlanNode(
   const baseSystemPrompt =
     configurable.systemPrompt?.trim() || UNIFIED_SYSTEM_PROMPT;
   const cleanHistory = sanitizeAgentMessages(state.messages);
-  const synthesisMessages = appendTailReminder(
-    cleanHistory,
-    PLAN_SYNTHESIS_TAIL_REMINDER
-  );
+  const synthesisMessages = await enrichMessagesWithAttachmentImages({
+    threadId: getThreadId(config),
+    messages: appendTailReminder(cleanHistory, PLAN_SYNTHESIS_TAIL_REMINDER),
+  });
 
   let generatedDoc = "";
   try {

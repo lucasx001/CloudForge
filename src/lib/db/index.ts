@@ -1,18 +1,28 @@
-import { desc, eq, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, lt, sql } from "drizzle-orm";
 import { getDrizzleDb } from "@/lib/db/drizzle";
 import { isDatabaseConfigured, withPgRetry } from "@/lib/db/pool";
 import {
+  type AgentAttachmentRow,
   type AgentTaskRow,
   type InstallationRow,
+  type R2BucketQuotaRow,
   type UserRow,
+  agentAttachments,
   agentTasks,
   githubInstallations,
   oauthStates,
+  r2BucketQuotas,
   sessions,
   users,
 } from "@/lib/db/schema";
 
-export type { AgentTaskRow, InstallationRow, UserRow };
+export type {
+  AgentAttachmentRow,
+  AgentTaskRow,
+  InstallationRow,
+  R2BucketQuotaRow,
+  UserRow,
+};
 export { isDatabaseConfigured };
 
 export interface SessionWithUserRow extends UserRow {
@@ -481,3 +491,160 @@ export async function listRecentAgentTasks(
       .limit(limit)
   );
 }
+
+export async function getAgentAttachmentById(
+  id: string
+): Promise<AgentAttachmentRow | null> {
+  if (!isDatabaseConfigured()) return null;
+  const trimmed = id.trim();
+  if (!trimmed) return null;
+  const db = getDrizzleDb();
+  const rows = await withPgRetry(() =>
+    db
+      .select()
+      .from(agentAttachments)
+      .where(eq(agentAttachments.id, trimmed))
+      .limit(1)
+  );
+  return rows[0] ?? null;
+}
+
+export async function getReadyAttachmentsByIdsForThread(params: {
+  threadId: string;
+  userId?: string;
+  attachmentIds: string[];
+}): Promise<AgentAttachmentRow[]> {
+  if (!isDatabaseConfigured()) return [];
+  const uniqueIds = Array.from(
+    new Set(params.attachmentIds.map((id) => id.trim()).filter(Boolean))
+  );
+  if (!params.threadId.trim() || uniqueIds.length === 0) return [];
+
+  const db = getDrizzleDb();
+  const conditions = [
+    eq(agentAttachments.thread_id, params.threadId.trim()),
+    eq(agentAttachments.status, "ready"),
+    inArray(agentAttachments.id, uniqueIds),
+  ];
+  if (params.userId?.trim()) {
+    conditions.push(eq(agentAttachments.user_id, params.userId.trim()));
+  }
+
+  const rows = await withPgRetry(() =>
+    db
+      .select()
+      .from(agentAttachments)
+      .where(and(...conditions))
+      .orderBy(asc(agentAttachments.created_at))
+  );
+
+  // 按调用方传入的 attachmentIds 顺序稳定返回
+  const orderMap = new Map(uniqueIds.map((id, idx) => [id, idx]));
+  return rows.toSorted(
+    (a, b) => (orderMap.get(a.id) ?? 0) - (orderMap.get(b.id) ?? 0)
+  );
+}
+
+export async function listReadyThreadAttachments(
+  threadId: string
+): Promise<AgentAttachmentRow[]> {
+  if (!isDatabaseConfigured()) return [];
+  const trimmed = threadId.trim();
+  if (!trimmed) return [];
+  const db = getDrizzleDb();
+  return withPgRetry(() =>
+    db
+      .select()
+      .from(agentAttachments)
+      .where(
+        and(
+          eq(agentAttachments.thread_id, trimmed),
+          eq(agentAttachments.status, "ready")
+        )
+      )
+      .orderBy(asc(agentAttachments.created_at))
+  );
+}
+
+export async function listAllThreadAttachments(
+  threadId: string
+): Promise<AgentAttachmentRow[]> {
+  if (!isDatabaseConfigured()) return [];
+  const trimmed = threadId.trim();
+  if (!trimmed) return [];
+  const db = getDrizzleDb();
+  return withPgRetry(() =>
+    db
+      .select()
+      .from(agentAttachments)
+      .where(eq(agentAttachments.thread_id, trimmed))
+      .orderBy(asc(agentAttachments.created_at))
+  );
+}
+
+export async function listStaleUploadingAttachments(
+  beforeTimestamp: number,
+  limit = 50
+): Promise<AgentAttachmentRow[]> {
+  if (!isDatabaseConfigured()) return [];
+  const db = getDrizzleDb();
+  return db
+    .select()
+    .from(agentAttachments)
+    .where(
+      and(
+        eq(agentAttachments.status, "uploading"),
+        lt(agentAttachments.created_at, beforeTimestamp)
+      )
+    )
+    .limit(limit);
+}
+
+export async function getBucketTrackedUsageStats(bucketName: string): Promise<{
+  trackedUsedBytes: number;
+  reservedBytes: number;
+  readyCount: number;
+  knownKeys: Set<string>;
+}> {
+  if (!isDatabaseConfigured()) {
+    return {
+      trackedUsedBytes: 0,
+      reservedBytes: 0,
+      readyCount: 0,
+      knownKeys: new Set(),
+    };
+  }
+  const db = getDrizzleDb();
+  const rows = await db
+    .select({
+      r2Key: agentAttachments.r2_key,
+      byteSize: agentAttachments.byte_size,
+      status: agentAttachments.status,
+    })
+    .from(agentAttachments)
+    .where(eq(agentAttachments.r2_bucket, bucketName));
+
+  let trackedUsedBytes = 0;
+  let reservedBytes = 0;
+  let readyCount = 0;
+  const knownKeys = new Set<string>();
+
+  for (const row of rows) {
+    knownKeys.add(row.r2Key);
+    if (row.status === "ready") {
+      trackedUsedBytes += row.byteSize;
+      readyCount += 1;
+    } else if (row.status === "uploading") {
+      reservedBytes += row.byteSize;
+    }
+  }
+
+  return {
+    trackedUsedBytes,
+    reservedBytes,
+    readyCount,
+    knownKeys,
+  };
+}
+
+export { agentAttachments, r2BucketQuotas };

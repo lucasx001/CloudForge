@@ -23,13 +23,22 @@ export interface ChangedFileEntry {
   path: string;
 }
 
+export interface SandboxAttachmentWriteItem {
+  sandboxRelPath: string;
+  bytes: Uint8Array;
+  extractedText?: string | null;
+}
+
 export interface SandboxSession {
   readonly id: string;
   readonly repoDir: string;
+  readonly attachmentsDir: string;
   exec(command: string, opts?: ExecOptions): Promise<ExecResult>;
   readFile(relativePath: string): Promise<string>;
   writeFile(relativePath: string, content: string): Promise<void>;
   listFiles(relativeDir?: string, maxDepth?: number): Promise<string[]>;
+  listExistingAttachmentFiles(): Promise<Set<string>>;
+  syncAttachments(items: SandboxAttachmentWriteItem[]): Promise<void>;
   getChangedFiles(): Promise<ChangedFileEntry[]>;
   getGitDiff(): Promise<string>;
   keepAlive(timeoutMs?: number, opts?: { force?: boolean }): Promise<void>;
@@ -48,10 +57,12 @@ export interface SandboxProvider {
 }
 
 export const DEFAULT_REPO_DIR = "/home/user/repo";
+export const DEFAULT_ATTACHMENTS_DIR = "/home/user/.cloudforge/attachments";
+export const VIRTUAL_ATTACHMENTS_DIR = ".attachments";
 export const MAX_TOOL_OUTPUT_CHARS = 12_000;
 // Unified Diff 上限 400KB（远低于 Trigger.dev Realtime Stream 单条记录限制，且按文件边界截断不破坏 patch 结构）
 export const MAX_GIT_DIFF_CHARS = 400_000;
-export const DEFAULT_SANDBOX_TIMEOUT_MS = 30 * 60 * 1000;
+const DEFAULT_SANDBOX_TIMEOUT_MS = 30 * 60 * 1000;
 
 /**
  * 解析云端沙箱单次存活超时时间（默认 30 分钟，可通过 E2B_SANDBOX_TIMEOUT_MS 覆盖，范围 5~60 分钟以兼容 E2B Hobby 账号上限）。
@@ -110,6 +121,68 @@ export function resolveRepoPath(repoDir: string, relativePath: string): string {
   }
 
   return candidate;
+}
+
+export function isVirtualAttachmentPath(rawPath: string): boolean {
+  const cleaned = rawPath.trim().replace(/\\/g, "/");
+  return (
+    cleaned === VIRTUAL_ATTACHMENTS_DIR ||
+    cleaned === `./${VIRTUAL_ATTACHMENTS_DIR}` ||
+    cleaned.startsWith(`${VIRTUAL_ATTACHMENTS_DIR}/`) ||
+    cleaned.startsWith(`./${VIRTUAL_ATTACHMENTS_DIR}/`) ||
+    cleaned === DEFAULT_ATTACHMENTS_DIR ||
+    cleaned.startsWith(`${DEFAULT_ATTACHMENTS_DIR}/`)
+  );
+}
+
+/**
+ * 只读工具（read_file / search_code / list_files）专用路径解析：
+ * - 允许访问 `.attachments/...`（映射到仓库目录外的 `/home/user/.cloudforge/attachments`），同时阻断 `../` 越界
+ * - 其余路径继续严格限制在 `repoDir` 内
+ * - 写工具（write_file / edit_file）绝不调用此函数，保持 `.attachments` 只读且不污染 Git
+ */
+export function resolveReadableSandboxPath(
+  repoDir: string,
+  relativePath: string,
+  attachmentsDir = DEFAULT_ATTACHMENTS_DIR
+): { absPath: string; isAttachment: boolean } {
+  const cleaned = relativePath.trim().replace(/\\/g, "/");
+  const normalizedAttachBase = path.posix.resolve(attachmentsDir);
+
+  if (
+    cleaned === VIRTUAL_ATTACHMENTS_DIR ||
+    cleaned === `./${VIRTUAL_ATTACHMENTS_DIR}` ||
+    cleaned === normalizedAttachBase
+  ) {
+    return { absPath: normalizedAttachBase, isAttachment: true };
+  }
+
+  let attachSubPath: string | null = null;
+  if (cleaned.startsWith(`${VIRTUAL_ATTACHMENTS_DIR}/`)) {
+    attachSubPath = cleaned.slice(VIRTUAL_ATTACHMENTS_DIR.length + 1);
+  } else if (cleaned.startsWith(`./${VIRTUAL_ATTACHMENTS_DIR}/`)) {
+    attachSubPath = cleaned.slice(VIRTUAL_ATTACHMENTS_DIR.length + 3);
+  } else if (cleaned.startsWith(`${normalizedAttachBase}/`)) {
+    attachSubPath = cleaned.slice(normalizedAttachBase.length + 1);
+  }
+
+  if (attachSubPath !== null) {
+    const candidate = path.posix.resolve(normalizedAttachBase, attachSubPath);
+    if (
+      candidate !== normalizedAttachBase &&
+      !candidate.startsWith(`${normalizedAttachBase}/`)
+    ) {
+      throw new Error(
+        `路径越界：只允许读取附件隔离目录内的文件 (${relativePath})`
+      );
+    }
+    return { absPath: candidate, isAttachment: true };
+  }
+
+  return {
+    absPath: resolveRepoPath(repoDir, relativePath),
+    isAttachment: false,
+  };
 }
 
 /**

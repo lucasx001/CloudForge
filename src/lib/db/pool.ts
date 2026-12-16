@@ -7,7 +7,7 @@ const globalForPg = globalThis as unknown as {
   __neonPgConnStr?: string;
 };
 
-export function getDatabaseUrl(): string | null {
+function getDatabaseUrl(): string | null {
   return process.env.DATABASE_URL?.trim() || null;
 }
 
@@ -15,7 +15,7 @@ export function isDatabaseConfigured(): boolean {
   return Boolean(getDatabaseUrl());
 }
 
-export function requireDatabaseUrl(): string {
+function requireDatabaseUrl(): string {
   const url = getDatabaseUrl();
   if (!url) {
     throw new Error(
@@ -93,7 +93,7 @@ function extractErrorText(err: unknown): string {
   return parts.join(" ").toLowerCase();
 }
 
-export function isTransientPgConnectionError(err: unknown): boolean {
+function isTransientPgConnectionError(err: unknown): boolean {
   const text = extractErrorText(err);
   return (
     text.includes("connection terminated") ||

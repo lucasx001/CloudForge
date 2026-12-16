@@ -6,6 +6,7 @@ import type {
   PlanReviewResumeAction,
   PublishResumeAction,
 } from "@/hooks/use-workbench-chat";
+import type { SerializedMessageAttachment } from "@/lib/attachments/types";
 import type { CloudForgeUIMessage } from "@/lib/chat/types";
 import type { SessionDetailSnapshot } from "@/lib/server/session-cache";
 import type { ClarificationAnswerItem } from "@/lib/unified-agent/graph";
@@ -24,7 +25,10 @@ export interface WorkbenchChatContextValue {
     options?: { isFreshServerData?: boolean }
   ) => void;
   activateHomeRoute: () => void;
-  onSubmit: (rawText?: string) => void;
+  onSubmit: (
+    rawText?: string,
+    attachments?: SerializedMessageAttachment[]
+  ) => Promise<boolean>;
   onStop: () => void;
   onQuickSubmit: (prompt: string) => void;
   onDeleteSession: (sessionId: string) => void;

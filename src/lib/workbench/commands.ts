@@ -20,7 +20,7 @@ export interface QuickExample {
 /**
  * 内置斜杠命令注册表（首期支持 `/plan`，后续可按需扩展更多内置命令）
  */
-export const SLASH_COMMANDS: readonly SlashCommandOption[] = [
+const SLASH_COMMANDS: readonly SlashCommandOption[] = [
   {
     name: "plan",
     command: "/plan",

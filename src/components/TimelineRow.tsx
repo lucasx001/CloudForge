@@ -7,10 +7,15 @@ import {
   Circle,
   Copy,
   ExternalLink,
+  FileCode2,
+  FileSpreadsheet,
+  FileText,
   GitPullRequest,
   HelpCircle,
+  ImageIcon,
   Info,
   Loader2,
+  Paperclip,
 } from "lucide-react";
 import {
   Message,
@@ -50,6 +55,12 @@ import {
 } from "@/components/ui/collapsible";
 import { PlanDocCard } from "@/components/workbench/plan-doc-card";
 import {
+  type AttachmentCategory,
+  type SerializedMessageAttachment,
+  buildAttachmentPreviewUrl,
+  formatByteSize,
+} from "@/lib/attachments/types";
+import {
   type CloudForgeUIMessage,
   DEFAULT_MODEL_LABEL,
   type SandboxToolOutputPayload,
@@ -68,6 +79,95 @@ function isSandboxToolOutput(
     typeof (value as SandboxToolOutputPayload).text === "string"
   );
 }
+
+function TimelineAttachmentIcon({
+  category,
+}: {
+  category: AttachmentCategory;
+}) {
+  if (category === "image") {
+    return <ImageIcon className="size-4 shrink-0 text-sky-500" />;
+  }
+  if (category === "spreadsheet") {
+    return <FileSpreadsheet className="size-4 shrink-0 text-emerald-500" />;
+  }
+  if (category === "document") {
+    return <FileText className="size-4 shrink-0 text-amber-500" />;
+  }
+  return <FileCode2 className="size-4 shrink-0 text-violet-500" />;
+}
+
+const UserMessageAttachments = React.memo(function UserMessageAttachments({
+  attachments,
+}: {
+  attachments: SerializedMessageAttachment[];
+}) {
+  if (attachments.length === 0) return null;
+
+  return (
+    <div className="flex max-w-full flex-wrap justify-end gap-2">
+      {attachments.map((att) => {
+        const previewHref = buildAttachmentPreviewUrl(att.id);
+        const subMeta = att.metaLabel
+          ? `${att.metaLabel} · ${formatByteSize(att.byteSize)}`
+          : formatByteSize(att.byteSize);
+
+        if (att.category === "image") {
+          return (
+            <a
+              key={att.id}
+              href={previewHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="group/att relative flex max-w-56 flex-col overflow-hidden rounded-lg border border-border bg-card transition-colors hover:border-foreground/30"
+              title={`点击查看原图：${att.filename}`}
+            >
+              <div className="relative h-28 w-44 overflow-hidden bg-muted/60">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={previewHref}
+                  alt={att.filename}
+                  loading="lazy"
+                  className="size-full object-cover transition-transform duration-200 group-hover/att:scale-[1.03]"
+                />
+              </div>
+              <div className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs">
+                <Paperclip className="size-3 shrink-0 text-muted-foreground" />
+                <span className="truncate font-medium text-foreground">
+                  {att.filename}
+                </span>
+              </div>
+            </a>
+          );
+        }
+
+        return (
+          <a
+            key={att.id}
+            href={previewHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="flex max-w-64 items-center gap-2.5 rounded-lg border border-border bg-card px-3 py-2 text-xs transition-colors hover:border-foreground/30 hover:bg-secondary/40"
+            title={`点击查看附件：${att.filename}`}
+          >
+            <div className="flex size-8 shrink-0 items-center justify-center rounded-md border border-border/70 bg-muted/50">
+              <TimelineAttachmentIcon category={att.category} />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="truncate font-medium text-foreground">
+                {att.filename}
+              </div>
+              <div className="truncate text-[11px] text-muted-foreground">
+                {subMeta}
+              </div>
+            </div>
+            <ExternalLink className="size-3.5 shrink-0 text-muted-foreground" />
+          </a>
+        );
+      })}
+    </div>
+  );
+});
 
 interface TimelineRowProps {
   message: CloudForgeUIMessage;
@@ -100,6 +200,7 @@ export const TimelineRow = React.memo(function TimelineRow({
     }
 
     const slashCommand = message.metadata?.slashCommand;
+    const attachments = message.metadata?.attachments ?? [];
 
     return (
       <Message from="user" className="max-w-[88%] items-end gap-1.5">
@@ -111,9 +212,14 @@ export const TimelineRow = React.memo(function TimelineRow({
             /{slashCommand}
           </Badge>
         ) : null}
-        <MessageContent className="rounded-lg text-[15px] leading-relaxed whitespace-pre-wrap break-words selection:bg-sky-500/50 selection:text-white dark:selection:bg-sky-500/35 dark:selection:text-primary-foreground group-[.is-user]:bg-primary group-[.is-user]:px-4 group-[.is-user]:py-2.5 group-[.is-user]:text-primary-foreground">
-          {text}
-        </MessageContent>
+        {attachments.length > 0 ? (
+          <UserMessageAttachments attachments={attachments} />
+        ) : null}
+        {text ? (
+          <MessageContent className="rounded-lg text-[15px] leading-relaxed whitespace-pre-wrap break-words selection:bg-sky-500/50 selection:text-white dark:selection:bg-sky-500/35 dark:selection:text-primary-foreground group-[.is-user]:bg-primary group-[.is-user]:px-4 group-[.is-user]:py-2.5 group-[.is-user]:text-primary-foreground">
+            {text}
+          </MessageContent>
+        ) : null}
       </Message>
     );
   }

@@ -36,7 +36,6 @@ export interface WorkspaceEmptyStateProps {
   sandboxMeta: SandboxMeta | null;
   sessionInitStatus: SessionInitStatus;
   sessionInitMessage: string;
-  loadingSessionDetail: boolean;
   examples: readonly QuickExample[];
   disabled?: boolean;
   onOpenNewSession: () => void;
@@ -58,7 +57,6 @@ export const WorkspaceEmptyState = React.memo(function WorkspaceEmptyState({
   sandboxMeta,
   sessionInitStatus,
   sessionInitMessage,
-  loadingSessionDetail,
   examples,
   disabled = false,
   onOpenNewSession,
@@ -67,15 +65,11 @@ export const WorkspaceEmptyState = React.memo(function WorkspaceEmptyState({
   onDeleteActiveSession,
   onSelectExample,
 }: WorkspaceEmptyStateProps) {
-  if (!authLoaded || loadingSessionDetail) {
+  if (!authLoaded) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-3 py-20 text-center">
         <Loader2 className="size-5 animate-spin text-muted-foreground" />
-        <p className="text-sm text-muted-foreground">
-          {loadingSessionDetail
-            ? "正在恢复会话上下文与沙箱状态..."
-            : "正在加载工作台..."}
-        </p>
+        <p className="text-sm text-muted-foreground">正在加载工作台...</p>
       </div>
     );
   }

@@ -3,6 +3,7 @@
 import React from "react";
 import {
   AlertCircle,
+  CheckCircle2,
   CirclePause,
   FileCheck2,
   FileDiff,
@@ -19,7 +20,7 @@ import type {
   SessionStatusVisualMeta,
 } from "@/lib/workbench/session-status";
 
-export function SessionStatusIcon({
+function SessionStatusIcon({
   icon,
   spin,
   className,
@@ -53,6 +54,8 @@ export function SessionStatusIcon({
       return <GitPullRequest className={cn("size-3.5 shrink-0", className)} />;
     case "alert-circle":
       return <AlertCircle className={cn("size-3.5 shrink-0", className)} />;
+    case "check-circle":
+      return <CheckCircle2 className={cn("size-3.5 shrink-0", className)} />;
     case "check-dot":
       return (
         <span

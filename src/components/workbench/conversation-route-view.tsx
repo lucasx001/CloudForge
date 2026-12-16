@@ -2,7 +2,6 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, ArrowLeft, MessageSquareOff, RotateCcw } from "lucide-react";
-import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import React, { useCallback, useEffect, useMemo, useRef } from "react";
@@ -13,8 +12,9 @@ import { ConversationTimeline } from "@/components/workbench/conversation-timeli
 import { HomeRouteView } from "@/components/workbench/home-route-view";
 import { PromptComposer } from "@/components/workbench/prompt-composer";
 import { ResizeHandle } from "@/components/workbench/resize-handle";
-import { ReviewDiffPanel } from "@/components/workbench/review-diff-panel";
+import { SessionWorkspaceCard } from "@/components/workbench/session-workspace-card";
 import { useWorkbenchChatContext } from "@/components/workbench/workbench-chat-context";
+import { WorkspaceRightSheet } from "@/components/workbench/workspace-right-sheet";
 import {
   ConversationFetchError,
   conversationQueryKey,
@@ -33,29 +33,11 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(Math.round(value), min), Math.max(min, max));
 }
 
-const PlanDocPreviewSheet = dynamic(
-  () =>
-    import("@/components/workbench/plan-doc-preview-sheet").then(
-      (m) => m.PlanDocPreviewSheet
-    ),
-  {
-    ssr: false,
-    loading: () => (
-      <section className="flex min-h-0 w-full flex-1 flex-col bg-sidebar/50 dark:bg-sidebar/25 lg:w-[var(--diff-panel-width,560px)] lg:flex-none lg:shrink-0">
-        <div className="flex flex-1 flex-col gap-3 p-4">
-          <div className="h-5 w-44 animate-pulse rounded bg-secondary/60" />
-          <div className="h-32 w-full animate-pulse rounded-lg bg-secondary/40" />
-        </div>
-      </section>
-    ),
-  }
-);
-
 /**
  * `/conversations/[threadId]` 客户端会话视图：
  * - 与多会话 `Chat` 实例池协同：后台正在流式输出的会话切回即 0ms 呈现最新逐字进度，无需重连或重放；
- * - 每个会话内嵌独立的 `<ReviewDiffPanel key={threadId}>` 与 `<PlanDocPreviewSheet key={threadId}>`，
- *   开关状态与 Diff 视图按 `threadId` 完全隔离，跨会话互不干扰；
+ * - 每个会话内嵌统一的 `<WorkspaceRightSheet key={threadId}>`（共用 Diff / 仓库文件 / 规划文档），
+ *   开关状态与视图按 `threadId` 完全隔离，跨会话互不干扰；
  * - 已稳定会话借助 TanStack Query（`staleTime: 30_000` + `refetchOnMount: true`）实现 0ms 切回。
  */
 export function ConversationRouteView() {
@@ -95,22 +77,18 @@ export function ConversationRouteView() {
     hasUser,
     activeThreadId,
     sidebarSession,
-    diffPanelOpen,
-    hasPreviewPlanDoc,
+    rightPanelTab,
   } = useWorkbenchStore(
     useShallow((s) => ({
       authLoaded: s.authLoaded,
       hasUser: Boolean(s.authState?.user),
       activeThreadId: s.threadId,
       sidebarSession: s.sessions.find((item) => item.id === threadId) ?? null,
-      diffPanelOpen: Boolean(threadId && s.diffPanelOpenByThread[threadId]),
-      hasPreviewPlanDoc: Boolean(
-        threadId && s.previewPlanDocByThread[threadId]
-      ),
+      rightPanelTab: threadId ? (s.rightPanelTabByThread[threadId] ?? null) : null,
     }))
   );
 
-  const rightPanelOpen = diffPanelOpen || hasPreviewPlanDoc;
+  const rightPanelOpen = rightPanelTab !== null;
 
   const applyDiffPanelWidth = useCallback((rawWidth: number) => {
     const containerWidth = splitContainerRef.current?.clientWidth ?? 1200;
@@ -330,7 +308,15 @@ export function ConversationRouteView() {
       ref={splitContainerRef}
       className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row"
     >
-      <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      <section className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        <SessionWorkspaceCard
+          threadId={threadId}
+          running={running}
+          fallbackSession={data?.session ?? sidebarSession}
+          fallbackSandboxMeta={data?.sandboxMeta ?? null}
+          fallbackChangedFiles={data?.changedFiles}
+          fallbackDiffText={data?.diff}
+        />
         {timelineSlot}
         <PromptComposer
           status={status}
@@ -344,11 +330,7 @@ export function ConversationRouteView() {
       {rightPanelOpen ? (
         <ResizeHandle
           direction="left"
-          label={
-            hasPreviewPlanDoc
-              ? "拖拽调整右侧规划文档面板宽度"
-              : "拖拽调整右侧 Diff 面板宽度"
-          }
+          label="拖拽调整右侧工作区面板宽度"
           getCurrentWidth={getDiffPanelWidth}
           onResize={handleDiffResize}
           onResizeEnd={handleDiffResizeEnd}
@@ -356,24 +338,17 @@ export function ConversationRouteView() {
         />
       ) : null}
 
-      {hasPreviewPlanDoc ? (
-        <PlanDocPreviewSheet
-          key={`plan-sheet-${threadId}`}
-          threadId={threadId}
-          running={running}
-          onResumePlanReview={onResumePlanReview}
-        />
-      ) : (
-        <ReviewDiffPanel
-          key={threadId}
-          threadId={threadId}
-          running={running}
-          fallbackChangedFiles={data?.changedFiles}
-          fallbackDiffText={data?.diff}
-          fallbackPendingInterrupt={data?.pendingInterrupt}
-          onResume={onResumePublish}
-        />
-      )}
+      <WorkspaceRightSheet
+        key={threadId}
+        threadId={threadId}
+        running={running}
+        fallbackSession={data?.session ?? sidebarSession}
+        fallbackChangedFiles={data?.changedFiles}
+        fallbackDiffText={data?.diff}
+        fallbackPendingInterrupt={data?.pendingInterrupt}
+        onResumePublish={onResumePublish}
+        onResumePlanReview={onResumePlanReview}
+      />
     </div>
   );
 }

@@ -15,6 +15,7 @@ import {
   type PublishResumeAction,
   useWorkbenchChat,
 } from "@/hooks/use-workbench-chat";
+import type { SerializedMessageAttachment } from "@/lib/attachments/types";
 import type { AuthorizedRepository } from "@/lib/github-app/client";
 import type { ClarificationAnswerItem } from "@/lib/unified-agent/graph";
 import {
@@ -150,8 +151,8 @@ export function WorkbenchShell({ children }: WorkbenchShellProps) {
   }, [logoutAndReset]);
 
   const handleSubmit = useCallback(
-    (rawText?: string) => {
-      void submitMessage(rawText);
+    (rawText?: string, attachments?: SerializedMessageAttachment[]) => {
+      return submitMessage(rawText, attachments);
     },
     [submitMessage]
   );

@@ -1,6 +1,7 @@
 import { AIMessageChunk } from "@langchain/core/messages";
 import type { Command } from "@langchain/langgraph";
 import { createUIMessageStream } from "ai";
+import { getR2SecretsForRedaction } from "@/lib/attachments/r2-client";
 import {
   type CloudForgeUIMessage,
   type CloudForgeUIMessageChunk,
@@ -50,6 +51,7 @@ export interface CreateUnifiedAgentUiStreamParams {
         slashCommand: "none" | "plan";
         repoUrl?: string;
         baseBranch?: string;
+        turnAttachmentIds?: string[];
       }
     | Command;
   onFatalError?: (err: Error) => void;
@@ -72,6 +74,7 @@ export function createUnifiedAgentUiStream({
     effectiveToken ? encodeURIComponent(effectiveToken) : undefined,
     process.env.E2B_API_KEY,
     ...getAllLlmSecrets(),
+    ...getR2SecretsForRedaction(),
     process.env.GITHUB_APP_CLIENT_SECRET,
     process.env.TRIGGER_SECRET_KEY,
   ];

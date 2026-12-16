@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect } from "react";
+import { useEffect } from "react";
 import { ConversationTimeline } from "@/components/workbench/conversation-timeline";
 import { PromptComposer } from "@/components/workbench/prompt-composer";
 import { useWorkbenchChatContext } from "@/components/workbench/workbench-chat-context";

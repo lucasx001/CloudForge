@@ -82,7 +82,7 @@ export function parseGitHubRepoUrl(rawInput: string): ParsedGitHubRepo {
   };
 }
 
-export function buildAuthenticatedCloneUrl(
+function buildAuthenticatedCloneUrl(
   repo: ParsedGitHubRepo,
   token?: string
 ): string {
@@ -467,5 +467,102 @@ export async function pushBranchAndCreatePr(params: {
     prUrl: prData.html_url,
     prNumber: prData.number,
     updated: false,
+  };
+}
+
+/**
+ * 手动提交当前沙箱工作区变更并推送到远端工作分支（不强制创建 PR，适合用户随时手动 Commit & Push）。
+ * 严格使用瞬时 Token URL 推送，绝不修改 `.git/config` 中的 `origin` 远端地址。
+ */
+export async function commitAndPushWorkBranch(params: {
+  session: SandboxSession;
+  repo: ParsedGitHubRepo;
+  workBranch: string;
+  commitMessage: string;
+  existingPrNumber?: number;
+  token?: string;
+}): Promise<{
+  commitSha: string;
+  committed: boolean;
+  pushed: boolean;
+}> {
+  const {
+    session,
+    repo,
+    workBranch,
+    commitMessage,
+    existingPrNumber,
+    token,
+  } = params;
+
+  if (!token) {
+    throw new Error(
+      "当前仓库未获得 GitHub App 写权限授权，无法执行 Commit & Push。请先通过 GitHub App 授权该仓库。"
+    );
+  }
+
+  const secrets = [token, encodeURIComponent(token)];
+
+  if (existingPrNumber) {
+    const prInfo = await getPullRequestStatus({
+      repo,
+      prNumber: existingPrNumber,
+      token,
+    });
+    if (prInfo.state === "merged") {
+      throw new Error(`PR #${existingPrNumber} 已合并，禁止继续推送修改。`);
+    }
+    if (prInfo.state === "closed") {
+      throw new Error(
+        `PR #${existingPrNumber} 已关闭，请先 Reopen 该 PR 后再推送修改。`
+      );
+    }
+  }
+
+  const statusRes = await session.exec("git status --porcelain", {
+    cwd: session.repoDir,
+    timeoutMs: 15_000,
+  });
+  const hasDirtyFiles = Boolean(statusRes.stdout.trim());
+
+  let committed = false;
+  if (hasDirtyFiles) {
+    const commitRes = await session.exec(
+      `git add -A && git commit -m ${shellQuote(commitMessage)}`,
+      { cwd: session.repoDir, timeoutMs: 30_000 }
+    );
+    if (commitRes.exitCode !== 0) {
+      const combined = `${commitRes.stdout}\n${commitRes.stderr}`.trim();
+      if (!combined.toLowerCase().includes("nothing to commit")) {
+        throw new Error(`git commit 失败：${redactSecrets(combined, secrets)}`);
+      }
+    } else {
+      committed = true;
+    }
+  }
+
+  const authPushUrl = buildAuthenticatedCloneUrl(repo, token);
+  const pushRes = await session.exec(
+    `git push ${shellQuote(authPushUrl)} ${shellQuote(`HEAD:refs/heads/${workBranch}`)}`,
+    { cwd: session.repoDir, timeoutMs: 60_000 }
+  );
+
+  if (pushRes.exitCode !== 0) {
+    const safeErr = redactSecrets(pushRes.stderr || pushRes.stdout, secrets);
+    throw new Error(`推送分支 ${workBranch} 到 GitHub 失败：${safeErr}`);
+  }
+
+  const shaRes = await session.exec("git rev-parse --short HEAD", {
+    cwd: session.repoDir,
+    timeoutMs: 10_000,
+  });
+  const commitSha = shaRes.stdout.trim() || "HEAD";
+  const pushOutput = `${pushRes.stdout}\n${pushRes.stderr}`.toLowerCase();
+  const pushed = !pushOutput.includes("everything up-to-date");
+
+  return {
+    commitSha,
+    committed,
+    pushed,
   };
 }

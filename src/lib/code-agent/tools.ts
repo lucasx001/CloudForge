@@ -2,12 +2,14 @@ import { tool } from "@langchain/core/tools";
 import { z } from "zod";
 import {
   type SandboxSession,
-  resolveRepoPath,
+  VIRTUAL_ATTACHMENTS_DIR,
+  isVirtualAttachmentPath,
+  resolveReadableSandboxPath,
   shellQuote,
   truncateOutput,
 } from "@/lib/sandbox/types";
 
-export const ClarificationOptionSchema = z.object({
+const ClarificationOptionSchema = z.object({
   key: z
     .string()
     .min(1)
@@ -20,7 +22,7 @@ export const ClarificationOptionSchema = z.object({
     .describe("该选项的核心实现思路、优缺点或影响说明"),
 });
 
-export const ClarificationQuestionSchema = z.object({
+const ClarificationQuestionSchema = z.object({
   id: z.string().min(1).describe("问题唯一标识，如 q1、q2"),
   question: z.string().min(1).describe("需要用户决策的具体问题"),
   options: z
@@ -51,9 +53,7 @@ export const AskUserQuestionArgsSchema = z.object({
     .describe("1 到 4 个需要用户选择的澄清问题"),
 });
 
-export type AskUserQuestionArgs = z.infer<typeof AskUserQuestionArgsSchema>;
-
-export const UpdatePlanStepSchema = z.object({
+const UpdatePlanStepSchema = z.object({
   title: z.string().min(1).describe("步骤简述"),
   status: z
     .enum(["pending", "in_progress", "completed"])
@@ -69,8 +69,6 @@ export const UpdatePlanArgsSchema = z.object({
     .describe("当前任务的有序执行步骤及最新状态"),
 });
 
-export type UpdatePlanArgs = z.infer<typeof UpdatePlanArgsSchema>;
-
 export const SubmitPlanArgsSchema = z.object({
   title: z.string().min(1).describe("规划方案标题"),
   summary: z
@@ -85,9 +83,7 @@ export const SubmitPlanArgsSchema = z.object({
     ),
 });
 
-export type SubmitPlanArgs = z.infer<typeof SubmitPlanArgsSchema>;
-
-export const PLAN_MODE_FORBIDDEN_TOOLS = new Set<string>([
+const PLAN_MODE_FORBIDDEN_TOOLS = new Set<string>([
   "edit_file",
   "write_file",
   "run_command",
@@ -95,7 +91,7 @@ export const PLAN_MODE_FORBIDDEN_TOOLS = new Set<string>([
   "update_plan",
 ]);
 
-export const AGENT_MODE_FORBIDDEN_TOOLS = new Set<string>(["submit_plan"]);
+const AGENT_MODE_FORBIDDEN_TOOLS = new Set<string>(["submit_plan"]);
 
 /**
  * 统一工具集模式下（所有模式绑定完全一致的工具 Schema 以保护 Prompt KV Cache 前缀），
@@ -124,7 +120,7 @@ function requireSandboxSession(
   return session;
 }
 
-export function createReadOnlySandboxTools(session?: SandboxSession) {
+function createReadOnlySandboxTools(session?: SandboxSession) {
   const listFilesTool = tool(
     async ({ directory, maxDepth }) => {
       const liveSession = requireSandboxSession(session, "list_files");
@@ -157,7 +153,11 @@ export function createReadOnlySandboxTools(session?: SandboxSession) {
   const searchCodeTool = tool(
     async ({ query, directory }) => {
       const liveSession = requireSandboxSession(session, "search_code");
-      const targetDir = resolveRepoPath(liveSession.repoDir, directory ?? ".");
+      const { absPath: targetDir } = resolveReadableSandboxPath(
+        liveSession.repoDir,
+        directory ?? ".",
+        liveSession.attachmentsDir
+      );
       // 优先使用 rg，不存在时降级 grep -rn
       const cmd = [
         `if command -v rg >/dev/null 2>&1; then`,
@@ -172,10 +172,19 @@ export function createReadOnlySandboxTools(session?: SandboxSession) {
         timeoutMs: 20_000,
       });
 
-      const prefix = `${liveSession.repoDir.replace(/\/$/, "")}/`;
+      const repoPrefix = `${liveSession.repoDir.replace(/\/$/, "")}/`;
+      const attachPrefix = `${liveSession.attachmentsDir.replace(/\/$/, "")}/`;
       const output = res.stdout
         .split(/\r?\n/)
-        .map((line) => (line.startsWith(prefix) ? line.slice(prefix.length) : line))
+        .map((line) => {
+          if (line.startsWith(repoPrefix)) {
+            return line.slice(repoPrefix.length);
+          }
+          if (line.startsWith(attachPrefix)) {
+            return `${VIRTUAL_ATTACHMENTS_DIR}/${line.slice(attachPrefix.length)}`;
+          }
+          return line;
+        })
         .join("\n")
         .trim();
 
@@ -235,9 +244,12 @@ export function createReadOnlySandboxTools(session?: SandboxSession) {
   return [listFilesTool, searchCodeTool, readFileTool];
 }
 
-export function createWriteSandboxTools(session?: SandboxSession) {
+function createWriteSandboxTools(session?: SandboxSession) {
   const editFileTool = tool(
     async ({ path, oldText, newText }) => {
+      if (isVirtualAttachmentPath(path)) {
+        return `编辑失败：${VIRTUAL_ATTACHMENTS_DIR} 为只读附件隔离目录，不可直接编辑。`;
+      }
       const liveSession = requireSandboxSession(session, "edit_file");
       const current = await liveSession.readFile(path);
       const firstIdx = current.indexOf(oldText);
@@ -342,7 +354,7 @@ export function createWriteSandboxTools(session?: SandboxSession) {
   return [editFileTool, writeFileTool, runCommandTool, gitDiffTool];
 }
 
-export function createAskUserQuestionTool() {
+function createAskUserQuestionTool() {
   return tool(
     async () => "等待用户回答中...",
     {
@@ -354,7 +366,7 @@ export function createAskUserQuestionTool() {
   );
 }
 
-export function createUpdatePlanTool() {
+function createUpdatePlanTool() {
   return tool(
     async ({ steps }) =>
       `已更新任务执行计划（共 ${steps.length} 步，已完成 ${steps.filter((s) => s.status === "completed").length} 步）。`,
@@ -367,7 +379,7 @@ export function createUpdatePlanTool() {
   );
 }
 
-export function createSubmitPlanTool() {
+function createSubmitPlanTool() {
   return tool(
     async ({ title }) =>
       `已生成 implement.md 规划文档（${title}），等待用户审阅确认。`,

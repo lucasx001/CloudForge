@@ -2,6 +2,7 @@
 
 import { updateTag } from "next/cache";
 import { z } from "zod";
+import { MAX_ATTACHMENTS_PER_TURN } from "@/lib/attachments/types";
 import { getAuthenticatedUser } from "@/lib/auth/session";
 import { parseGitHubRepoUrl } from "@/lib/code-agent/github";
 import { syncSessionPrState } from "@/lib/code-agent/pr-lifecycle";
@@ -9,6 +10,7 @@ import {
   clearAgentTaskActiveRun,
   getAgentTaskByActiveRunId,
   getAgentTaskById,
+  getReadyAttachmentsByIdsForThread,
   setAgentTaskActiveRun,
   updateAgentTaskPromptIfDefault,
   updateAgentTaskStatus,
@@ -32,14 +34,26 @@ import type {
   SlashCommand,
 } from "@/lib/unified-agent/graph";
 
-const dispatchTurnInputSchema = z.object({
-  message: z.string().trim().min(1, "请输入消息或编码任务"),
-  slashCommand: z.enum(["plan"]).nullable().optional(),
-  repoUrl: z.string().optional(),
-  baseBranch: z.string().optional(),
-  model: z.string().optional(),
-  threadId: z.string().optional(),
-});
+const dispatchTurnInputSchema = z
+  .object({
+    message: z.string().optional().default(""),
+    slashCommand: z.enum(["plan"]).nullable().optional(),
+    repoUrl: z.string().optional(),
+    baseBranch: z.string().optional(),
+    model: z.string().optional(),
+    threadId: z.string().optional(),
+    attachmentIds: z
+      .array(z.string().trim().min(1))
+      .max(MAX_ATTACHMENTS_PER_TURN, `单次最多上传 ${MAX_ATTACHMENTS_PER_TURN} 个附件`)
+      .optional(),
+  })
+  .refine(
+    (val) =>
+      val.message.trim().length > 0 || (val.attachmentIds?.length ?? 0) > 0,
+    {
+      message: "请输入消息或至少上传一个附件",
+    }
+  );
 
 export interface DispatchAgentTurnInput {
   message: string;
@@ -48,6 +62,7 @@ export interface DispatchAgentTurnInput {
   baseBranch?: string;
   model?: string;
   threadId?: string;
+  attachmentIds?: string[];
 }
 
 const clarificationAnswerSchema = z.object({
@@ -149,7 +164,16 @@ export async function dispatchAgentTurnAction(
   }
 
   const body = parsed.data;
-  const turnInput = body.message;
+  const rawMessage = body.message.trim();
+  const requestedAttachmentIds = Array.from(
+    new Set((body.attachmentIds ?? []).map((id) => id.trim()).filter(Boolean))
+  );
+  const slashCommandForDefault = body.slashCommand === "plan" ? "plan" : "none";
+  const turnInput =
+    rawMessage ||
+    (slashCommandForDefault === "plan"
+      ? "请结合我上传的附件内容，分析当前仓库现状并输出详细的 implement.md 实施方案。"
+      : "请解析并分析我上传的附件内容。");
 
   let resolvedModel: string;
   try {
@@ -179,6 +203,21 @@ export async function dispatchAgentTurnAction(
     existingTask.user_id !== auth.user.id
   ) {
     return { ok: false, code: "ERROR", error: "无权访问该会话" };
+  }
+
+  if (requestedAttachmentIds.length > 0) {
+    const readyAttachments = await getReadyAttachmentsByIdsForThread({
+      threadId,
+      userId: auth.user.id,
+      attachmentIds: requestedAttachmentIds,
+    });
+    if (readyAttachments.length !== requestedAttachmentIds.length) {
+      return {
+        ok: false,
+        code: "ERROR",
+        error: "部分附件尚未解析完成、不存在或不属于当前会话，请检查附件后重试",
+      };
+    }
   }
 
   if (existingTask?.active_run_id) {
@@ -302,6 +341,9 @@ export async function dispatchAgentTurnAction(
       slashCommand,
       repoUrl: parsedRepo.htmlUrl,
       ...(effectiveBaseBranch ? { baseBranch: effectiveBaseBranch } : {}),
+      ...(requestedAttachmentIds.length > 0
+        ? { attachmentIds: requestedAttachmentIds }
+        : {}),
     });
 
     await setAgentTaskActiveRun({

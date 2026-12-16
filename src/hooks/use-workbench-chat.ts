@@ -7,6 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { cancelAgentRunAction } from "@/actions/agent";
 import { deleteSessionAction, reopenClosedPrAction } from "@/actions/sessions";
 import { preloadTimelineRow } from "@/components/workbench/conversation-timeline";
+import type { SerializedMessageAttachment } from "@/lib/attachments/types";
 import type { CloudForgeUIMessage } from "@/lib/chat/types";
 import type { AuthorizedRepository } from "@/lib/github-app/client";
 import type { SessionDetailSnapshot } from "@/lib/server/session-cache";
@@ -19,7 +20,6 @@ import {
   conversationQueryKey,
   fetchConversationDetail,
 } from "@/lib/workbench/conversation-query";
-import { formatChatError } from "@/lib/workbench/errors";
 import { TriggerChatTransport } from "@/lib/workbench/trigger-chat-transport";
 import type { SandboxMeta, SessionItem } from "@/stores/types";
 import { useWorkbenchStoreApi } from "@/stores/workbench-store-provider";
@@ -289,26 +289,13 @@ export function useWorkbenchChat() {
             store.setActiveRunId(runId);
           }
         },
-        onRunStatusChange: ({ threadId, status: runStatus }) => {
-          const store = storeApi.getState();
-          if (store.threadId !== threadId) return;
-          if (
-            runStatus === "QUEUED" ||
-            runStatus === "PENDING_VERSION" ||
-            runStatus === "DEQUEUED"
-          ) {
-            store.setPhaseBanner(
-              "云端任务已入队，正在启动 Trigger.dev Worker..."
-            );
-          }
-        },
         onRunClosed: ({ threadId, runId }) => {
           const store = storeApi.getState();
           if (store.threadId === threadId && store.activeRunId === runId) {
             store.setActiveRunId(null);
           }
         },
-        onPrBlocked: ({ threadId, code, prUrl, prNumber, message }) => {
+        onPrBlocked: ({ threadId, code, prUrl, prNumber }) => {
           const store = storeApi.getState();
           const nextStatus = code === "PR_MERGED" ? "pr_merged" : "pr_closed";
           const nextPrState = code === "PR_MERGED" ? "merged" : "closed";
@@ -339,7 +326,6 @@ export function useWorkbenchChat() {
               prNumber: prNumber ?? store.activePrNumber,
               prState: nextPrState,
             });
-            store.setPhaseBanner(message);
             if (code === "PR_MERGED") {
               store.pushToast({
                 kind: "info",
@@ -396,20 +382,6 @@ export function useWorkbenchChat() {
             return;
           }
 
-          if (part.type === "data-turn-mode") {
-            if (isCurrent) {
-              store.applyTurnMode(part.data.mode);
-            }
-            return;
-          }
-
-          if (part.type === "data-status") {
-            if (isCurrent && part.data.message) {
-              store.setPhaseBanner(part.data.message);
-            }
-            return;
-          }
-
           if (part.type === "data-sandbox") {
             const sessionPatch: Partial<SessionItem> = {
               sandboxId: part.data.sandboxId,
@@ -435,7 +407,7 @@ export function useWorkbenchChat() {
             if (isCurrent) {
               store.applyDiff(nextFiles, nextDiff);
             } else if (hasDiff) {
-              store.setDiffPanelOpen(true, threadId);
+              store.setRightPanelTab("diff", threadId);
             }
             updateQueryCacheSnapshot(threadId, {
               changedFiles: nextFiles,
@@ -459,7 +431,7 @@ export function useWorkbenchChat() {
               store.applyInterrupt(payload);
             } else {
               if (payload.kind === "publish_pr") {
-                store.setDiffPanelOpen(true, threadId);
+                store.setRightPanelTab("diff", threadId);
               }
               store.patchLocalSession(threadId, {
                 status: nextStatus,
@@ -515,8 +487,8 @@ export function useWorkbenchChat() {
                 prNumber: part.data.prNumber,
                 prState: "open",
               });
-            } else {
-              store.setDiffPanelOpen(false, threadId);
+            } else if (store.rightPanelTabByThread[threadId] === "diff") {
+              store.setRightPanelTab(null, threadId);
             }
             store.patchLocalSession(threadId, sessionPatch);
             updateQueryCacheSnapshot(threadId, {
@@ -576,13 +548,11 @@ export function useWorkbenchChat() {
           pruneIdleChatInstances(storeApi.getState().threadId);
           void storeApi.getState().loadSessions();
         },
-        onError: (err) => {
+        onError: () => {
           const store = storeApi.getState();
           dirtyThreadsRef.current.add(threadId);
           if (store.threadId === threadId) {
-            store.setActiveTurnMode(null);
             store.setActiveRunId(null);
-            store.setPhaseBanner(`执行出错：${formatChatError(err)}`);
           }
           store.patchLocalSession(threadId, {
             status: "failed",
@@ -923,9 +893,6 @@ export function useWorkbenchChat() {
         targetChat.messages = data.messages;
         transport.setReconnectRun(sessionId, data.activeRun);
         latest.setActiveRunId(data.activeRun.runId);
-        latest.setPhaseBanner(
-          "检测到后台任务仍在运行，正在重新连接 Trigger.dev 实时流..."
-        );
         void targetChat.resumeStream({ body: { threadId: sessionId } });
       } else {
         transport.setReconnectRun(sessionId, null);
@@ -1325,10 +1292,16 @@ export function useWorkbenchChat() {
   }, [queryClient, storeApi]);
 
   const submitMessage = useCallback(
-    async (rawText?: string) => {
+    async (
+      rawText?: string,
+      attachments?: SerializedMessageAttachment[]
+    ): Promise<boolean> => {
       const { store, targetThreadId } = resolveAlignedActiveTarget();
       const raw = (rawText ?? store.inputText).trim();
-      if (!raw || runningRef.current) return;
+      const validAttachments = attachments ?? [];
+      if ((!raw && validAttachments.length === 0) || runningRef.current) {
+        return false;
+      }
 
       const targetSession = targetThreadId
         ? store.sessions.find((s) => s.id === targetThreadId)
@@ -1345,7 +1318,7 @@ export function useWorkbenchChat() {
       if (!targetThreadId || !targetRepoFullName) {
         store.setNewSessionDialogOpen(true);
         store.setLocalHint("请先选择一个已授权的 GitHub 仓库并新建会话。");
-        return;
+        return false;
       }
 
       if (
@@ -1356,14 +1329,14 @@ export function useWorkbenchChat() {
         store.setLocalHint(
           "当前会话的 E2B 云端沙箱正在初始化中，请稍候几秒待沙箱就绪后再发送。"
         );
-        return;
+        return false;
       }
 
       if (store.sessionInitStatus === "error") {
         store.setLocalHint(
           "当前会话沙箱初始化失败，请删除该会话后重新新建会话。"
         );
-        return;
+        return false;
       }
 
       if (store.activePrState === "merged") {
@@ -1375,12 +1348,12 @@ export function useWorkbenchChat() {
             ? `PR #${store.activePrNumber} 已合并，当前会话已完成，禁止继续修改。`
             : "该会话关联的 PR 已合并，当前会话已完成，禁止继续修改。",
         });
-        return;
+        return false;
       }
 
       if (store.activePrState === "closed") {
         store.setClosedPrDialogOpen(true);
-        return;
+        return false;
       }
 
       if (store.pendingInterrupt) {
@@ -1391,26 +1364,46 @@ export function useWorkbenchChat() {
               ? "implement.md 规划文档正在等待审阅，请先确认实施、提出修改意见或暂不实施。"
               : "当前存在等待审阅的云端代码改动，请先在右侧推送 PR、继续修改或暂不推送。";
         store.setLocalHint(hint);
-        return;
+        return false;
       }
 
       const parsed = parseSlashCommand(raw);
-      if (parsed.slashCommand && !parsed.content) {
+      if (
+        parsed.slashCommand &&
+        !parsed.content &&
+        validAttachments.length === 0
+      ) {
         store.setLocalHint(
-          `请在 /${parsed.slashCommand} 后输入具体的任务目标或需求描述。`
+          `请在 /${parsed.slashCommand} 后输入具体的任务目标或上传参考需求附件。`
         );
-        return;
+        return false;
       }
 
-      clearError();
-      store.prepareStreamTurn(parsed.slashCommand, parsed.content, targetThreadId);
+      const attachmentIds = validAttachments.map((a) => a.id);
+      const fallbackText =
+        validAttachments.length > 0
+          ? parsed.slashCommand === "plan"
+            ? "请结合我上传的附件内容，分析当前仓库现状并输出详细的 implement.md 实施方案。"
+            : "请解析并分析我上传的附件内容。"
+          : "";
+      const effectiveText = parsed.content || fallbackText;
 
-      await sendMessage(
+      clearError();
+      store.prepareStreamTurn(
+        parsed.slashCommand,
+        effectiveText,
+        targetThreadId
+      );
+
+      void sendMessage(
         {
-          text: parsed.content,
+          text: effectiveText,
           metadata: {
             ...(parsed.slashCommand
               ? { slashCommand: parsed.slashCommand }
+              : {}),
+            ...(validAttachments.length > 0
+              ? { attachments: validAttachments }
               : {}),
             model: store.activeModel,
           },
@@ -1418,15 +1411,18 @@ export function useWorkbenchChat() {
         {
           body: {
             requestType: "stream",
-            message: parsed.content,
+            message: effectiveText,
             slashCommand: parsed.slashCommand,
             threadId: targetThreadId,
             model: store.activeModel,
             repoUrl: `https://github.com/${targetRepoFullName}`,
             baseBranch: targetBaseBranch || undefined,
+            ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
           },
         }
       );
+
+      return true;
     },
     [clearError, resolveAlignedActiveTarget, sendMessage]
   );
@@ -1622,11 +1618,6 @@ export function useWorkbenchChat() {
     if (!threadId || store.reopeningPr) return;
 
     store.setReopeningPr(true);
-    store.setPhaseBanner(
-      store.activePrNumber
-        ? `正在重新打开 PR #${store.activePrNumber} 并分配新的 E2B 云端沙箱...`
-        : "正在重新打开 PR 并分配新的 E2B 云端沙箱..."
-    );
 
     try {
       const result = await reopenClosedPrAction(threadId);
@@ -1649,9 +1640,6 @@ export function useWorkbenchChat() {
               prNumber: result.prNumber ?? latest.activePrNumber,
               prState: "merged",
             });
-            latest.setPhaseBanner(
-              result.error || "该 PR 已合并，当前会话已完成，禁止继续修改。"
-            );
           }
           updateQueryCacheSnapshot(threadId, {
             sessionPatch: mergedPatch,

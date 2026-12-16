@@ -1,10 +1,8 @@
 "use client";
 
 import React, { useCallback } from "react";
-import { FileDiff, PanelRightClose } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { DiffViewer } from "@/components/DiffViewer";
-import { Button } from "@/components/ui/button";
 import { PublishReviewCard } from "@/components/workbench/publish-review-card";
 import type { PublishResumeAction } from "@/hooks/use-workbench-chat";
 import type { ChangedFileEntry } from "@/lib/sandbox/types";
@@ -33,7 +31,6 @@ export const ReviewDiffPanel = React.memo(function ReviewDiffPanel({
 }: ReviewDiffPanelProps) {
   const storeApi = useWorkbenchStoreApi();
   const {
-    diffPanelOpen,
     isCurrentThread,
     storePendingInterrupt,
     authMode,
@@ -43,7 +40,6 @@ export const ReviewDiffPanel = React.memo(function ReviewDiffPanel({
     reviseFeedback,
   } = useWorkbenchStore(
     useShallow((s) => ({
-      diffPanelOpen: Boolean(s.diffPanelOpenByThread[threadId]),
       isCurrentThread: s.threadId === threadId,
       storePendingInterrupt: s.pendingInterrupt,
       authMode: s.authMode,
@@ -53,10 +49,6 @@ export const ReviewDiffPanel = React.memo(function ReviewDiffPanel({
       reviseFeedback: s.reviseFeedback,
     }))
   );
-
-  const handleClose = useCallback(() => {
-    storeApi.getState().setDiffPanelOpen(false, threadId);
-  }, [storeApi, threadId]);
 
   const handlePrTitleChange = useCallback(
     (value: string) => {
@@ -71,8 +63,6 @@ export const ReviewDiffPanel = React.memo(function ReviewDiffPanel({
     },
     [storeApi]
   );
-
-  if (!diffPanelOpen) return null;
 
   const changedFiles = isCurrentThread
     ? storeChangedFiles
@@ -90,45 +80,25 @@ export const ReviewDiffPanel = React.memo(function ReviewDiffPanel({
   );
 
   return (
-    <section className="flex min-h-0 w-full flex-1 flex-col bg-sidebar/50 dark:bg-sidebar/25 lg:w-[var(--diff-panel-width,560px)] lg:flex-none lg:shrink-0">
-      <div className="flex shrink-0 items-center justify-between px-4 py-3">
-        <div className="flex items-center gap-2 text-sm font-medium text-foreground">
-          <FileDiff className="size-4 text-muted-foreground" />
-          <span>代码变更审阅 ({changedFiles.length})</span>
-        </div>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-xs"
-          onClick={handleClose}
-          title="收起变更审阅面板"
-          className="text-muted-foreground hover:text-foreground"
-          aria-label="收起变更审阅面板"
-        >
-          <PanelRightClose className="size-3.5" />
-        </Button>
-      </div>
-
-      <div className="flex flex-1 flex-col gap-3 overflow-y-auto p-4">
-        {publishInterrupt ? (
-          <PublishReviewCard
-            interrupt={publishInterrupt}
-            hasWriteAccess={hasGitHubAppWriteAccess}
-            running={running}
-            prTitle={prTitle}
-            reviseFeedback={reviseFeedback}
-            onPrTitleChange={handlePrTitleChange}
-            onReviseFeedbackChange={handleReviseFeedbackChange}
-            onAction={onResume}
-          />
-        ) : null}
-
-        <DiffViewer
-          key={threadId}
-          changedFiles={changedFiles}
-          diff={diffText}
+    <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3.5">
+      {publishInterrupt ? (
+        <PublishReviewCard
+          interrupt={publishInterrupt}
+          hasWriteAccess={hasGitHubAppWriteAccess}
+          running={running}
+          prTitle={prTitle}
+          reviseFeedback={reviseFeedback}
+          onPrTitleChange={handlePrTitleChange}
+          onReviseFeedbackChange={handleReviseFeedbackChange}
+          onAction={onResume}
         />
-      </div>
-    </section>
+      ) : null}
+
+      <DiffViewer
+        key={threadId}
+        changedFiles={changedFiles}
+        diff={diffText}
+      />
+    </div>
   );
 });

@@ -10,9 +10,6 @@ import type {
   WorkbenchStore,
 } from "@/stores/types";
 
-const INITIAL_BANNER =
-  "请先在左侧点击「新建会话」，选择一个已授权的 GitHub 仓库并初始化 E2B 沙箱";
-
 function inferInitStatusFromTaskStatus(
   status: string,
   hasSandbox: boolean,
@@ -74,7 +71,7 @@ function mergeServerSessions(
   return sortSessionsByUpdatedAt([...pendingLocal, ...serverSessions]);
 }
 
-export const defaultWorkbenchState: WorkbenchState = {
+const defaultWorkbenchState: WorkbenchState = {
   // 1. Auth & GitHub App
   authState: null,
   authLoaded: false,
@@ -87,10 +84,9 @@ export const defaultWorkbenchState: WorkbenchState = {
   // 2. Sessions & Shell UI
   sessions: [],
   loadingSessions: false,
-  loadingSessionDetail: false,
   deletingSessionIds: {},
   newSessionDialogOpen: false,
-  diffPanelOpenByThread: {},
+  rightPanelTabByThread: {},
   sidebarOpen: false,
   desktopSidebarCollapsed: false,
   previewPlanDocByThread: {},
@@ -115,11 +111,8 @@ export const defaultWorkbenchState: WorkbenchState = {
   reopeningPr: false,
   sessionInitStatus: "idle",
   sessionInitMessage: "",
-  phaseBanner: INITIAL_BANNER,
-  activeTurnMode: null,
   lastRequestType: "stream",
   lastResumeAction: null,
-  lastTurnMode: null,
   hadInterruptInTurn: false,
 
   // 5. HITL Interrupts
@@ -230,9 +223,8 @@ export function createWorkbenchStore(
         changedFiles: [],
         diffText: "",
         pendingInterrupt: null,
-        diffPanelOpenByThread: {},
+        rightPanelTabByThread: {},
         previewPlanDocByThread: {},
-        phaseBanner: INITIAL_BANNER,
       });
       await get().loadAuthState();
     },
@@ -279,68 +271,45 @@ export function createWorkbenchStore(
         activePrNumber: prNumber,
         activePrState: prState,
       }),
-    setDiffPanelOpen: (open, threadId) =>
+    setRightPanelTab: (tab, threadId) =>
       set((state) => {
         const targetId = threadId ?? state.threadId;
         if (!targetId) return state;
-        const shouldClosePlan =
-          open && Boolean(state.previewPlanDocByThread[targetId]);
-        if (
-          state.diffPanelOpenByThread[targetId] === open &&
-          !shouldClosePlan
-        ) {
+        if (state.rightPanelTabByThread[targetId] === tab) {
           return state;
         }
-        let nextPlanMap = state.previewPlanDocByThread;
-        if (shouldClosePlan) {
-          nextPlanMap = { ...state.previewPlanDocByThread };
-          delete nextPlanMap[targetId];
-        }
         return {
-          diffPanelOpenByThread: {
-            ...state.diffPanelOpenByThread,
-            [targetId]: open,
+          rightPanelTabByThread: {
+            ...state.rightPanelTabByThread,
+            [targetId]: tab,
           },
-          previewPlanDocByThread: nextPlanMap,
         };
       }),
-    toggleDiffPanel: (threadId) =>
+    toggleRightPanelTab: (tab, threadId) =>
       set((state) => {
         const targetId = threadId ?? state.threadId;
         if (!targetId) return state;
-        const nextOpen = !Boolean(state.diffPanelOpenByThread[targetId]);
-        let nextPlanMap = state.previewPlanDocByThread;
-        if (nextOpen && state.previewPlanDocByThread[targetId]) {
-          nextPlanMap = { ...state.previewPlanDocByThread };
-          delete nextPlanMap[targetId];
-        }
+        const currentTab = state.rightPanelTabByThread[targetId] ?? null;
+        const nextTab = currentTab === tab ? null : tab;
         return {
-          diffPanelOpenByThread: {
-            ...state.diffPanelOpenByThread,
-            [targetId]: nextOpen,
+          rightPanelTabByThread: {
+            ...state.rightPanelTabByThread,
+            [targetId]: nextTab,
           },
-          previewPlanDocByThread: nextPlanMap,
         };
       }),
     setSidebarOpen: (sidebarOpen) => set({ sidebarOpen }),
     setDesktopSidebarCollapsed: (desktopSidebarCollapsed) =>
       set({ desktopSidebarCollapsed }),
-    toggleDesktopSidebar: () =>
-      set((state) => ({
-        desktopSidebarCollapsed: !state.desktopSidebarCollapsed,
-      })),
     openPlanDocPreview: (doc, threadId) =>
       set((state) => {
         const targetId = threadId ?? state.threadId;
         if (!targetId) return state;
-        const nextDiffMap = state.diffPanelOpenByThread[targetId]
-          ? {
-              ...state.diffPanelOpenByThread,
-              [targetId]: false,
-            }
-          : state.diffPanelOpenByThread;
         return {
-          diffPanelOpenByThread: nextDiffMap,
+          rightPanelTabByThread: {
+            ...state.rightPanelTabByThread,
+            [targetId]: "plan",
+          },
           previewPlanDocByThread: {
             ...state.previewPlanDocByThread,
             [targetId]: doc,
@@ -350,13 +319,21 @@ export function createWorkbenchStore(
     closePlanDocPreview: (threadId) =>
       set((state) => {
         const targetId = threadId ?? state.threadId;
-        if (!targetId || !state.previewPlanDocByThread[targetId]) return state;
-        const next = { ...state.previewPlanDocByThread };
-        delete next[targetId];
-        return { previewPlanDocByThread: next };
+        if (!targetId) return state;
+        const nextPlan = { ...state.previewPlanDocByThread };
+        delete nextPlan[targetId];
+        const nextTabMap =
+          state.rightPanelTabByThread[targetId] === "plan"
+            ? {
+                ...state.rightPanelTabByThread,
+                [targetId]: null,
+              }
+            : state.rightPanelTabByThread;
+        return {
+          previewPlanDocByThread: nextPlan,
+          rightPanelTabByThread: nextTabMap,
+        };
       }),
-    setLoadingSessionDetail: (loadingSessionDetail) =>
-      set({ loadingSessionDetail }),
     setDeletingSession: (id, deleting) =>
       set((state) => {
         const next = { ...state.deletingSessionIds };
@@ -386,13 +363,13 @@ export function createWorkbenchStore(
 
     removeLocalSession: (id) =>
       set((state) => {
-        const nextDiffMap = { ...state.diffPanelOpenByThread };
-        delete nextDiffMap[id];
+        const nextTabMap = { ...state.rightPanelTabByThread };
+        delete nextTabMap[id];
         const nextPlanMap = { ...state.previewPlanDocByThread };
         delete nextPlanMap[id];
         return {
           sessions: state.sessions.filter((s) => s.id !== id),
-          diffPanelOpenByThread: nextDiffMap,
+          rightPanelTabByThread: nextTabMap,
           previewPlanDocByThread: nextPlanMap,
         };
       }),
@@ -421,18 +398,15 @@ export function createWorkbenchStore(
           reopeningPr: false,
           sessionInitStatus: "initializing",
           sessionInitMessage: message,
-          phaseBanner: message,
-          activeTurnMode: null,
           lastRequestType: "stream",
           lastResumeAction: null,
-          lastTurnMode: null,
           hadInterruptInTurn: false,
           changedFiles: [],
           diffText: "",
           pendingInterrupt: null,
-          diffPanelOpenByThread: {
-            ...state.diffPanelOpenByThread,
-            [session.id]: false,
+          rightPanelTabByThread: {
+            ...state.rightPanelTabByThread,
+            [session.id]: null,
           },
           localHint: null,
           inputText: "",
@@ -466,38 +440,23 @@ export function createWorkbenchStore(
         changedFiles.length > 0 ||
         Boolean(diffText.trim());
 
-      const banner = isPrMerged
-        ? `PR #${session.prNumber} 已合并，当前会话已完成并销毁沙箱（禁止继续修改）`
-        : isPrClosed
-          ? `PR #${session.prNumber} 已关闭且沙箱已销毁，请先 Reopen 该 PR 并重新分配沙箱`
-          : pendingInterrupt?.kind === "clarification"
-            ? "Agent 提出了需要确认的问题，请在下方选择选项或补充说明后继续"
-            : pendingInterrupt?.kind === "plan_review"
-              ? "implement.md 规划文档已就绪：请审阅后选择确认实施、修改规划或暂不实施"
-              : isPublishInterrupt
-                ? session.prNumber
-                  ? `云端改动已就绪：请在右侧审阅 Diff，可推送更新到 PR #${session.prNumber} 或继续修改`
-                  : "云端改动已就绪：请在右侧审阅 Diff，可创建 PR、继续修改或暂不推送"
-                : initStatus === "initializing" || initStatus === "cloning"
-                  ? `正在为 ${session.repoFullName} 初始化 E2B 云端沙箱...`
-                  : initStatus === "error"
-                    ? `${session.repoFullName} 沙箱初始化失败，请删除后重新创建会话`
-                    : prState === "open" && session.prNumber
-                      ? `PR #${session.prNumber} 处于开启状态，云端沙箱持续保留，可继续对话修改该 PR`
-                      : sandboxMeta
-                        ? `E2B 沙箱已就绪（${session.repoFullName} · ${sandboxMeta.workBranch}）`
-                        : `已切换至会话 ${session.repoFullName}`;
+      const initMessage =
+        initStatus === "initializing" || initStatus === "cloning"
+          ? `正在为 ${session.repoFullName} 初始化 E2B 云端沙箱...`
+          : initStatus === "error"
+            ? `${session.repoFullName} 沙箱初始化失败，请删除后重新创建会话`
+            : "";
 
       set((state) => {
-        const existingDiffOpen = state.diffPanelOpenByThread[session.id];
-        const nextDiffPanelOpen =
-          existingDiffOpen !== undefined ? existingDiffOpen : hasDiff;
-        const nextDiffMap =
-          existingDiffOpen === nextDiffPanelOpen
-            ? state.diffPanelOpenByThread
+        const existingTab = state.rightPanelTabByThread[session.id];
+        const nextTab =
+          existingTab !== undefined ? existingTab : hasDiff ? "diff" : null;
+        const nextTabMap =
+          existingTab === nextTab
+            ? state.rightPanelTabByThread
             : {
-                ...state.diffPanelOpenByThread,
-                [session.id]: nextDiffPanelOpen,
+                ...state.rightPanelTabByThread,
+                [session.id]: nextTab,
               };
 
         return {
@@ -513,15 +472,13 @@ export function createWorkbenchStore(
           closedPrDialogOpen: isPrClosed,
           reopeningPr: false,
           sessionInitStatus: initStatus,
-          sessionInitMessage: banner,
-          phaseBanner: banner,
-          activeTurnMode: null,
+          sessionInitMessage: initMessage,
           hadInterruptInTurn:
             Boolean(pendingInterrupt) && !isPrMerged && !isPrClosed,
           changedFiles,
           diffText,
           pendingInterrupt: isPrMerged || isPrClosed ? null : pendingInterrupt,
-          diffPanelOpenByThread: nextDiffMap,
+          rightPanelTabByThread: nextTabMap,
           localHint: null,
           prTitle: isPublishInterrupt
             ? session.prNumber
@@ -538,7 +495,6 @@ export function createWorkbenchStore(
       set({
         sessionInitStatus,
         sessionInitMessage,
-        phaseBanner: sessionInitMessage,
       }),
 
     clearActiveSession: () =>
@@ -556,11 +512,8 @@ export function createWorkbenchStore(
         reopeningPr: false,
         sessionInitStatus: "idle",
         sessionInitMessage: "",
-        phaseBanner: INITIAL_BANNER,
-        activeTurnMode: null,
         lastRequestType: "stream",
         lastResumeAction: null,
-        lastTurnMode: null,
         hadInterruptInTurn: false,
         changedFiles: [],
         diffText: "",
@@ -625,7 +578,6 @@ export function createWorkbenchStore(
           prTitle: `[CloudForge] ${content.slice(0, 60)}`,
           lastRequestType: "stream",
           lastResumeAction: null,
-          lastTurnMode: slashCommand === "plan" ? "plan" : "agent",
           hadInterruptInTurn: false,
         };
       }),
@@ -633,28 +585,6 @@ export function createWorkbenchStore(
     prepareResumeTurn: (action, targetThreadId) =>
       set((state) => {
         const activeId = targetThreadId ?? state.threadId;
-        const nextMode =
-          action === "revise_plan"
-            ? "plan"
-            : action === "approve_plan"
-              ? "agent"
-              : state.lastTurnMode ?? "agent";
-        const banner =
-          action === "answer_clarification"
-            ? "已提交你的选择，Agent 正在根据反馈继续执行..."
-            : action === "approve_plan"
-              ? "已批准 implement.md，Agent 正在按规划开始实施代码..."
-              : action === "revise_plan"
-                ? "已提交修改意见，Agent 正在更新 implement.md..."
-                : action === "cancel_plan"
-                  ? "正在保留规划文档并结束本轮..."
-                  : action === "approve_pr"
-                    ? state.activePrNumber
-                      ? `正在推送新提交并更新 PR #${state.activePrNumber}...`
-                      : "正在推送分支并创建 Pull Request..."
-                    : action === "revise"
-                      ? "已提交修改意见，Agent 正在继续调整代码..."
-                      : "正在保留云端沙箱并结束本轮审阅...";
         const nextUpdatedAt = activeId
           ? nextMonotonicTimestamp(
               state.sessions.filter((s) => s.id !== activeId)
@@ -682,10 +612,7 @@ export function createWorkbenchStore(
           reviseFeedback: action === "revise" ? "" : state.reviseFeedback,
           lastRequestType: "resume",
           lastResumeAction: action,
-          lastTurnMode: nextMode,
-          activeTurnMode: nextMode,
           hadInterruptInTurn: false,
-          phaseBanner: banner,
         };
       }),
 
@@ -697,23 +624,8 @@ export function createWorkbenchStore(
         return { threadId, activeModel: model, authMode };
       }),
 
-    applyTurnMode: (mode) => {
-      const model = get().activeModel;
-      const banner =
-        mode === "plan"
-          ? `Plan 模式：正在探索代码库并规划 implement.md（${model}）...`
-          : `Agent 正在自主分析与执行（${model}）...`;
-      set({
-        activeTurnMode: mode,
-        lastTurnMode: mode,
-        phaseBanner: banner,
-      });
-    },
-
     setSandboxMeta: (sandboxMeta) => set({ sandboxMeta }),
     setActiveRunId: (activeRunId) => set({ activeRunId }),
-    setPhaseBanner: (phaseBanner) => set({ phaseBanner }),
-    setActiveTurnMode: (activeTurnMode) => set({ activeTurnMode }),
 
     applyDiff: (changedFiles, diffText) =>
       set((state) => {
@@ -721,19 +633,19 @@ export function createWorkbenchStore(
         if (!state.threadId) {
           return { changedFiles, diffText };
         }
-        let nextPlanMap = state.previewPlanDocByThread;
-        if (hasDiff && state.previewPlanDocByThread[state.threadId]) {
-          nextPlanMap = { ...state.previewPlanDocByThread };
-          delete nextPlanMap[state.threadId];
-        }
+        const currentTab = state.rightPanelTabByThread[state.threadId] ?? null;
+        const nextTab = hasDiff
+          ? "diff"
+          : currentTab === "diff"
+            ? null
+            : currentTab;
         return {
           changedFiles,
           diffText,
-          diffPanelOpenByThread: {
-            ...state.diffPanelOpenByThread,
-            [state.threadId]: hasDiff,
+          rightPanelTabByThread: {
+            ...state.rightPanelTabByThread,
+            [state.threadId]: nextTab,
           },
-          previewPlanDocByThread: nextPlanMap,
         };
       }),
 
@@ -759,144 +671,76 @@ export function createWorkbenchStore(
             )
           : state.sessions;
 
-      if (payload.kind === "clarification") {
+      if (payload.kind === "clarification" || payload.kind === "plan_review") {
         set((state) => ({
           sessions: patchActiveSessionStatus(state),
           activeRunId: null,
           hadInterruptInTurn: true,
           pendingInterrupt: payload,
-          phaseBanner:
-            "Agent 提出了需要确认的问题，请选择 A/B/C 选项或补充说明后继续",
         }));
         return;
       }
 
-      if (payload.kind === "plan_review") {
-        set((state) => ({
-          sessions: patchActiveSessionStatus(state),
-          activeRunId: null,
-          hadInterruptInTurn: true,
-          pendingInterrupt: payload,
-          phaseBanner:
-            "implement.md 已生成：请审阅方案后点击「确认并开始实施」或提出修改意见",
-        }));
-        return;
-      }
-
-      set((state) => {
-        let nextPlanMap = state.previewPlanDocByThread;
-        if (state.threadId && state.previewPlanDocByThread[state.threadId]) {
-          nextPlanMap = { ...state.previewPlanDocByThread };
-          delete nextPlanMap[state.threadId];
-        }
-        return {
-          sessions: patchActiveSessionStatus(state),
-          activeRunId: null,
-          hadInterruptInTurn: true,
-          pendingInterrupt: payload,
-          changedFiles: payload.changedFiles ?? [],
-          diffText: payload.diff ?? "",
-          ...(state.threadId
-            ? {
-                diffPanelOpenByThread: {
-                  ...state.diffPanelOpenByThread,
-                  [state.threadId]: true,
-                },
-                previewPlanDocByThread: nextPlanMap,
-              }
-            : {}),
-          ...(payload.existingPrNumber
-            ? {
-                activePrNumber: payload.existingPrNumber,
-                activePrUrl: payload.existingPrUrl ?? state.activePrUrl,
-                activePrState: "open",
-                prTitle: `chore: update PR #${payload.existingPrNumber}`,
-              }
-            : {}),
-          phaseBanner: payload.existingPrNumber
-            ? `云端改动已就绪：请在右侧审阅 Diff，可推送更新到 PR #${payload.existingPrNumber} 或继续修改`
-            : "云端改动已就绪：请在右侧审阅 Diff，可创建 PR、继续修改或暂不推送",
-        };
-      });
+      set((state) => ({
+        sessions: patchActiveSessionStatus(state),
+        activeRunId: null,
+        hadInterruptInTurn: true,
+        pendingInterrupt: payload,
+        changedFiles: payload.changedFiles ?? [],
+        diffText: payload.diff ?? "",
+        ...(state.threadId
+          ? {
+              rightPanelTabByThread: {
+                ...state.rightPanelTabByThread,
+                [state.threadId]: "diff",
+              },
+            }
+          : {}),
+        ...(payload.existingPrNumber
+          ? {
+              activePrNumber: payload.existingPrNumber,
+              activePrUrl: payload.existingPrUrl ?? state.activePrUrl,
+              activePrState: "open",
+              prTitle: `chore: update PR #${payload.existingPrNumber}`,
+            }
+          : {}),
+      }));
     },
 
     finishTurn: ({ isAbort, isError }) => {
-      const {
-        hadInterruptInTurn,
-        lastRequestType,
-        lastResumeAction,
-        lastTurnMode,
-      } = get();
+      const { hadInterruptInTurn, lastRequestType, lastResumeAction } = get();
 
-      if (isAbort || isError) {
-        set({ activeTurnMode: null, activeRunId: null });
-        return;
-      }
-
-      if (hadInterruptInTurn) {
-        set({ activeTurnMode: null, activeRunId: null });
+      if (isAbort || isError || hadInterruptInTurn) {
+        set({ activeRunId: null });
         return;
       }
 
       if (lastRequestType === "resume" && lastResumeAction === "approve_pr") {
-        const prNum = get().activePrNumber;
         set((state) => ({
-          activeTurnMode: null,
           activeRunId: null,
           pendingInterrupt: null,
           changedFiles: [],
           diffText: "",
-          ...(state.threadId
+          ...(state.threadId &&
+          state.rightPanelTabByThread[state.threadId] === "diff"
             ? {
-                diffPanelOpenByThread: {
-                  ...state.diffPanelOpenByThread,
-                  [state.threadId]: false,
+                rightPanelTabByThread: {
+                  ...state.rightPanelTabByThread,
+                  [state.threadId]: null,
                 },
               }
             : {}),
-          phaseBanner: prNum
-            ? `PR #${prNum} 已同步到 GitHub，云端沙箱继续保留，可随时在当前会话继续修改该 PR`
-            : "PR 已同步到 GitHub，云端沙箱继续保留，可随时在当前会话继续修改该 PR",
         }));
         return;
       }
 
-      if (lastRequestType === "resume" && lastResumeAction === "finish") {
-        set({
-          activeTurnMode: null,
-          activeRunId: null,
-          pendingInterrupt: null,
-          phaseBanner:
-            "已保留当前改动与云端沙箱，可继续对话、完善代码或随时推送 PR",
-        });
-        return;
-      }
-
-      if (lastResumeAction === "cancel_plan" || lastTurnMode === "plan") {
-        set({
-          activeTurnMode: null,
-          activeRunId: null,
-          pendingInterrupt: null,
-          phaseBanner:
-            "implement.md 规划已保留在当前会话中，随时可继续讨论或要求按方案实施",
-        });
-        return;
-      }
-
       set({
-        activeTurnMode: null,
         activeRunId: null,
         pendingInterrupt: null,
-        phaseBanner: "已完成，可继续提问、输入 /plan 规划或直接要求改代码",
       });
     },
 
-    handleStopCleanup: () =>
-      set({
-        activeTurnMode: null,
-        activeRunId: null,
-        phaseBanner: "已停止云端后台任务（当前会话的 E2B 沙箱保持运行）",
-      }),
+    handleStopCleanup: () => set({ activeRunId: null }),
 
     // --- HITL form inputs ---
     setPrTitle: (prTitle) => set({ prTitle }),

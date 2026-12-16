@@ -25,7 +25,7 @@ const ACTIVE_RUN_STATUSES = new Set([
   "FROZEN",
 ]);
 
-export function isTriggerConfigured(): boolean {
+function isTriggerConfigured(): boolean {
   return Boolean(process.env.TRIGGER_SECRET_KEY?.trim());
 }
 

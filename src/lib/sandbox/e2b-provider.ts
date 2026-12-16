@@ -2,13 +2,18 @@ import { CommandExitError, Sandbox } from "e2b";
 import {
   type ChangedFileEntry,
   type CreateSandboxOptions,
+  DEFAULT_ATTACHMENTS_DIR,
   DEFAULT_REPO_DIR,
   type ExecOptions,
   type ExecResult,
   MAX_GIT_DIFF_CHARS,
   MAX_TOOL_OUTPUT_CHARS,
+  type SandboxAttachmentWriteItem,
   type SandboxProvider,
   type SandboxSession,
+  VIRTUAL_ATTACHMENTS_DIR,
+  isVirtualAttachmentPath,
+  resolveReadableSandboxPath,
   resolveRepoPath,
   resolveSandboxTimeoutMs,
   shellQuote,
@@ -34,21 +39,27 @@ export function getE2BApiKey(): string {
  * E2B 默认 base 模板仅 512MB 内存，运行 tsc / next build 等容易 OOM；
  * 可通过 `bun run e2b:build-template` 构建 4GB+ 内存模板并在 Vercel 与 Trigger.dev 同时配置 E2B_TEMPLATE。
  */
-export function getE2BTemplate(): string | undefined {
+function getE2BTemplate(): string | undefined {
   return process.env.E2B_TEMPLATE?.trim() || undefined;
 }
 
 class E2BSandboxSession implements SandboxSession {
   readonly id: string;
   readonly repoDir: string;
+  readonly attachmentsDir: string;
   private readonly sandbox: Sandbox;
   private killed = false;
   private lastKeepAliveAt = Date.now();
 
-  constructor(sandbox: Sandbox, repoDir = DEFAULT_REPO_DIR) {
+  constructor(
+    sandbox: Sandbox,
+    repoDir = DEFAULT_REPO_DIR,
+    attachmentsDir = DEFAULT_ATTACHMENTS_DIR
+  ) {
     this.sandbox = sandbox;
     this.id = sandbox.sandboxId;
     this.repoDir = repoDir;
+    this.attachmentsDir = attachmentsDir;
   }
 
   async exec(command: string, opts?: ExecOptions): Promise<ExecResult> {
@@ -83,36 +94,104 @@ class E2BSandboxSession implements SandboxSession {
   }
 
   async readFile(relativePath: string): Promise<string> {
-    const absPath = resolveRepoPath(this.repoDir, relativePath);
+    const { absPath } = resolveReadableSandboxPath(
+      this.repoDir,
+      relativePath,
+      this.attachmentsDir
+    );
     return this.sandbox.files.read(absPath);
   }
 
   async writeFile(relativePath: string, content: string): Promise<void> {
+    if (isVirtualAttachmentPath(relativePath)) {
+      throw new Error(
+        `禁止修改只读附件隔离目录 (${VIRTUAL_ATTACHMENTS_DIR})。如需将该文件纳入项目提交，请写入仓库相对路径。`
+      );
+    }
     const absPath = resolveRepoPath(this.repoDir, relativePath);
     await this.sandbox.files.write(absPath, content);
   }
 
   async listFiles(relativeDir = ".", maxDepth = 4): Promise<string[]> {
-    const targetDir = resolveRepoPath(this.repoDir, relativeDir);
+    const { absPath: targetDir, isAttachment } = resolveReadableSandboxPath(
+      this.repoDir,
+      relativeDir,
+      this.attachmentsDir
+    );
     const safeDepth = Math.max(1, Math.min(maxDepth, 6));
     const cmd = [
-      "find",
+      "if [ -d",
+      shellQuote(targetDir),
+      "]; then find",
       shellQuote(targetDir),
       `-maxdepth ${safeDepth}`,
       "\\( -name node_modules -o -name .git -o -name .next -o -name dist -o -name __pycache__ -o -name .venv \\) -prune -o",
-      "-type f -print",
+      "-type f -print; fi",
     ].join(" ");
 
     const result = await this.exec(cmd, { cwd: this.repoDir, timeoutMs: 15_000 });
-    const prefix = `${this.repoDir.replace(/\/$/, "")}/`;
+    const repoPrefix = `${this.repoDir.replace(/\/$/, "")}/`;
+    const attachPrefix = `${this.attachmentsDir.replace(/\/$/, "")}/`;
 
     return result.stdout
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter(Boolean)
-      .map((line) => (line.startsWith(prefix) ? line.slice(prefix.length) : line))
+      .map((line) => {
+        if (isAttachment && line.startsWith(attachPrefix)) {
+          return `${VIRTUAL_ATTACHMENTS_DIR}/${line.slice(attachPrefix.length)}`;
+        }
+        return line.startsWith(repoPrefix)
+          ? line.slice(repoPrefix.length)
+          : line;
+      })
       .sort()
       .slice(0, 300);
+  }
+
+  async listExistingAttachmentFiles(): Promise<Set<string>> {
+    const cmd = `if [ -d ${shellQuote(this.attachmentsDir)} ]; then ls -1 ${shellQuote(this.attachmentsDir)}; fi`;
+    const res = await this.exec(cmd, {
+      cwd: this.repoDir,
+      timeoutMs: 8_000,
+    });
+    if (res.exitCode !== 0 || !res.stdout.trim()) {
+      return new Set();
+    }
+    return new Set(
+      res.stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    );
+  }
+
+  async syncAttachments(items: SandboxAttachmentWriteItem[]): Promise<void> {
+    if (items.length === 0) return;
+
+    const entries: Array<{ path: string; data: Uint8Array | string }> = [];
+    for (const item of items) {
+      const { absPath } = resolveReadableSandboxPath(
+        this.repoDir,
+        `${VIRTUAL_ATTACHMENTS_DIR}/${item.sandboxRelPath}`,
+        this.attachmentsDir
+      );
+      entries.push({
+        path: absPath,
+        data: item.bytes,
+      });
+
+      if (item.extractedText && item.extractedText.trim()) {
+        entries.push({
+          path: `${absPath}.extracted.txt`,
+          data: item.extractedText,
+        });
+      }
+    }
+
+    if (entries.length > 0) {
+      await this.sandbox.files.write(entries);
+    }
   }
 
   async getChangedFiles(): Promise<ChangedFileEntry[]> {

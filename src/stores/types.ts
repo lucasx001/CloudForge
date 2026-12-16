@@ -5,7 +5,6 @@ import type { ChangedFileEntry } from "@/lib/sandbox/types";
 import type {
   AgentInterruptPayload,
   AgentResumePayload,
-  AgentTurnMode,
   SlashCommand,
 } from "@/lib/unified-agent/graph";
 
@@ -77,6 +76,8 @@ export type SessionInitStatus =
   | "ready"
   | "error";
 
+export type RightPanelTab = "diff" | "files" | "plan";
+
 export interface WorkbenchState {
   // 1. Auth & GitHub App
   authState: AuthMeResponse | null;
@@ -90,10 +91,9 @@ export interface WorkbenchState {
   // 2. Sessions & Shell UI
   sessions: SessionItem[];
   loadingSessions: boolean;
-  loadingSessionDetail: boolean;
   deletingSessionIds: Record<string, boolean>;
   newSessionDialogOpen: boolean;
-  diffPanelOpenByThread: Record<string, boolean>;
+  rightPanelTabByThread: Record<string, RightPanelTab | null>;
   sidebarOpen: boolean;
   desktopSidebarCollapsed: boolean;
   previewPlanDocByThread: Record<string, PlanDocCardData | null>;
@@ -118,11 +118,8 @@ export interface WorkbenchState {
   reopeningPr: boolean;
   sessionInitStatus: SessionInitStatus;
   sessionInitMessage: string;
-  phaseBanner: string;
-  activeTurnMode: AgentTurnMode | null;
   lastRequestType: "stream" | "resume";
   lastResumeAction: AgentResumePayload["action"] | null;
-  lastTurnMode: AgentTurnMode | null;
   hadInterruptInTurn: boolean;
 
   // 5. HITL Interrupts (Clarification / Plan Review / Diff & PR Review)
@@ -153,14 +150,12 @@ export interface WorkbenchActions {
     prNumber: number | null;
     prState: GitHubPullRequestState | null;
   }) => void;
-  setDiffPanelOpen: (open: boolean, threadId?: string) => void;
-  toggleDiffPanel: (threadId?: string) => void;
+  setRightPanelTab: (tab: RightPanelTab | null, threadId?: string) => void;
+  toggleRightPanelTab: (tab: RightPanelTab, threadId?: string) => void;
   setSidebarOpen: (open: boolean) => void;
   setDesktopSidebarCollapsed: (collapsed: boolean) => void;
-  toggleDesktopSidebar: () => void;
   openPlanDocPreview: (doc: PlanDocCardData, threadId?: string) => void;
   closePlanDocPreview: (threadId?: string) => void;
-  setLoadingSessionDetail: (loading: boolean) => void;
   setDeletingSession: (id: string, deleting: boolean) => void;
 
   // Session list & active session mutations
@@ -199,11 +194,8 @@ export interface WorkbenchActions {
     model: string;
     authMode: string;
   }) => void;
-  applyTurnMode: (mode: AgentTurnMode) => void;
   setSandboxMeta: (meta: SandboxMeta | null) => void;
   setActiveRunId: (runId: string | null) => void;
-  setPhaseBanner: (banner: string) => void;
-  setActiveTurnMode: (mode: AgentTurnMode | null) => void;
   applyDiff: (changedFiles: ChangedFileEntry[], diff: string) => void;
   applyInterrupt: (payload: AgentInterruptPayload) => void;
   finishTurn: (opts: { isAbort?: boolean; isError?: boolean }) => void;

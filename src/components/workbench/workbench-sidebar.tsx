@@ -129,12 +129,13 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
   const effectiveActiveThreadId =
     activeBindThreadId ?? routeThreadId ?? activeThreadId;
 
-  const activeSessionStatus = useMemo(
+  const activeSession = useMemo(
     () =>
-      sessions.find((item) => item.id === effectiveActiveThreadId)?.status ??
-      null,
+      sessions.find((item) => item.id === effectiveActiveThreadId) ?? null,
     [effectiveActiveThreadId, sessions]
   );
+  const activeSessionStatus = activeSession?.status ?? null;
+  const activeTaskPrompt = activeSession?.taskPrompt ?? null;
 
   // 仅当 running 明确归属于当前绑定的会话时才视为当前会话运行中，避免切换或新建会话过渡帧跨会话串状态
   const activeSessionRunning = Boolean(
@@ -156,6 +157,7 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
             activePrState,
             activePrNumber,
             activeSessionStatus,
+            activeTaskPrompt,
             hasSandbox,
           })
         : null,
@@ -165,6 +167,7 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
       activePrState,
       activeSessionRunning,
       activeSessionStatus,
+      activeTaskPrompt,
       effectiveActiveThreadId,
       hasError,
       hasSandbox,

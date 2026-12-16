@@ -5,10 +5,8 @@ import {
   type GitHubPullRequestState,
   parseGitHubRepoUrl,
 } from "@/lib/code-agent/github";
-import { inferPrStateFromTaskStatus } from "@/lib/code-agent/pr-lifecycle";
 import {
   getAgentTaskById,
-  listRecentAgentTasks,
   updateAgentTaskStatus,
   upsertAgentTask,
 } from "@/lib/db";
@@ -27,7 +25,7 @@ export const maxDuration = 300;
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-export interface SessionRecordDto {
+interface SessionRecordDto {
   id: string;
   repoFullName: string;
   baseBranch: string | null;
@@ -41,38 +39,6 @@ export interface SessionRecordDto {
   prState: GitHubPullRequestState | null;
   createdAt: number;
   updatedAt: number;
-}
-
-function serializeTask(
-  row: Awaited<ReturnType<typeof listRecentAgentTasks>>[number]
-): SessionRecordDto {
-  return {
-    id: row.id,
-    repoFullName: row.repo_full_name,
-    baseBranch: row.base_branch,
-    workBranch: row.work_branch,
-    sandboxId: row.sandbox_id,
-    taskPrompt: row.task_prompt,
-    status: row.status,
-    activeRunId: row.active_run_id ?? null,
-    prUrl: row.pr_url,
-    prNumber: row.pr_number,
-    prState: inferPrStateFromTaskStatus(row.status, row.pr_number),
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
-}
-
-export async function GET() {
-  const auth = await getAuthenticatedUser();
-  if (!auth) {
-    return NextResponse.json({ sessions: [] });
-  }
-
-  const tasks = await listRecentAgentTasks(auth.user.id, 30);
-  return NextResponse.json({
-    sessions: tasks.map(serializeTask),
-  });
 }
 
 interface CreateSessionBody {

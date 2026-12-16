@@ -23,11 +23,6 @@ export interface ActiveTriggerRunHandle {
 
 export interface TriggerChatTransportOptions {
   onRunStarted?: (info: { threadId: string; runId: string }) => void;
-  onRunStatusChange?: (info: {
-    threadId: string;
-    runId: string;
-    status: string;
-  }) => void;
   onRunClosed?: (info: { threadId: string; runId: string }) => void;
   onPrBlocked?: (info: {
     threadId: string;
@@ -437,12 +432,6 @@ export class TriggerChatTransport
 
             for await (const run of subscription) {
               if (closed || innerAbort.signal.aborted) break;
-              const status = String(run.status ?? "");
-              this.options.onRunStatusChange?.({
-                threadId,
-                runId: handle.runId,
-                status,
-              });
 
               const isTerminal =
                 run.isCompleted ||

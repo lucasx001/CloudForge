@@ -90,12 +90,66 @@ export const agentTasks = pgTable(
   ]
 );
 
+export const r2BucketQuotas = pgTable("r2_bucket_quotas", {
+  bucket_name: text("bucket_name").primaryKey(),
+  tracked_used_bytes: bigint("tracked_used_bytes", { mode: "number" })
+    .notNull()
+    .default(0),
+  external_used_bytes: bigint("external_used_bytes", { mode: "number" })
+    .notNull()
+    .default(0),
+  reserved_bytes: bigint("reserved_bytes", { mode: "number" })
+    .notNull()
+    .default(0),
+  object_count: integer("object_count").notNull().default(0),
+  last_reconciled_at: bigint("last_reconciled_at", { mode: "number" })
+    .notNull()
+    .default(0),
+  updated_at: bigint("updated_at", { mode: "number" }).notNull(),
+});
+
+export const agentAttachments = pgTable(
+  "agent_attachments",
+  {
+    id: text("id").primaryKey(),
+    thread_id: text("thread_id")
+      .notNull()
+      .references(() => agentTasks.id, { onDelete: "cascade" }),
+    user_id: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    r2_bucket: text("r2_bucket").notNull(),
+    r2_key: text("r2_key").notNull().unique(),
+    filename: text("filename").notNull(),
+    mime_type: text("mime_type").notNull(),
+    byte_size: integer("byte_size").notNull(),
+    category: text("category").notNull(),
+    status: text("status").notNull().default("uploading"),
+    sandbox_rel_path: text("sandbox_rel_path").notNull(),
+    extracted_text: text("extracted_text"),
+    meta_label: text("meta_label"),
+    warning_text: text("warning_text"),
+    created_at: bigint("created_at", { mode: "number" }).notNull(),
+    updated_at: bigint("updated_at", { mode: "number" }).notNull(),
+  },
+  (table) => [
+    index("idx_agent_attachments_thread_id").on(table.thread_id),
+    index("idx_agent_attachments_user_id").on(table.user_id),
+    index("idx_agent_attachments_status_created").on(
+      table.status,
+      table.created_at
+    ),
+  ]
+);
+
 export const schema = {
   users,
   sessions,
   oauthStates,
   githubInstallations,
   agentTasks,
+  r2BucketQuotas,
+  agentAttachments,
 };
 
 export type UserRow = typeof users.$inferSelect;
@@ -103,3 +157,6 @@ export type NewUserRow = typeof users.$inferInsert;
 export type SessionRow = typeof sessions.$inferSelect;
 export type InstallationRow = typeof githubInstallations.$inferSelect;
 export type AgentTaskRow = typeof agentTasks.$inferSelect;
+export type R2BucketQuotaRow = typeof r2BucketQuotas.$inferSelect;
+export type AgentAttachmentRow = typeof agentAttachments.$inferSelect;
+export type NewAgentAttachmentRow = typeof agentAttachments.$inferInsert;

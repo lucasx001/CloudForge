@@ -120,7 +120,7 @@ function base64UrlEncode(input: Buffer | string): string {
 /**
  * 使用 Node 原生 crypto 签发 GitHub App RS256 JWT（有效期 9 分钟）。
  */
-export function signGitHubAppJwt(config?: GitHubAppConfig): string {
+function signGitHubAppJwt(config?: GitHubAppConfig): string {
   const resolved = config ?? getGitHubAppConfig();
   if (!resolved) {
     throw new Error(
@@ -352,7 +352,7 @@ export async function listUserAuthorizedRepositories(
 /**
  * 使用 GitHub App JWT 签发单仓库作用域、1 小时过期的短生命周期 Installation Access Token (`ghs_...`)。
  */
-export async function mintInstallationAccessToken(params: {
+async function mintInstallationAccessToken(params: {
   installationId: number;
   repoName?: string;
   config?: GitHubAppConfig;

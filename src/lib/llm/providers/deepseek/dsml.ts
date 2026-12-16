@@ -119,7 +119,7 @@ function extractInvokesFromSegment(segment: string): ParsedDsmlToolCall[] {
   return calls;
 }
 
-export function containsDsmlMarkup(text: string): boolean {
+function containsDsmlMarkup(text: string): boolean {
   return Boolean(text) && DSML_DETECT_REGEX.test(text);
 }
 

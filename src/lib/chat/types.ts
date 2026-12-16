@@ -1,4 +1,5 @@
 import type { UIMessage, UIMessageChunk } from "ai";
+import type { SerializedMessageAttachment } from "@/lib/attachments/types";
 import type { ChangedFileEntry } from "@/lib/sandbox/types";
 import type {
   AgentInterruptPayload,
@@ -53,6 +54,7 @@ export interface CloudForgeMessageMetadata {
   usage?: UsageInfo;
   isResumeAction?: boolean;
   resumeAction?: AgentResumePayload["action"];
+  attachments?: SerializedMessageAttachment[];
 }
 
 export type CloudForgeDataParts = {

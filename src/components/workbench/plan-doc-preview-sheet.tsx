@@ -8,7 +8,6 @@ import {
   Download,
   Eye,
   FileText,
-  PanelRightClose,
   Play,
   RotateCcw,
 } from "lucide-react";
@@ -56,10 +55,6 @@ export const PlanDocPreviewSheet = React.memo(function PlanDocPreviewSheet({
   const copyKey = `plan-doc-sheet-${threadId}`;
   const copied = copiedKey === copyKey;
   const canReviewInSheet = pendingInterrupt?.kind === "plan_review";
-
-  const handleClose = useCallback(() => {
-    storeApi.getState().closePlanDocPreview(threadId);
-  }, [storeApi, threadId]);
 
   useEffect(() => {
     if (!previewPlanDoc) return;
@@ -131,32 +126,19 @@ export const PlanDocPreviewSheet = React.memo(function PlanDocPreviewSheet({
   if (!previewPlanDoc) return null;
 
   return (
-    <section
+    <div
       aria-label={`规划文档预览 ${previewPlanDoc.filename}`}
-      className="flex min-h-0 w-full flex-1 flex-col bg-sidebar/50 dark:bg-sidebar/25 lg:w-[var(--diff-panel-width,560px)] lg:flex-none lg:shrink-0"
+      className="flex min-h-0 flex-1 flex-col"
     >
-      <div className="flex shrink-0 items-center justify-between gap-2 px-4 py-3">
-        <div className="flex min-w-0 items-center gap-2 text-sm font-medium text-foreground">
-          <FileText className="size-4 shrink-0 text-muted-foreground" />
-          <span className="truncate">{previewPlanDoc.title || "规划文档"}</span>
-          <Badge
-            variant="outline"
-            className="shrink-0 rounded-md border-border bg-secondary/50 px-2 py-0.5 font-mono text-xs font-normal text-foreground"
-          >
-            {previewPlanDoc.filename}
-          </Badge>
-        </div>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-xs"
-          onClick={handleClose}
-          title="收起规划文档面板"
-          className="text-muted-foreground hover:text-foreground"
-          aria-label="收起规划文档面板"
+      <div className="flex shrink-0 items-center gap-2 border-b border-border/60 px-4 py-2 text-sm font-medium text-foreground">
+        <FileText className="size-4 shrink-0 text-muted-foreground" />
+        <span className="truncate">{previewPlanDoc.title || "规划文档"}</span>
+        <Badge
+          variant="outline"
+          className="shrink-0 rounded-md border-border bg-secondary/50 px-2 py-0.5 font-mono text-xs font-normal text-foreground"
         >
-          <PanelRightClose className="size-3.5" />
-        </Button>
+          {previewPlanDoc.filename}
+        </Badge>
       </div>
 
       <div className="flex flex-1 flex-col gap-3 overflow-y-auto p-4">
@@ -304,6 +286,6 @@ export const PlanDocPreviewSheet = React.memo(function PlanDocPreviewSheet({
           </div>
         </div>
       ) : null}
-    </section>
+    </div>
   );
 });

@@ -1,16 +1,17 @@
 "use client";
 
-import dynamic from "next/dynamic";
-import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Columns2,
   Copy,
   FileDiff as FileDiffIcon,
   Rows3,
   WrapText,
 } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
+import dynamic from "next/dynamic";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import type {
   DiffOverflowMode,
@@ -60,6 +61,16 @@ export const DiffViewer = React.memo(function DiffViewer({
   const [diffStyle, setDiffStyle] = useState<DiffViewStyle>(defaultDiffStyle);
   const [overflow, setOverflow] = useState<DiffOverflowMode>(defaultOverflow);
   const [copied, setCopied] = useState(false);
+  const [expandCommand, setExpandCommand] = useState<{
+    action: "expand" | "collapse";
+    seq: number;
+  } | null>(null);
+  const [stats, setStats] = useState({
+    fileCount: changedFiles.length,
+    additions: 0,
+    deletions: 0,
+    expandedCount: 0,
+  });
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -87,118 +98,174 @@ export const DiffViewer = React.memo(function DiffViewer({
     }
   }, [diff]);
 
+  const handleStatsChange = useCallback(
+    (next: {
+      fileCount: number;
+      additions: number;
+      deletions: number;
+      expandedCount: number;
+    }) => {
+      setStats((prev) =>
+        prev.fileCount === next.fileCount &&
+        prev.additions === next.additions &&
+        prev.deletions === next.deletions &&
+        prev.expandedCount === next.expandedCount
+          ? prev
+          : next
+      );
+    },
+    []
+  );
+
+  const hasAllExpanded =
+    stats.fileCount > 0 && stats.expandedCount === stats.fileCount;
+
+  const handleToggleExpandAll = useCallback(() => {
+    setExpandCommand((prev) => ({
+      action: hasAllExpanded ? "collapse" : "expand",
+      seq: (prev?.seq ?? 0) + 1,
+    }));
+  }, [hasAllExpanded]);
+
   const hasDiffContent = Boolean(diff.trim());
 
   if (changedFiles.length === 0 && !hasDiffContent) {
     return EMPTY_DIFF_STATE;
   }
 
+  const displayFileCount = Math.max(stats.fileCount, changedFiles.length);
+
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex flex-col gap-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="text-sm font-medium text-foreground">
-          {changedFiles.length > 0
-            ? `变更文件（${changedFiles.length}）`
-            : "代码变更 Diff"}
+        <div className="flex items-center gap-2 text-xs">
+          <span className="font-medium text-foreground">
+            变更文件 ({displayFileCount})
+          </span>
+          {stats.additions > 0 || stats.deletions > 0 ? (
+            <span className="flex items-center gap-1.5 font-mono tabular-nums">
+              <span className="font-medium text-emerald-600 dark:text-emerald-400">
+                +{stats.additions}
+              </span>
+              <span className="font-medium text-rose-600 dark:text-rose-400">
+                -{stats.deletions}
+              </span>
+            </span>
+          ) : null}
         </div>
 
-        {hasDiffContent ? (
-          <div className="flex flex-wrap items-center gap-1.5">
-            <div
-              role="group"
-              aria-label="Diff 布局模式"
-              className="inline-flex overflow-hidden rounded-md border border-border bg-secondary/50 p-0.5"
-            >
-              <button
-                type="button"
-                onClick={() => setDiffStyle("unified")}
-                className={cn(
-                  "inline-flex h-6 cursor-pointer items-center gap-1 rounded px-2.5 text-xs font-medium transition-colors",
-                  diffStyle === "unified"
-                    ? "bg-primary text-primary-foreground"
-                    : "text-muted-foreground hover:text-foreground"
-                )}
-              >
-                <Rows3 className="size-3.5" />
-                Unified
-              </button>
-              <button
-                type="button"
-                onClick={() => setDiffStyle("split")}
-                className={cn(
-                  "inline-flex h-6 cursor-pointer items-center gap-1 rounded px-2.5 text-xs font-medium transition-colors",
-                  diffStyle === "split"
-                    ? "bg-primary text-primary-foreground"
-                    : "text-muted-foreground hover:text-foreground"
-                )}
-              >
-                <Columns2 className="size-3.5" />
-                Split
-              </button>
-            </div>
-
+        <div className="flex flex-wrap items-center gap-1.5">
+          {displayFileCount > 0 ? (
             <Button
               type="button"
               variant="outline"
               size="xs"
-              onClick={() =>
-                setOverflow((prev) => (prev === "scroll" ? "wrap" : "scroll"))
-              }
-              className={cn(
-                "h-7 border-border bg-transparent px-2.5 text-xs shadow-none hover:bg-accent hover:text-foreground",
-                overflow === "wrap"
-                  ? "border-foreground/50 text-foreground"
-                  : "text-muted-foreground"
-              )}
-              title="切换自动换行"
+              onClick={handleToggleExpandAll}
+              className="h-7 border-border bg-transparent px-2 text-xs text-muted-foreground shadow-none hover:bg-accent hover:text-foreground"
+              title={hasAllExpanded ? "折叠全部文件" : "展开全部文件"}
             >
-              <WrapText className="size-3.5" />
-              换行
-            </Button>
-
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              onClick={() => void handleCopyPatch()}
-              className="h-7 border-border bg-transparent px-2.5 text-xs text-muted-foreground shadow-none hover:bg-accent hover:text-foreground"
-            >
-              {copied ? (
+              {hasAllExpanded ? (
                 <>
-                  <Check className="size-3.5 text-foreground" />
-                  已复制
+                  <ChevronsDownUp className="size-3.5" />
+                  全部折叠
                 </>
               ) : (
                 <>
-                  <Copy className="size-3.5" />
-                  复制 Diff
+                  <ChevronsUpDown className="size-3.5" />
+                  全部展开
                 </>
               )}
             </Button>
-          </div>
-        ) : null}
+          ) : null}
+
+          {hasDiffContent ? (
+            <>
+              <div
+                role="group"
+                aria-label="Diff 布局模式"
+                className="inline-flex overflow-hidden rounded-md border border-border bg-secondary/50 p-0.5"
+              >
+                <button
+                  type="button"
+                  onClick={() => setDiffStyle("unified")}
+                  className={cn(
+                    "inline-flex h-6 cursor-pointer items-center gap-1 rounded px-2 text-xs font-medium transition-colors",
+                    diffStyle === "unified"
+                      ? "bg-primary text-primary-foreground"
+                      : "text-muted-foreground hover:text-foreground"
+                  )}
+                >
+                  <Rows3 className="size-3.5" />
+                  Unified
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDiffStyle("split")}
+                  className={cn(
+                    "inline-flex h-6 cursor-pointer items-center gap-1 rounded px-2 text-xs font-medium transition-colors",
+                    diffStyle === "split"
+                      ? "bg-primary text-primary-foreground"
+                      : "text-muted-foreground hover:text-foreground"
+                  )}
+                >
+                  <Columns2 className="size-3.5" />
+                  Split
+                </button>
+              </div>
+
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() =>
+                  setOverflow((prev) =>
+                    prev === "scroll" ? "wrap" : "scroll"
+                  )
+                }
+                className={cn(
+                  "h-7 border-border bg-transparent px-2 text-xs shadow-none hover:bg-accent hover:text-foreground",
+                  overflow === "wrap"
+                    ? "border-foreground/50 text-foreground"
+                    : "text-muted-foreground"
+                )}
+                title="切换自动换行"
+              >
+                <WrapText className="size-3.5" />
+                换行
+              </Button>
+
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() => void handleCopyPatch()}
+                className="h-7 border-border bg-transparent px-2 text-xs text-muted-foreground shadow-none hover:bg-accent hover:text-foreground"
+              >
+                {copied ? (
+                  <>
+                    <Check className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                    已复制
+                  </>
+                ) : (
+                  <>
+                    <Copy className="size-3.5" />
+                    复制 Diff
+                  </>
+                )}
+              </Button>
+            </>
+          ) : null}
+        </div>
       </div>
 
-      {changedFiles.length > 0 ? (
-        <div className="flex flex-wrap gap-1.5">
-          {changedFiles.map((file) => (
-            <Badge
-              key={`${file.status}-${file.path}`}
-              variant="outline"
-              className="gap-1.5 rounded-md border-border bg-secondary/50 px-2.5 py-0.5 font-mono text-xs font-normal text-foreground"
-            >
-              <span className="font-semibold text-muted-foreground">
-                {file.status}
-              </span>
-              <span>{file.path}</span>
-            </Badge>
-          ))}
-        </div>
-      ) : null}
-
-      {hasDiffContent ? (
-        <PierreDiffList diff={diff} diffStyle={diffStyle} overflow={overflow} />
-      ) : null}
+      <PierreDiffList
+        diff={diff}
+        changedFiles={changedFiles}
+        diffStyle={diffStyle}
+        overflow={overflow}
+        expandCommand={expandCommand}
+        onStatsChange={handleStatsChange}
+      />
     </div>
   );
 });

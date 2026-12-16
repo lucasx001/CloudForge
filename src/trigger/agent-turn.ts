@@ -24,6 +24,7 @@ export type AgentTurnTaskPayload =
       slashCommand: "none" | "plan";
       repoUrl: string;
       baseBranch?: string;
+      attachmentIds?: string[];
     }
   | {
       kind: "resume";
@@ -133,6 +134,9 @@ export const cloudforgeAgentTurnTask = task({
             slashCommand: payload.slashCommand,
             repoUrl: payload.repoUrl,
             ...(payload.baseBranch ? { baseBranch: payload.baseBranch } : {}),
+            ...(payload.attachmentIds && payload.attachmentIds.length > 0
+              ? { turnAttachmentIds: payload.attachmentIds }
+              : {}),
           }
         : new Command({ resume: payload.resumePayload });
 

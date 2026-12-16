@@ -4,6 +4,7 @@ import {
   HumanMessage,
   ToolMessage,
 } from "@langchain/core/messages";
+import type { SerializedMessageAttachment } from "@/lib/attachments/types";
 import {
   type CloudForgeUIMessage,
   DEFAULT_MODEL_LABEL,
@@ -68,9 +69,19 @@ export function hydrateCheckpointMessages(
 
     if (HumanMessage.isInstance(msg)) {
       const text = extractMessageText(msg.content).trim();
+      const rawAttachments = msg.additional_kwargs?.cloudforge_attachments;
+      const attachments: SerializedMessageAttachment[] = Array.isArray(
+        rawAttachments
+      )
+        ? (rawAttachments.filter(
+            (item): item is SerializedMessageAttachment =>
+              Boolean(item && typeof item === "object" && "id" in item && "filename" in item)
+          ) as SerializedMessageAttachment[])
+        : [];
+
       // 跳过由 ensure_workspace / prepare_turn / finalize_plan 自动注入的内部提示消息
       if (
-        !text ||
+        (!text && attachments.length === 0) ||
         msg.additional_kwargs?.cloudforge_internal === true ||
         text.startsWith("[云端沙箱已就绪]") ||
         text.startsWith("[系统提示]")
@@ -100,14 +111,16 @@ export function hydrateCheckpointMessages(
       }
 
       const isPlanCmd = text.startsWith("/plan ");
+      const displayText = isPlanCmd ? text.slice(6).trim() : text;
       result.push({
         id: msg.id || `user-${threadId}-${i}`,
         role: "user",
         metadata: {
           threadId,
           ...(isPlanCmd ? { slashCommand: "plan" as const } : {}),
+          ...(attachments.length > 0 ? { attachments } : {}),
         },
-        parts: [{ type: "text", text: isPlanCmd ? text.slice(6).trim() : text }],
+        parts: displayText ? [{ type: "text", text: displayText }] : [],
       });
       continue;
     }

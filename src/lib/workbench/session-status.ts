@@ -13,6 +13,7 @@ export type SessionVisualStatusKey =
   | "pr_closed"
   | "pr_open"
   | "failed"
+  | "completed"
   | "ready"
   | "stopped";
 
@@ -25,6 +26,7 @@ export type SessionStatusIconName =
   | "git-pr-closed"
   | "git-pr"
   | "alert-circle"
+  | "check-circle"
   | "check-dot"
   | "pause-circle";
 
@@ -237,11 +239,24 @@ function buildStatusMeta(
           "border-red-500/30 bg-red-500/[0.10] text-red-950 dark:text-red-100",
       };
 
+    case "completed":
+      return {
+        key,
+        label: "已完成",
+        shortLabel: "已完成",
+        icon: "check-circle",
+        pillClassName:
+          "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+        iconClassName: "text-emerald-600 dark:text-emerald-400",
+        accentBarClassName: null,
+        bannerClassName: "border-border bg-secondary/25 text-muted-foreground",
+      };
+
     case "ready":
       return {
         key,
-        label: "E2B 就绪",
-        shortLabel: "E2B 就绪",
+        label: "待开始",
+        shortLabel: "待开始",
         icon: "check-dot",
         pillClassName:
           "border-emerald-500/20 bg-emerald-500/[0.07] text-emerald-700 dark:text-emerald-300",
@@ -266,13 +281,18 @@ function buildStatusMeta(
   }
 }
 
+function hasSessionConversation(taskPrompt?: string | null): boolean {
+  const trimmed = taskPrompt?.trim() ?? "";
+  return Boolean(trimmed) && trimmed !== "新会话";
+}
+
 /**
  * 根据会话列表条目推导统一视觉状态（左侧 Sidebar 使用）。
  */
 export function resolveSessionListStatusMeta(
   session: Pick<
     SessionItem,
-    "status" | "activeRunId" | "sandboxId" | "prNumber" | "prState"
+    "status" | "activeRunId" | "sandboxId" | "prNumber" | "prState" | "taskPrompt"
   >
 ): SessionStatusVisualMeta {
   if (session.status === "initializing") {
@@ -305,8 +325,15 @@ export function resolveSessionListStatusMeta(
   if ((session.status === "pr_open" || session.prState === "open") && session.prNumber) {
     return buildStatusMeta("pr_open", session.prNumber);
   }
-  if (session.sandboxId) {
-    return buildStatusMeta("ready", session.prNumber);
+  if (
+    session.sandboxId ||
+    session.status === "ready" ||
+    session.status === "completed"
+  ) {
+    return buildStatusMeta(
+      hasSessionConversation(session.taskPrompt) ? "completed" : "ready",
+      session.prNumber
+    );
   }
   return buildStatusMeta("stopped", session.prNumber);
 }
@@ -322,6 +349,7 @@ export function resolveActiveSessionStatusMeta(params: {
   activePrState: GitHubPullRequestState | null;
   activePrNumber: number | null;
   activeSessionStatus?: string | null;
+  activeTaskPrompt?: string | null;
   hasSandbox: boolean;
 }): SessionStatusVisualMeta {
   const {
@@ -332,6 +360,7 @@ export function resolveActiveSessionStatusMeta(params: {
     activePrState,
     activePrNumber,
     activeSessionStatus,
+    activeTaskPrompt,
     hasSandbox,
   } = params;
 
@@ -372,8 +401,15 @@ export function resolveActiveSessionStatusMeta(params: {
   ) {
     return buildStatusMeta("pr_open", activePrNumber);
   }
-  if (hasSandbox) {
-    return buildStatusMeta("ready", activePrNumber);
+  if (
+    hasSandbox ||
+    activeSessionStatus === "ready" ||
+    activeSessionStatus === "completed"
+  ) {
+    return buildStatusMeta(
+      hasSessionConversation(activeTaskPrompt) ? "completed" : "ready",
+      activePrNumber
+    );
   }
   return buildStatusMeta("stopped", activePrNumber);
 }

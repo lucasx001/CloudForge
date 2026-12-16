@@ -32,7 +32,7 @@ import type {
   StepTokenUsage,
 } from "@/lib/llm/types";
 
-export const DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
+const DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
 
 // 工具调用与代码生成场景使用较低温度，减少 DeepSeek 在 DSML 特殊分隔符上的采样漂移
 const DEFAULT_DEEPSEEK_TEMPERATURE = 0.2;
@@ -237,7 +237,7 @@ function extractDeepSeekReasoningText(chunk: AIMessageChunk): string {
   return typeof reasoning === "string" ? reasoning : "";
 }
 
-export class DeepSeekLlmProvider implements LlmProvider {
+class DeepSeekLlmProvider implements LlmProvider {
   readonly id = "deepseek" as const;
 
   assertConfigured(): void {

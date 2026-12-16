@@ -2,6 +2,7 @@
 
 import { revalidatePath, updateTag } from "next/cache";
 import { z } from "zod";
+import { deleteThreadAttachmentsFromR2 } from "@/lib/attachments/quota";
 import { getAuthenticatedUser } from "@/lib/auth/session";
 import {
   cloneRepoInSandbox,
@@ -24,24 +25,13 @@ import {
   getSandboxProvider,
 } from "@/lib/sandbox/registry";
 import { redactSecrets } from "@/lib/sandbox/types";
-import {
-  type SessionDetailSnapshot,
-  conversationCacheTag,
-} from "@/lib/server/session-cache";
-import {
-  loadSessionDetailSnapshot,
-  serializeAgentTaskRow,
-} from "@/lib/server/workbench-data";
+import { conversationCacheTag } from "@/lib/server/session-cache";
+import { serializeAgentTaskRow } from "@/lib/server/workbench-data";
 import { cancelTriggerRunSafe } from "@/lib/trigger/server";
 import { getUnifiedAgentGraph } from "@/lib/unified-agent/graph";
 import type { SandboxMeta, SessionItem } from "@/stores/types";
 
 const threadIdSchema = z.string().trim().min(1, "缺少会话 ID");
-
-const getSessionDetailInputSchema = z.object({
-  threadId: threadIdSchema,
-  bypassCache: z.boolean().optional(),
-});
 
 export async function listSessionsAction(): Promise<SessionItem[]> {
   const auth = await getAuthenticatedUser();
@@ -49,42 +39,6 @@ export async function listSessionsAction(): Promise<SessionItem[]> {
 
   const tasks = await listRecentAgentTasks(auth.user.id, 30);
   return tasks.map(serializeAgentTaskRow);
-}
-
-export type GetSessionDetailActionResult =
-  | { ok: true; data: SessionDetailSnapshot }
-  | {
-      ok: false;
-      code: "UNAUTHORIZED" | "BAD_REQUEST" | "NOT_FOUND" | "FORBIDDEN";
-      error: string;
-    };
-
-export async function getSessionDetailAction(input: {
-  threadId: string;
-  bypassCache?: boolean;
-}): Promise<GetSessionDetailActionResult> {
-  const parsed = getSessionDetailInputSchema.safeParse(input);
-  if (!parsed.success) {
-    return { ok: false, code: "BAD_REQUEST", error: "缺少会话 ID" };
-  }
-
-  const auth = await getAuthenticatedUser();
-  if (!auth) {
-    return { ok: false, code: "UNAUTHORIZED", error: "请先使用 GitHub 登录" };
-  }
-
-  const result = await loadSessionDetailSnapshot(parsed.data.threadId, auth, {
-    bypassCache: parsed.data.bypassCache,
-  });
-
-  if (result.kind === "not_found") {
-    return { ok: false, code: "NOT_FOUND", error: "会话不存在" };
-  }
-  if (result.kind === "forbidden") {
-    return { ok: false, code: "FORBIDDEN", error: "无权访问该会话" };
-  }
-
-  return { ok: true, data: result.data };
 }
 
 export type DeleteSessionActionResult =
@@ -133,6 +87,9 @@ export async function deleteSessionAction(
 
   updateTag(conversationCacheTag(threadId));
   await destroySandboxSession(threadId, sandboxId);
+  await deleteThreadAttachmentsFromR2(threadId).catch((err) => {
+    console.error("[deleteSessionAction] Failed to clean R2 attachments:", err);
+  });
   await deleteAgentTaskById(threadId);
 
   try {

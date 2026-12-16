@@ -103,7 +103,6 @@ export const ConversationTimeline = React.memo(function ConversationTimeline({
     sandboxMeta,
     sessionInitStatus,
     sessionInitMessage,
-    loadingSessionDetail,
     pendingInterrupt,
   } = useWorkbenchStore(
     useShallow((s) => ({
@@ -119,7 +118,6 @@ export const ConversationTimeline = React.memo(function ConversationTimeline({
       sandboxMeta: s.sandboxMeta,
       sessionInitStatus: s.sessionInitStatus,
       sessionInitMessage: s.sessionInitMessage,
-      loadingSessionDetail: s.loadingSessionDetail,
       pendingInterrupt: s.pendingInterrupt,
     }))
   );
@@ -200,7 +198,6 @@ export const ConversationTimeline = React.memo(function ConversationTimeline({
             sandboxMeta={effectiveSandboxMeta}
             sessionInitStatus={effectiveInitStatus}
             sessionInitMessage={sessionInitMessage}
-            loadingSessionDetail={loadingSessionDetail}
             examples={QUICK_EXAMPLES}
             disabled={running}
             onOpenNewSession={handleOpenNewSession}

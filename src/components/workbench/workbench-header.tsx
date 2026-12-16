@@ -13,8 +13,6 @@ import {
   Menu,
   Moon,
   PanelLeftOpen,
-  PanelRightClose,
-  PanelRightOpen,
   Server,
   Sun,
 } from "lucide-react";
@@ -66,9 +64,6 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
     sessionInitStatus,
     pendingInterrupt,
     sessions,
-    storeChangedFileCount,
-    storeHasPendingInterrupt,
-    diffPanelOpenByThread,
     desktopSidebarCollapsed,
   } = useWorkbenchStore(
     useShallow((s) => ({
@@ -82,9 +77,6 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
       sessionInitStatus: s.sessionInitStatus,
       pendingInterrupt: s.pendingInterrupt,
       sessions: s.sessions,
-      storeChangedFileCount: s.changedFiles.length,
-      storeHasPendingInterrupt: s.pendingInterrupt?.kind === "publish_pr",
-      diffPanelOpenByThread: s.diffPanelOpenByThread,
       desktopSidebarCollapsed: s.desktopSidebarCollapsed,
     }))
   );
@@ -94,11 +86,6 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
   const isStoreSynced = Boolean(
     effectiveThreadId && storeThreadId === effectiveThreadId
   );
-  const diffPanelOpen = Boolean(
-    effectiveThreadId && diffPanelOpenByThread[effectiveThreadId]
-  );
-  const changedFileCount = isStoreSynced ? storeChangedFileCount : 0;
-  const hasPendingInterrupt = isStoreSynced && storeHasPendingInterrupt;
   const routeFallbackSession = useMemo(
     () =>
       effectiveThreadId && storeThreadId !== effectiveThreadId
@@ -139,11 +126,12 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
     storeThreadId === effectiveThreadId
       ? storePrState
       : (routeFallbackSession?.prState ?? null);
-  const activeSessionStatus = useMemo(
-    () =>
-      sessions.find((item) => item.id === effectiveThreadId)?.status ?? null,
+  const activeSession = useMemo(
+    () => sessions.find((item) => item.id === effectiveThreadId) ?? null,
     [effectiveThreadId, sessions]
   );
+  const activeSessionStatus = activeSession?.status ?? null;
+  const activeTaskPrompt = activeSession?.taskPrompt ?? null;
 
   const activeStatusMeta = useMemo(
     () =>
@@ -163,6 +151,7 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
         activePrState,
         activePrNumber,
         activeSessionStatus,
+        activeTaskPrompt,
         hasSandbox: Boolean(sandboxMeta),
       }),
     [
@@ -170,6 +159,7 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
       activePrNumber,
       activePrState,
       activeSessionStatus,
+      activeTaskPrompt,
       effectiveThreadId,
       hasError,
       isStoreSynced,
@@ -200,11 +190,6 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
       // ignore storage errors
     }
   }, [storeApi]);
-
-  const handleToggleDiffPanel = useCallback(() => {
-    if (!effectiveThreadId) return;
-    storeApi.getState().toggleDiffPanel(effectiveThreadId);
-  }, [effectiveThreadId, storeApi]);
 
   const handleToggleTheme = useCallback(() => {
     const root = document.documentElement;
@@ -324,41 +309,6 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
       </div>
 
       <div className="flex shrink-0 items-center gap-2">
-        {routeThreadId ? (
-          <Button
-            type="button"
-            variant={diffPanelOpen ? "secondary" : "outline"}
-            size="sm"
-            onClick={handleToggleDiffPanel}
-            title={diffPanelOpen ? "收起 Diff 审阅面板" : "展开 Diff 审阅面板"}
-            className={cn(
-              "h-8 gap-1.5 border-border text-[13px] font-medium shadow-none",
-              hasPendingInterrupt &&
-                !diffPanelOpen &&
-                "border-amber-500/60 bg-amber-500/15 text-amber-900 hover:bg-amber-500/25 dark:text-amber-200"
-            )}
-          >
-            {diffPanelOpen ? (
-              <PanelRightClose className="size-4" />
-            ) : (
-              <PanelRightOpen className="size-4" />
-            )}
-            <span>变更审阅</span>
-            {changedFileCount > 0 ? (
-              <span
-                className={cn(
-                  "ml-0.5 inline-flex h-4.5 min-w-4.5 items-center justify-center rounded-sm px-1 font-mono text-[11px]",
-                  hasPendingInterrupt && !diffPanelOpen
-                    ? "bg-amber-500/25 text-amber-950 dark:text-amber-100"
-                    : "bg-secondary text-foreground"
-                )}
-              >
-                {changedFileCount}
-              </span>
-            ) : null}
-          </Button>
-        ) : null}
-
         <Button
           type="button"
           variant="ghost"
