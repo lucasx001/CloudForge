@@ -87,9 +87,13 @@ export function isSandboxNotFoundError(err: unknown): boolean {
   return (
     message.includes("sandbox was not found") ||
     message.includes("sandbox not found") ||
+    message.includes("sandbox could not be reached") ||
     message.includes("was killed or reached its timeout") ||
+    message.includes("may have been killed") ||
     message.includes("reached its timeout") ||
+    message.includes("connection to it was lost") ||
     message.includes("[unavailable]") ||
+    message.includes("http 503") ||
     message.includes("notfounderror") ||
     message.includes("找不到 threadid=")
   );

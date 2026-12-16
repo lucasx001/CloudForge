@@ -900,7 +900,7 @@ interface LiveSandboxResult {
 async function ensureLiveSandbox(
   state: typeof UnifiedAgentState.State,
   config: LangGraphRunnableConfig | undefined,
-  opts?: { forceKeepAlive?: boolean; restoreDiff?: boolean }
+  opts?: { forceKeepAlive?: boolean; restoreDiff?: boolean; skipReuse?: boolean }
 ): Promise<LiveSandboxResult> {
   const threadId = getThreadId(config);
   const configurable = (config?.configurable ?? {}) as UnifiedAgentConfigurable;
@@ -912,7 +912,11 @@ async function ensureLiveSandbox(
   }
 
   // 1. 优先复用当前会话已初始化且存活的沙箱，同时顺延远端 E2B 超时
-  if (state.sandboxId && state.sandboxRepoUrl === repo.cloneUrl) {
+  if (
+    !opts?.skipReuse &&
+    state.sandboxId &&
+    state.sandboxRepoUrl === repo.cloneUrl
+  ) {
     try {
       const existing = await getOrConnectSandboxSession(
         threadId,
@@ -1428,6 +1432,7 @@ async function toolsNode(
             const live = await ensureLiveSandbox(state, config, {
               forceKeepAlive: true,
               restoreDiff: true,
+              skipReuse: true,
             });
             session = live.session;
             recoveredSandboxId = live.sandboxId;
@@ -2038,8 +2043,24 @@ async function collectDiffNode(
   } satisfies UnifiedAgentCustomEvent);
 
   const configurable = (config?.configurable ?? {}) as UnifiedAgentConfigurable;
-  const changedFiles = await session.getChangedFiles();
-  const diff = await session.getGitDiff();
+  let changedFiles: ChangedFileEntry[];
+  let diff: string;
+  try {
+    changedFiles = await session.getChangedFiles();
+    diff = await session.getGitDiff();
+  } catch (err) {
+    if (!isSandboxNotFoundError(err)) throw err;
+    evictSandboxSession(threadId);
+    const live = await ensureLiveSandbox(state, config, {
+      forceKeepAlive: true,
+      restoreDiff: true,
+      skipReuse: true,
+    });
+    session = live.session;
+    recoveredSandboxId = live.sandboxId;
+    changedFiles = await session.getChangedFiles();
+    diff = await session.getGitDiff();
+  }
   const hasDiff = changedFiles.length > 0 || Boolean(diff.trim());
 
   let suggestedCommitMessage = "";
@@ -2214,30 +2235,61 @@ async function publishPrNode(
       existingPrNumber,
     });
 
-  const { prUrl, prNumber, updated } = await pushBranchAndCreatePr({
-    session: live.session,
-    repo,
-    baseBranch: live.baseBranch,
-    workBranch: live.workBranch,
-    commitMessage: resolvedCommitTitle,
-    prTitle: resolvedCommitTitle,
-    prBody: state.prBody || state.lastSummary,
-    existingPrNumber,
-    existingPrUrl,
-    token,
-  });
+  let activeLive = live;
+  let prResult: Awaited<ReturnType<typeof pushBranchAndCreatePr>>;
+  try {
+    prResult = await pushBranchAndCreatePr({
+      session: activeLive.session,
+      repo,
+      baseBranch: activeLive.baseBranch,
+      workBranch: activeLive.workBranch,
+      commitMessage: resolvedCommitTitle,
+      prTitle: resolvedCommitTitle,
+      prBody: state.prBody || state.lastSummary,
+      existingPrNumber,
+      existingPrUrl,
+      token,
+    });
+  } catch (err) {
+    if (!isSandboxNotFoundError(err)) throw err;
+    evictSandboxSession(getThreadId(config));
+    activeLive = await ensureLiveSandbox(state, config, {
+      forceKeepAlive: true,
+      restoreDiff: true,
+      skipReuse: true,
+    });
+    if (activeLive.recreated && state.diff.trim() && !activeLive.diffRestored) {
+      throw new Error(
+        "云端沙箱连接中断，重建后自动恢复 Diff 补丁失败。请点击「继续修改」让 Agent 在新沙箱中重新校验改动后再推送。"
+      );
+    }
+    prResult = await pushBranchAndCreatePr({
+      session: activeLive.session,
+      repo,
+      baseBranch: activeLive.baseBranch,
+      workBranch: activeLive.workBranch,
+      commitMessage: resolvedCommitTitle,
+      prTitle: resolvedCommitTitle,
+      prBody: state.prBody || state.lastSummary,
+      existingPrNumber,
+      existingPrUrl,
+      token,
+    });
+  }
+
+  const { prUrl, prNumber, updated } = prResult;
 
   config?.writer?.({
     type: "pr_created",
     prUrl,
     prNumber,
-    workBranch: live.workBranch,
+    workBranch: activeLive.workBranch,
     updated,
   } satisfies UnifiedAgentCustomEvent);
 
   // 会话完成以 PR Merged / Closed 为准：创建或更新 PR 后保留云端沙箱，并清空已提交的 Diff
   return {
-    sandboxId: live.sandboxId,
+    sandboxId: activeLive.sandboxId,
     prUrl,
     prNumber,
     changedFiles: [],
@@ -2245,8 +2297,8 @@ async function publishPrNode(
     messages: [
       new AIMessage(
         updated
-          ? `已成功将最新修改推送至分支 \`${live.workBranch}\` 并更新 Pull Request #${prNumber}：${prUrl}\n\n云端沙箱将继续保留，你可随时在当前会话继续修改该 PR，直至 PR 被合并或关闭。`
-          : `已成功推送分支 \`${live.workBranch}\` 并创建 Pull Request #${prNumber}：${prUrl}\n\n云端沙箱将继续保留，你可随时在当前会话继续修改该 PR，直至 PR 被合并或关闭。`
+          ? `已成功将最新修改推送至分支 \`${activeLive.workBranch}\` 并更新 Pull Request #${prNumber}：${prUrl}\n\n云端沙箱将继续保留，你可随时在当前会话继续修改该 PR，直至 PR 被合并或关闭。`
+          : `已成功推送分支 \`${activeLive.workBranch}\` 并创建 Pull Request #${prNumber}：${prUrl}\n\n云端沙箱将继续保留，你可随时在当前会话继续修改该 PR，直至 PR 被合并或关闭。`
       ),
     ],
   };

@@ -17,9 +17,14 @@ export function formatChatError(err: Error | undefined): string {
   const lower = message.toLowerCase();
   if (
     lower.includes("sandbox was not found") ||
-    lower.includes("was killed or reached its timeout")
+    lower.includes("sandbox could not be reached") ||
+    lower.includes("was killed or reached its timeout") ||
+    lower.includes("may have been killed") ||
+    lower.includes("reached its timeout") ||
+    lower.includes("[unavailable]") ||
+    lower.includes("http 503")
   ) {
-    return "云端沙箱因长时间空闲已被自动回收，请直接重新发送或重试操作，系统将自动重建沙箱并恢复上下文。";
+    return "云端沙箱连接中断（可能因空闲超时释放、或运行高内存构建触发 OOM 退出）。请直接重试，系统将自动重建沙箱；若频繁在构建时出现，请确认 Vercel 与 Trigger.dev 均已配置 4GB 模板 E2B_TEMPLATE=cloudforge-sandbox。";
   }
 
   return message;
