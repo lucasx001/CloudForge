@@ -109,26 +109,26 @@ export async function GET(req: Request, context: RouteContext) {
     }
 
     try {
-      const statRes = await session.exec(
-        `if [ -f ${shellQuote(absPath)} ]; then wc -c < ${shellQuote(absPath)}; else echo "__NOT_FILE__"; fi`,
+      const quotedPath = shellQuote(absPath);
+      // 一次 exec 同时获取文件字节数与前 8KB 的 NUL 字节计数（与 Git 判定二进制的启发式一致；
+      // 不能使用 `grep -q $'\x00'`，因为 NUL 在 C 参数中会被截断为空串导致匹配所有文本文件）
+      const probeRes = await session.exec(
+        `if [ -f ${quotedPath} ]; then size=$(wc -c < ${quotedPath}); nul=$(head -c 8192 ${quotedPath} | LC_ALL=C tr -cd '\\000' | wc -c); printf '%s:%s\\n' "$size" "$nul"; else echo "__NOT_FILE__"; fi`,
         { cwd: session.repoDir, timeoutMs: 10_000 }
       );
-      const statText = statRes.stdout.trim();
-      if (statText === "__NOT_FILE__") {
+      const probeText = probeRes.stdout.trim();
+      if (probeText === "__NOT_FILE__") {
         return NextResponse.json(
           { ok: false, error: `文件不存在：${requestedPath}` },
           { status: 404 }
         );
       }
 
-      const sizeBytes = Number.parseInt(statText, 10) || 0;
+      const [rawSize = "0", rawNul = "0"] = probeText.split(":");
+      const sizeBytes = Number.parseInt(rawSize.trim(), 10) || 0;
+      const nulCount = Number.parseInt(rawNul.trim(), 10) || 0;
 
-      // 用 file/grep 快速检测是否为二进制文件（避免读取图片/字体/编译产物撑爆响应）
-      const binProbe = await session.exec(
-        `head -c 4096 ${shellQuote(absPath)} | LC_ALL=C grep -q $'\\x00' && echo "BINARY" || echo "TEXT"`,
-        { cwd: session.repoDir, timeoutMs: 10_000 }
-      );
-      if (binProbe.stdout.trim() === "BINARY") {
+      if (nulCount > 0) {
         return NextResponse.json({
           ok: true,
           path: requestedPath,
@@ -137,6 +137,8 @@ export async function GET(req: Request, context: RouteContext) {
           lineCount: 0,
           isBinary: true,
           truncated: false,
+          recreated,
+          sandboxMeta,
         });
       }
 

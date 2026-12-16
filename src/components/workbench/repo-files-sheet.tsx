@@ -27,6 +27,7 @@ import { CodeBlock } from "@/components/ai-elements/code-block";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { ResizeHandle } from "@/components/workbench/resize-handle";
 import { formatByteSize } from "@/lib/attachments/types";
 import type { ChangedFileEntry } from "@/lib/sandbox/types";
 import { cn } from "@/lib/utils";
@@ -279,6 +280,15 @@ const TreeBranch = React.memo(function TreeBranch({
   );
 });
 
+const DEFAULT_TREE_WIDTH = 220;
+const MIN_TREE_WIDTH = 140;
+const MIN_CODE_VIEWER_WIDTH = 180;
+const TREE_WIDTH_STORAGE_KEY = "cloudforge.repoFileTreeWidth";
+
+function clampTreeWidth(value: number, min: number, max: number): number {
+  return Math.min(Math.max(Math.round(value), min), Math.max(min, max));
+}
+
 export interface RepoFilesSheetProps {
   threadId: string;
   repoFullName: string | null;
@@ -311,9 +321,67 @@ export const RepoFilesSheet = React.memo(function RepoFilesSheet({
   const [loadedFile, setLoadedFile] = useState<LoadedFilePayload | null>(null);
   const [copiedKey, setCopiedKey] = useState<"path" | "content" | null>(null);
 
+  const splitAreaRef = useRef<HTMLDivElement | null>(null);
+  const treeWidthRef = useRef(DEFAULT_TREE_WIDTH);
   const fileCacheRef = useRef<Map<string, LoadedFilePayload>>(new Map());
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastFetchedThreadRef = useRef<string | null>(null);
+
+  const applyTreeWidth = useCallback((rawWidth: number) => {
+    const containerWidth = splitAreaRef.current?.clientWidth ?? 560;
+    const maxAllowed = Math.max(
+      MIN_TREE_WIDTH,
+      Math.min(
+        containerWidth - MIN_CODE_VIEWER_WIDTH,
+        Math.floor(containerWidth * 0.65)
+      )
+    );
+    const clamped = clampTreeWidth(rawWidth, MIN_TREE_WIDTH, maxAllowed);
+    treeWidthRef.current = clamped;
+    splitAreaRef.current?.style.setProperty("--repo-tree-width", `${clamped}px`);
+    return clamped;
+  }, []);
+
+  useEffect(() => {
+    try {
+      const savedWidth = Number.parseInt(
+        window.localStorage.getItem(TREE_WIDTH_STORAGE_KEY) ?? "",
+        10
+      );
+      if (Number.isFinite(savedWidth)) {
+        applyTreeWidth(savedWidth);
+      }
+    } catch {
+      // 忽略隐私模式 localStorage 异常
+    }
+  }, [applyTreeWidth]);
+
+  const getTreeWidth = useCallback(() => treeWidthRef.current, []);
+  const handleTreeResize = useCallback(
+    (nextWidth: number) => {
+      applyTreeWidth(nextWidth);
+    },
+    [applyTreeWidth]
+  );
+  const handleTreeResizeEnd = useCallback(
+    (finalWidth: number) => {
+      const clamped = applyTreeWidth(finalWidth);
+      try {
+        window.localStorage.setItem(TREE_WIDTH_STORAGE_KEY, String(clamped));
+      } catch {
+        // ignore
+      }
+    },
+    [applyTreeWidth]
+  );
+  const handleTreeWidthReset = useCallback(() => {
+    const clamped = applyTreeWidth(DEFAULT_TREE_WIDTH);
+    try {
+      window.localStorage.setItem(TREE_WIDTH_STORAGE_KEY, String(clamped));
+    } catch {
+      // ignore
+    }
+  }, [applyTreeWidth]);
 
   useEffect(() => {
     return () => {
@@ -627,10 +695,14 @@ export const RepoFilesSheet = React.memo(function RepoFilesSheet({
         </Button>
       </div>
 
-      <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
-        {/* 左侧：仓库文件树 */}
+      <div
+        ref={splitAreaRef}
+        className="flex min-h-0 flex-1 flex-col sm:flex-row"
+      >
+        {/* 左侧：仓库文件树（支持左右拖拽调节宽度） */}
         {treeVisible ? (
-          <aside className="flex max-h-56 shrink-0 flex-col border-b border-border/70 bg-sidebar/40 sm:max-h-none sm:w-52 sm:border-r sm:border-b-0">
+          <>
+            <aside className="flex max-h-56 shrink-0 flex-col border-b border-border/70 bg-sidebar/40 sm:max-h-none sm:w-[var(--repo-tree-width,220px)] sm:border-r sm:border-b-0">
             <div className="shrink-0 border-b border-border/70 p-2">
               <div className="relative">
                 <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
@@ -696,6 +768,16 @@ export const RepoFilesSheet = React.memo(function RepoFilesSheet({
               )}
             </div>
           </aside>
+          <ResizeHandle
+            direction="right"
+            label="拖拽调整文件树宽度"
+            getCurrentWidth={getTreeWidth}
+            onResize={handleTreeResize}
+            onResizeEnd={handleTreeResizeEnd}
+            onReset={handleTreeWidthReset}
+            className="-mx-0.5 sm:flex"
+          />
+          </>
         ) : null}
 
         {/* 右侧：选中文件内容查看器 */}
