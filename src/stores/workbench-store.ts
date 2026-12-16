@@ -3,6 +3,7 @@ import { getAuthBootstrapAction, logoutAction } from "@/actions/auth";
 import { listAuthorizedReposAction } from "@/actions/github";
 import { listSessionsAction } from "@/actions/sessions";
 import { DEFAULT_MODEL_LABEL } from "@/lib/chat/types";
+import { buildFallbackAngularCommitMessage } from "@/lib/workbench/commit-message-format";
 import type {
   SessionInitStatus,
   SessionItem,
@@ -120,6 +121,7 @@ const defaultWorkbenchState: WorkbenchState = {
   diffText: "",
   pendingInterrupt: null,
   prTitle: "",
+  prTitleDirty: false,
   reviseFeedback: "",
 };
 
@@ -411,6 +413,7 @@ export function createWorkbenchStore(
           localHint: null,
           inputText: "",
           prTitle: "",
+          prTitleDirty: false,
           reviseFeedback: "",
           sidebarOpen: false,
         };
@@ -447,7 +450,43 @@ export function createWorkbenchStore(
             ? `${session.repoFullName} 沙箱初始化失败，请删除后重新创建会话`
             : "";
 
+      const defaultPublishTitle =
+        isPublishInterrupt && pendingInterrupt?.kind === "publish_pr"
+          ? pendingInterrupt.suggestedCommitMessage?.trim() ||
+            buildFallbackAngularCommitMessage({
+              changedFiles:
+                pendingInterrupt.changedFiles.length > 0
+                  ? pendingInterrupt.changedFiles
+                  : changedFiles,
+              summary: pendingInterrupt.summary,
+              turnInput: session.taskPrompt,
+              existingPrNumber:
+                pendingInterrupt.existingPrNumber ??
+                session.prNumber ??
+                undefined,
+            })
+          : "";
+
       set((state) => {
+        const isSameThread = state.threadId === session.id;
+        const wasSamePublishInterrupt =
+          isSameThread &&
+          isPublishInterrupt &&
+          state.pendingInterrupt?.kind === "publish_pr";
+
+        const nextPrTitle = isPublishInterrupt
+          ? wasSamePublishInterrupt &&
+            (state.prTitleDirty || Boolean(state.prTitle.trim()))
+            ? state.prTitle
+            : defaultPublishTitle
+          : "";
+        const nextPrTitleDirty = wasSamePublishInterrupt
+          ? state.prTitleDirty
+          : false;
+        const nextReviseFeedback = wasSamePublishInterrupt
+          ? state.reviseFeedback
+          : "";
+
         const existingTab = state.rightPanelTabByThread[session.id];
         const nextTab =
           existingTab !== undefined ? existingTab : hasDiff ? "diff" : null;
@@ -480,12 +519,9 @@ export function createWorkbenchStore(
           pendingInterrupt: isPrMerged || isPrClosed ? null : pendingInterrupt,
           rightPanelTabByThread: nextTabMap,
           localHint: null,
-          prTitle: isPublishInterrupt
-            ? session.prNumber
-              ? `chore: update PR #${session.prNumber}`
-              : `[CloudForge] ${(session.taskPrompt || "Update").slice(0, 60)}`
-            : "",
-          reviseFeedback: "",
+          prTitle: nextPrTitle,
+          prTitleDirty: nextPrTitleDirty,
+          reviseFeedback: nextReviseFeedback,
           sidebarOpen: false,
         };
       });
@@ -521,6 +557,7 @@ export function createWorkbenchStore(
         localHint: null,
         inputText: "",
         prTitle: "",
+        prTitleDirty: false,
         reviseFeedback: "",
       }),
 
@@ -575,7 +612,8 @@ export function createWorkbenchStore(
           sessions: nextSessions,
           localHint: null,
           inputText: "",
-          prTitle: `[CloudForge] ${content.slice(0, 60)}`,
+          prTitle: "",
+          prTitleDirty: false,
           lastRequestType: "stream",
           lastResumeAction: null,
           hadInterruptInTurn: false,
@@ -681,6 +719,14 @@ export function createWorkbenchStore(
         return;
       }
 
+      const suggestedCommitTitle =
+        payload.suggestedCommitMessage?.trim() ||
+        buildFallbackAngularCommitMessage({
+          changedFiles: payload.changedFiles ?? [],
+          summary: payload.summary,
+          existingPrNumber: payload.existingPrNumber,
+        });
+
       set((state) => ({
         sessions: patchActiveSessionStatus(state),
         activeRunId: null,
@@ -688,6 +734,8 @@ export function createWorkbenchStore(
         pendingInterrupt: payload,
         changedFiles: payload.changedFiles ?? [],
         diffText: payload.diff ?? "",
+        prTitle: suggestedCommitTitle,
+        prTitleDirty: false,
         ...(state.threadId
           ? {
               rightPanelTabByThread: {
@@ -701,7 +749,6 @@ export function createWorkbenchStore(
               activePrNumber: payload.existingPrNumber,
               activePrUrl: payload.existingPrUrl ?? state.activePrUrl,
               activePrState: "open",
-              prTitle: `chore: update PR #${payload.existingPrNumber}`,
             }
           : {}),
       }));
@@ -721,6 +768,8 @@ export function createWorkbenchStore(
           pendingInterrupt: null,
           changedFiles: [],
           diffText: "",
+          prTitle: "",
+          prTitleDirty: false,
           ...(state.threadId &&
           state.rightPanelTabByThread[state.threadId] === "diff"
             ? {
@@ -743,7 +792,7 @@ export function createWorkbenchStore(
     handleStopCleanup: () => set({ activeRunId: null }),
 
     // --- HITL form inputs ---
-    setPrTitle: (prTitle) => set({ prTitle }),
+    setPrTitle: (prTitle) => set({ prTitle, prTitleDirty: true }),
     setReviseFeedback: (reviseFeedback) => set({ reviseFeedback }),
   }));
 }

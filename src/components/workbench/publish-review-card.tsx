@@ -62,18 +62,23 @@ export const PublishReviewCard = React.memo(function PublishReviewCard({
         </div>
       </div>
 
-      <Input
-        type="text"
-        value={prTitle}
-        disabled={running}
-        onChange={(e) => onPrTitleChange(e.target.value)}
-        placeholder={
-          isUpdatingExistingPr
-            ? "本次提交说明（Commit Message）..."
-            : "Pull Request 标题..."
-        }
-        className="h-9 bg-background text-sm shadow-none"
-      />
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+          <span>
+            {isUpdatingExistingPr
+              ? "Commit Message（AI 按 Angular 规范生成，可手动修改）"
+              : "Commit Message / PR 标题（AI 按 Angular 规范生成，可手动修改）"}
+          </span>
+        </div>
+        <Input
+          type="text"
+          value={prTitle}
+          disabled={running}
+          onChange={(e) => onPrTitleChange(e.target.value)}
+          placeholder="feat(scope): 简述本次改动..."
+          className="h-9 bg-background font-mono text-[13px] shadow-none"
+        />
+      </div>
 
       {!hasWriteAccess ? (
         <div className="text-[13px] text-muted-foreground">
@@ -114,6 +119,17 @@ export const PublishReviewCard = React.memo(function PublishReviewCard({
           value={reviseFeedback}
           disabled={running}
           onChange={(e) => onReviseFeedbackChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (
+              e.key === "Enter" &&
+              !e.nativeEvent.isComposing &&
+              !running &&
+              reviseFeedback.trim()
+            ) {
+              e.preventDefault();
+              onAction("revise");
+            }
+          }}
           placeholder="或输入修改意见，让 Agent 在当前沙箱继续修改..."
           className="h-9 flex-1 bg-background text-sm shadow-none"
         />

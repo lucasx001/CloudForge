@@ -127,6 +127,7 @@ export interface WorkbenchState {
   diffText: string;
   pendingInterrupt: AgentInterruptPayload | null;
   prTitle: string;
+  prTitleDirty: boolean;
   reviseFeedback: string;
 }
 

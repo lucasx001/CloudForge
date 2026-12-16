@@ -92,6 +92,20 @@ function formatClarificationUserDisplay(
   return lines.join("\n");
 }
 
+function isSameMessageList(
+  a: CloudForgeUIMessage[],
+  b: CloudForgeUIMessage[]
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i].id !== b[i].id || a[i].parts.length !== b[i].parts.length) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function isChatBusy(chat: Chat<CloudForgeUIMessage> | undefined): boolean {
   if (!chat) return false;
   return chat.status === "submitted" || chat.status === "streaming";
@@ -128,6 +142,10 @@ export function useWorkbenchChat() {
   const dirtyThreadsRef = useRef<Set<string>>(new Set());
   // 记录由本 Hook 主动写入 QueryCache 的快照引用，避免当前活跃会话回环重复水合
   const lastWrittenSnapshotsRef = useRef<Map<string, SessionDetailSnapshot>>(
+    new Map()
+  );
+  // 记录最近已水合到 Zustand 的快照引用，避免 isFetching 状态切换导致同一份快照重复触发水合
+  const lastHydratedSnapshotsRef = useRef<Map<string, SessionDetailSnapshot>>(
     new Map()
   );
   // 记录已提示过「PR 已合并」Toast 的会话，避免来回切换重复弹窗
@@ -854,13 +872,19 @@ export function useWorkbenchChat() {
         return;
       }
 
-      // 忽略本 Hook 刚为当前活跃会话写入 QueryCache 的同一份引用，避免重复水合
+      // 忽略本 Hook 刚为当前活跃会话写入 QueryCache 或已水合过的同一份引用，避免重复水合打断用户输入
       if (
         store.threadId === sessionId &&
-        lastWrittenSnapshotsRef.current.get(sessionId) === data
+        (lastWrittenSnapshotsRef.current.get(sessionId) === data ||
+          lastHydratedSnapshotsRef.current.get(sessionId) === data)
       ) {
+        if (options?.isFreshServerData && !data.activeRun) {
+          dirtyThreadsRef.current.delete(sessionId);
+        }
         return;
       }
+
+      lastHydratedSnapshotsRef.current.set(sessionId, data);
 
       const latest = storeApi.getState();
       latest.upsertLocalSession(data.session);
@@ -890,7 +914,9 @@ export function useWorkbenchChat() {
 
       if (data.activeRun) {
         dirtyThreadsRef.current.add(sessionId);
-        targetChat.messages = data.messages;
+        if (!isSameMessageList(targetChat.messages, data.messages)) {
+          targetChat.messages = data.messages;
+        }
         transport.setReconnectRun(sessionId, data.activeRun);
         latest.setActiveRunId(data.activeRun.runId);
         void targetChat.resumeStream({ body: { threadId: sessionId } });
@@ -899,7 +925,9 @@ export function useWorkbenchChat() {
         if (options?.isFreshServerData) {
           dirtyThreadsRef.current.delete(sessionId);
         }
-        targetChat.messages = data.messages;
+        if (!isSameMessageList(targetChat.messages, data.messages)) {
+          targetChat.messages = data.messages;
+        }
       }
     },
     [getOrCreateChat, storeApi, transport]

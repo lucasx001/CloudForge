@@ -20,6 +20,7 @@ import {
   enrichMessagesWithAttachmentImages,
   syncThreadAttachmentsToSandbox,
 } from "@/lib/attachments/prompt-context";
+import { generateAngularCommitMessage } from "@/lib/code-agent/commit-message";
 import {
   cloneRepoInSandbox,
   parseGitHubRepoUrl,
@@ -39,6 +40,7 @@ import {
   resolveLlmTarget,
 } from "@/lib/llm/registry";
 import { getE2BApiKey } from "@/lib/sandbox/e2b-provider";
+import { buildFallbackAngularCommitMessage } from "@/lib/workbench/commit-message-format";
 import {
   createSandboxSession,
   evictSandboxSession,
@@ -159,6 +161,7 @@ export interface PublishInterruptPayload {
   changedFiles: ChangedFileEntry[];
   diff: string;
   summary: string;
+  suggestedCommitMessage?: string;
   hasGithubToken: boolean;
   existingPrNumber?: number;
   existingPrUrl?: string;
@@ -344,6 +347,7 @@ const UnifiedAgentState = new StateSchema({
   mutatedInTurn: z.boolean().default(false),
   changedFiles: z.array(ChangedFileSchema).default(() => []),
   diff: z.string().default(""),
+  suggestedCommitMessage: z.string().default(""),
   lastSummary: z.string().default(""),
 
   // 人工审阅决策状态
@@ -2033,10 +2037,13 @@ async function collectDiffNode(
     message: "正在检查工作区变更并生成 Git Diff...",
   } satisfies UnifiedAgentCustomEvent);
 
+  const configurable = (config?.configurable ?? {}) as UnifiedAgentConfigurable;
   const changedFiles = await session.getChangedFiles();
   const diff = await session.getGitDiff();
+  const hasDiff = changedFiles.length > 0 || Boolean(diff.trim());
 
-  if (changedFiles.length > 0 || diff.trim()) {
+  let suggestedCommitMessage = "";
+  if (hasDiff) {
     config?.writer?.({
       type: "diff_ready",
       changedFiles,
@@ -2044,6 +2051,21 @@ async function collectDiffNode(
       workBranch: state.workBranch,
       baseBranch: state.baseBranch,
     } satisfies UnifiedAgentCustomEvent);
+
+    config?.writer?.({
+      type: "status",
+      phase: "collecting_diff",
+      message: "正在根据 Diff 生成符合 Angular 规范的 Commit Message...",
+    } satisfies UnifiedAgentCustomEvent);
+
+    suggestedCommitMessage = await generateAngularCommitMessage({
+      model: configurable.model,
+      changedFiles,
+      diff,
+      summary: state.lastSummary,
+      turnInput: state.turnInput,
+      existingPrNumber: state.prNumber > 0 ? state.prNumber : undefined,
+    });
   }
 
   return {
@@ -2055,6 +2077,7 @@ async function collectDiffNode(
       : {}),
     changedFiles,
     diff,
+    suggestedCommitMessage,
   };
 }
 
@@ -2083,6 +2106,15 @@ function publishApprovalNode(
       : "代码改动已就绪，请在右侧审阅 Diff 后选择创建 PR、继续修改或暂不推送",
   } satisfies UnifiedAgentCustomEvent);
 
+  const suggestedCommitMessage =
+    state.suggestedCommitMessage.trim() ||
+    buildFallbackAngularCommitMessage({
+      changedFiles: state.changedFiles,
+      summary: state.lastSummary,
+      turnInput: state.turnInput,
+      existingPrNumber,
+    });
+
   const resumeValue = interrupt<PublishInterruptPayload, PublishResumePayload>({
     kind: "publish_pr",
     repoFullName: state.repoFullName,
@@ -2091,6 +2123,7 @@ function publishApprovalNode(
     changedFiles: state.changedFiles,
     diff: state.diff,
     summary: state.lastSummary,
+    suggestedCommitMessage,
     hasGithubToken,
     ...(existingPrNumber ? { existingPrNumber } : {}),
     ...(existingPrUrl ? { existingPrUrl } : {}),
@@ -2112,7 +2145,7 @@ function publishApprovalNode(
   }
 
   if (resumeValue.action === "approve_pr") {
-    const defaultTitle = `[CloudForge] ${(state.turnInput || "Update").slice(0, 60)}`;
+    const defaultTitle = suggestedCommitMessage;
     const defaultBody = [
       "## Summary",
       state.lastSummary || state.turnInput,
@@ -2171,17 +2204,23 @@ async function publishPrNode(
       : `正在推送分支 ${live.workBranch} 并创建 GitHub PR...`,
   } satisfies UnifiedAgentCustomEvent);
 
+  const resolvedCommitTitle =
+    state.prTitle.trim() ||
+    state.suggestedCommitMessage.trim() ||
+    buildFallbackAngularCommitMessage({
+      changedFiles: state.changedFiles,
+      summary: state.lastSummary,
+      turnInput: state.turnInput,
+      existingPrNumber,
+    });
+
   const { prUrl, prNumber, updated } = await pushBranchAndCreatePr({
     session: live.session,
     repo,
     baseBranch: live.baseBranch,
     workBranch: live.workBranch,
-    commitMessage:
-      state.prTitle ||
-      (existingPrNumber
-        ? `chore: update PR #${existingPrNumber}`
-        : `feat: ${state.turnInput.slice(0, 60)}`),
-    prTitle: state.prTitle || `[CloudForge] ${state.turnInput.slice(0, 60)}`,
+    commitMessage: resolvedCommitTitle,
+    prTitle: resolvedCommitTitle,
     prBody: state.prBody || state.lastSummary,
     existingPrNumber,
     existingPrUrl,

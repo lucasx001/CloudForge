@@ -20,6 +20,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import type { ChangedFileEntry } from "@/lib/sandbox/types";
+import { buildFallbackAngularCommitMessage } from "@/lib/workbench/commit-message-format";
 import { conversationQueryKey } from "@/lib/workbench/conversation-query";
 import type { SandboxMeta } from "@/stores/types";
 import { useWorkbenchStoreApi } from "@/stores/workbench-store-provider";
@@ -62,13 +63,22 @@ export const CommitPushDialog = React.memo(function CommitPushDialog({
     if (!open) return;
     setErrorMsg(null);
     setLastResult(null);
+    const store = storeApi.getState();
+    const suggestedFromStore =
+      store.threadId === threadId
+        ? store.prTitle.trim() ||
+          (store.pendingInterrupt?.kind === "publish_pr"
+            ? (store.pendingInterrupt.suggestedCommitMessage?.trim() ?? "")
+            : "")
+        : "";
     setCommitMessage((prev) => {
       if (prev.trim()) return prev;
-      return changedFiles.length > 0
-        ? `chore: update ${changedFiles.length} file${changedFiles.length > 1 ? "s" : ""} via CloudForge`
-        : "chore: sync workspace changes via CloudForge";
+      return (
+        suggestedFromStore ||
+        buildFallbackAngularCommitMessage({ changedFiles })
+      );
     });
-  }, [changedFiles.length, open]);
+  }, [changedFiles, open, storeApi, threadId]);
 
   const handleSubmit = useCallback(
     async (e: React.FormEvent<HTMLFormElement>) => {
