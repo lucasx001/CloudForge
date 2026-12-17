@@ -140,6 +140,8 @@ export function useWorkbenchChat() {
   const chatPoolRef = useRef<Map<string, ChatPoolEntry>>(new Map());
   // 记录曾发生过异常中断/后台未同步完的会话，供后台 refetch 决定是否绕过服务端短缓存
   const dirtyThreadsRef = useRef<Set<string>>(new Set());
+  // 记录尾部流可能未收到终态 chunk 的会话，防止 onFinish 误清 dirty 标记导致错过 data-interrupt
+  const truncatedStreamThreadsRef = useRef<Set<string>>(new Set());
   // 记录由本 Hook 主动写入 QueryCache 的快照引用，避免当前活跃会话回环重复水合
   const lastWrittenSnapshotsRef = useRef<Map<string, SessionDetailSnapshot>>(
     new Map()
@@ -290,6 +292,7 @@ export function useWorkbenchChat() {
         onRunStarted: ({ threadId, runId }) => {
           const store = storeApi.getState();
           if (threadId) {
+            truncatedStreamThreadsRef.current.delete(threadId);
             store.patchLocalSession(threadId, {
               status: "running",
               activeRunId: runId,
@@ -306,6 +309,11 @@ export function useWorkbenchChat() {
           if (store.threadId === threadId) {
             store.setActiveRunId(runId);
           }
+        },
+        onStreamTruncated: ({ threadId }) => {
+          if (!threadId) return;
+          truncatedStreamThreadsRef.current.add(threadId);
+          dirtyThreadsRef.current.add(threadId);
         },
         onRunClosed: ({ threadId, runId }) => {
           const store = storeApi.getState();
@@ -528,7 +536,9 @@ export function useWorkbenchChat() {
             store.finishTurn({ isAbort, isError });
           }
 
-          if (isAbort || isError) {
+          const wasTruncated = truncatedStreamThreadsRef.current.delete(threadId);
+
+          if (isAbort || isError || wasTruncated) {
             dirtyThreadsRef.current.add(threadId);
           } else {
             dirtyThreadsRef.current.delete(threadId);
@@ -540,6 +550,7 @@ export function useWorkbenchChat() {
           const nextStatus =
             !isAbort &&
             !isError &&
+            !wasTruncated &&
             latestSession?.status === "running"
               ? latestSession.prNumber
                 ? "pr_open"
@@ -562,6 +573,13 @@ export function useWorkbenchChat() {
             },
             messages: [...chat.messages],
           });
+
+          if (wasTruncated) {
+            void queryClient.invalidateQueries({
+              queryKey: conversationQueryKey(threadId),
+              exact: true,
+            });
+          }
 
           pruneIdleChatInstances(storeApi.getState().threadId);
           void storeApi.getState().loadSessions();
@@ -1228,6 +1246,7 @@ export function useWorkbenchChat() {
         });
         lastWrittenSnapshotsRef.current.delete(sessionId);
         dirtyThreadsRef.current.delete(sessionId);
+        truncatedStreamThreadsRef.current.delete(sessionId);
         mergedToastShownRef.current.delete(sessionId);
 
         const latest = storeApi.getState();
@@ -1259,6 +1278,7 @@ export function useWorkbenchChat() {
     queryClient.clear();
     lastWrittenSnapshotsRef.current.clear();
     dirtyThreadsRef.current.clear();
+    truncatedStreamThreadsRef.current.clear();
     mergedToastShownRef.current.clear();
     clearError();
     setMessages([]);

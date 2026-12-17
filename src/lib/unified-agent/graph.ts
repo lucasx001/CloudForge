@@ -394,7 +394,7 @@ const UNIFIED_SYSTEM_PROMPT = [
   "   - 逐步实施代码改动，完成后运行可用的 typecheck / lint / test 验证并自检 `git_diff`。",
   "5. Agent 编码模式约束：",
   "   - 修改任何现有文件前务必先用 `read_file` 核对内容；优先用 `edit_file` 局部修改，保持原有风格。",
-  "   - 不要在 `run_command` 中执行 `git push` 或修改远程分支——推送分支和创建 PR 会由后续人工 Diff 审阅节点安全完成。",
+  "   - 不要在 `run_command` 中执行 `git commit`、`git push` 或修改远程分支——所有代码改动请保持在工作区未提交状态，提交（commit）、推送分支和创建 PR 会由后续人工 Diff 审阅节点安全完成。",
   "   - **不要在 Agent 编码模式下调用 `submit_plan`**（该工具仅用于 `/plan` 规划模式）。",
   "   - 如果本轮只是回答问题而没有改代码，请直接回复并结束，不要做多余的文件修改。",
   "",
@@ -1399,7 +1399,8 @@ async function toolsNode(
     if (
       call.name === "edit_file" ||
       call.name === "write_file" ||
-      call.name === "run_command"
+      call.name === "run_command" ||
+      call.name === "git_diff"
     ) {
       mutatedInTurn = true;
     }
@@ -2156,10 +2157,12 @@ function publishApprovalNode(
       decision: "revise" as const,
       turnMode: "agent" as const,
       mutatedInTurn: true,
+      suggestedCommitMessage: "",
+      lastSummary: "",
       maxSteps: state.stepCount + DEFAULT_RESUME_EXTRA_STEPS,
       messages: [
         new HumanMessage(
-          `用户审阅了当前 Diff 并提出以下修改意见，请在现有工作区继续修改并验证：\n${feedback}`
+          `用户审阅了当前 Diff 并提出以下修改意见，请在现有工作区继续修改并验证（请保持改动在工作区未提交状态，不要执行 git commit 或 git push；你回复完成后系统会自动重新收集 Diff、重新生成 Commit Message 并弹出 Diff 审阅与推送卡片）：\n${feedback}`
         ),
       ],
     };

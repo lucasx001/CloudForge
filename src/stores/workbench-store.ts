@@ -489,7 +489,13 @@ export function createWorkbenchStore(
 
         const existingTab = state.rightPanelTabByThread[session.id];
         const nextTab =
-          existingTab !== undefined ? existingTab : hasDiff ? "diff" : null;
+          isPublishInterrupt && !wasSamePublishInterrupt
+            ? "diff"
+            : existingTab !== undefined
+              ? existingTab
+              : hasDiff
+                ? "diff"
+                : null;
         const nextTabMap =
           existingTab === nextTab
             ? state.rightPanelTabByThread

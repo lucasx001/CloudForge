@@ -250,6 +250,7 @@ export async function cloneRepoInSandbox(params: {
           `git remote set-url origin ${shellQuote(repo.cloneUrl)}`,
           `git config user.name ${shellQuote("CloudForge Agent")}`,
           `git config user.email ${shellQuote("cloudforge-agent@users.noreply.github.com")}`,
+          `(git update-ref refs/cloudforge/base HEAD 2>/dev/null || true)`,
         ].join(" && "),
         { cwd: session.repoDir, timeoutMs: 15_000 }
       );
@@ -294,11 +295,12 @@ export async function cloneRepoInSandbox(params: {
   const resolvedBaseBranch =
     baseBranch?.trim() || branchRes.stdout.trim() || "main";
 
-  // 配置提交身份并创建独立特性分支
+  // 配置提交身份、创建独立特性分支，并记录初始推送基准 ref（确保即便 Agent 在本地执行了 git commit 也能准确计算完整未推送 Diff）
   const setupBranchCmd = [
     `git config user.name ${shellQuote("CloudForge Agent")}`,
     `git config user.email ${shellQuote("cloudforge-agent@users.noreply.github.com")}`,
     `git checkout -b ${shellQuote(workBranch)}`,
+    `(git update-ref refs/cloudforge/base HEAD 2>/dev/null || true)`,
   ].join(" && ");
 
   const checkoutRes = await session.exec(setupBranchCmd, {
@@ -393,6 +395,12 @@ export async function pushBranchAndCreatePr(params: {
     const safeErr = redactSecrets(pushRes.stderr || pushRes.stdout, secrets);
     throw new Error(`推送分支 ${workBranch} 到 GitHub 失败：${safeErr}`);
   }
+
+  // 推送成功后推进本地基准 ref，使已推送提交不再重复出现在后续 Diff 审阅中
+  await session.exec("git update-ref refs/cloudforge/base HEAD", {
+    cwd: session.repoDir,
+    timeoutMs: 10_000,
+  });
 
   if (existingPrNumber) {
     return {
@@ -551,6 +559,12 @@ export async function commitAndPushWorkBranch(params: {
     const safeErr = redactSecrets(pushRes.stderr || pushRes.stdout, secrets);
     throw new Error(`推送分支 ${workBranch} 到 GitHub 失败：${safeErr}`);
   }
+
+  // 推送成功后推进本地基准 ref，使已推送提交不再重复出现在后续 Diff 审阅中
+  await session.exec("git update-ref refs/cloudforge/base HEAD", {
+    cwd: session.repoDir,
+    timeoutMs: 10_000,
+  });
 
   const shaRes = await session.exec("git rev-parse --short HEAD", {
     cwd: session.repoDir,

@@ -194,12 +194,76 @@ class E2BSandboxSession implements SandboxSession {
     }
   }
 
-  async getChangedFiles(): Promise<ChangedFileEntry[]> {
-    const result = await this.exec("git status --porcelain", {
+  /**
+   * 解析用于计算未推送代码变更的基准 Git Ref：
+   * 1. 优先使用 CloudForge 在克隆/推送时维护的 `refs/cloudforge/base`；
+   * 2. 兼容历史存活沙箱：依次回退到 `@{u}`、`refs/remotes/origin/HEAD`、`refs/remotes/origin/*` 首个远端分支、`HEAD`；
+   * 3. 这样即便 Agent 在 `run_command` 中执行了本地 `git commit`，仍能完整检测所有领先远端的未推送改动。
+   */
+  private async resolveDiffBaseRef(): Promise<string> {
+    const resolveCmd = [
+      'if git rev-parse --verify --quiet refs/cloudforge/base >/dev/null; then echo "refs/cloudforge/base";',
+      'elif git rev-parse --verify --quiet @{u} >/dev/null; then echo "@{u}";',
+      'elif git rev-parse --verify --quiet refs/remotes/origin/HEAD >/dev/null; then echo "refs/remotes/origin/HEAD";',
+      'else',
+      '  FIRST_REMOTE=$(git for-each-ref --count=1 --format="%(refname)" refs/remotes/origin/ 2>/dev/null || true);',
+      '  if [ -n "$FIRST_REMOTE" ]; then echo "$FIRST_REMOTE";',
+      '  elif git rev-parse --verify --quiet HEAD >/dev/null; then echo "HEAD";',
+      '  fi;',
+      'fi',
+    ].join(" ");
+
+    const res = await this.exec(resolveCmd, {
       cwd: this.repoDir,
-      timeoutMs: 15_000,
-      maxOutputChars: 100_000,
+      timeoutMs: 10_000,
     });
+    if (res.exitCode !== 0) return "";
+    return res.stdout.trim();
+  }
+
+  async getChangedFiles(): Promise<ChangedFileEntry[]> {
+    // 标记新增未追踪文件的路径意图，使 `git diff` 同时覆盖工作区改动、新增文件与本地未推送 commit
+    await this.exec("git add -N .", { cwd: this.repoDir, timeoutMs: 15_000 });
+    const baseRef = await this.resolveDiffBaseRef();
+
+    if (baseRef) {
+      const diffRes = await this.exec(
+        `git -c core.quotepath=false diff --name-status --no-renames ${shellQuote(baseRef)}`,
+        {
+          cwd: this.repoDir,
+          timeoutMs: 15_000,
+          maxOutputChars: 100_000,
+        }
+      );
+      if (diffRes.exitCode === 0) {
+        if (!diffRes.stdout.trim()) {
+          return [];
+        }
+        return diffRes.stdout
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .map((line) => {
+            const parts = line.split("\t");
+            const rawStatus = (parts[0] ?? "M").trim();
+            const filePath = (parts[parts.length - 1] ?? "").trim();
+            return {
+              status: rawStatus.slice(0, 2) || "M",
+              path: filePath,
+            };
+          })
+          .filter((entry) => Boolean(entry.path));
+      }
+    }
+
+    const result = await this.exec(
+      "git -c core.quotepath=false status --porcelain",
+      {
+        cwd: this.repoDir,
+        timeoutMs: 15_000,
+        maxOutputChars: 100_000,
+      }
+    );
     if (result.exitCode !== 0 || !result.stdout.trim()) {
       return [];
     }
@@ -216,14 +280,29 @@ class E2BSandboxSession implements SandboxSession {
   async getGitDiff(): Promise<string> {
     // 使用 git add -N 暂存新文件的路径意图（不修改内容），使新建文件也能包含在 unified diff 中
     await this.exec("git add -N .", { cwd: this.repoDir, timeoutMs: 15_000 });
-    // 优先使用 `git diff HEAD` 同时覆盖已暂存、未暂存与新文件变更；空仓库无 HEAD 时回退到 `git diff`
-    let diffRes = await this.exec("git diff HEAD --no-color", {
-      cwd: this.repoDir,
-      timeoutMs: 20_000,
-      maxOutputChars: Infinity,
-    });
+    const baseRef = await this.resolveDiffBaseRef();
+
+    // 优先基于推送基准 ref 生成完整 Unified Diff（同时覆盖本地未推送 commit + 工作区改动 + 新增文件）
+    let diffRes: ExecResult | null = null;
+    if (baseRef) {
+      diffRes = await this.exec(
+        `git -c core.quotepath=false diff ${shellQuote(baseRef)} --no-color`,
+        {
+          cwd: this.repoDir,
+          timeoutMs: 20_000,
+          maxOutputChars: Infinity,
+        }
+      );
+    }
+    if (!diffRes || diffRes.exitCode !== 0) {
+      diffRes = await this.exec("git -c core.quotepath=false diff HEAD --no-color", {
+        cwd: this.repoDir,
+        timeoutMs: 20_000,
+        maxOutputChars: Infinity,
+      });
+    }
     if (diffRes.exitCode !== 0) {
-      diffRes = await this.exec("git diff --no-color", {
+      diffRes = await this.exec("git -c core.quotepath=false diff --no-color", {
         cwd: this.repoDir,
         timeoutMs: 20_000,
         maxOutputChars: Infinity,

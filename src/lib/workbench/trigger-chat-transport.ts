@@ -24,6 +24,7 @@ export interface ActiveTriggerRunHandle {
 export interface TriggerChatTransportOptions {
   onRunStarted?: (info: { threadId: string; runId: string }) => void;
   onRunClosed?: (info: { threadId: string; runId: string }) => void;
+  onStreamTruncated?: (info: { threadId: string; runId: string }) => void;
   onPrBlocked?: (info: {
     threadId: string;
     code: "PR_MERGED" | "PR_CLOSED";
@@ -38,7 +39,9 @@ const STREAM_TIMEOUT_SECONDS = 540;
 const IDLE_RECONNECT_THRESHOLD_MS = (STREAM_TIMEOUT_SECONDS - 15) * 1000;
 const MAX_STREAM_RECONNECTS = 6;
 const RECONNECT_BACKOFF_MS = 1200;
-const TERMINAL_DRAIN_GRACE_MS = 700;
+// Run 正常完成时给予更充裕的尾部排空窗口，避免较大 data-interrupt / finish chunk 在到达前被提前截断
+const COMPLETED_DRAIN_GRACE_MS = 10_000;
+const FAILED_DRAIN_GRACE_MS = 1_500;
 
 function createAbortError(): Error {
   const err = new Error("Stream detached");
@@ -330,6 +333,12 @@ export class TriggerChatTransport
           }
 
           if (!wasDetachedByClient) {
+            if (isRunTerminal && !sawTerminalChunk) {
+              this.options.onStreamTruncated?.({
+                threadId,
+                runId: handle.runId,
+              });
+            }
             if (this.activeRuns.get(threadId)?.runId === handle.runId) {
               this.activeRuns.delete(threadId);
             }
@@ -449,9 +458,12 @@ export class TriggerChatTransport
                   finalize();
                 } else {
                   clearDrainTimer();
+                  const graceMs = run.isCompleted
+                    ? COMPLETED_DRAIN_GRACE_MS
+                    : FAILED_DRAIN_GRACE_MS;
                   drainTimer = setTimeout(() => {
                     finalize(errText);
-                  }, TERMINAL_DRAIN_GRACE_MS);
+                  }, graceMs);
                 }
                 break;
               }
