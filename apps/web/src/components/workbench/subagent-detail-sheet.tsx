@@ -330,7 +330,7 @@ export const SubagentDetailSheet = React.memo(function SubagentDetailSheet({
                 <UsageMetricsInline
                   usage={displayMeta.usage}
                   compact
-                  className="text-[11px]"
+                  className="text-xs"
                 />
               ) : null}
             </div>

@@ -204,7 +204,7 @@ export const SubagentCard = React.memo(function SubagentCard({
                 );
                 if (!speed && !cacheRate) return null;
                 return (
-                  <span className="inline-flex items-center gap-2 font-mono text-[11px] tabular-nums">
+                  <span className="inline-flex items-center gap-2 font-mono text-xs tabular-nums">
                     {speed ? <span>{speed}</span> : null}
                     {cacheRate ? (
                       <span className="text-emerald-600 dark:text-emerald-400">

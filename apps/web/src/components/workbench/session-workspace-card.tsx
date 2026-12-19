@@ -639,20 +639,20 @@ export const SessionWorkspaceCard = React.memo(function SessionWorkspaceCard({
                     className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-muted/70"
                   >
                     <Gauge className="size-[18px] shrink-0 text-sky-500 dark:text-sky-400" />
-                    <span className="flex min-w-0 flex-1 items-center gap-1.5 truncate font-mono text-[12px] tabular-nums">
+                    <span className="flex min-w-0 flex-1 items-center gap-2 truncate font-mono text-sm tabular-nums">
                       {sessionSpeedLabel ? (
                         <span className="shrink-0 font-medium text-foreground">
                           {sessionSpeedLabel}
                         </span>
                       ) : (
-                        <span className="shrink-0 font-sans text-[14px] font-medium text-foreground">
+                        <span className="shrink-0 font-sans text-[15px] font-medium text-foreground">
                           用量统计
                         </span>
                       )}
                       {sessionCacheLabel ? (
                         <span
                           className={cn(
-                            "shrink-0 rounded-full px-1.5 py-0.5 text-[11px] font-medium",
+                            "shrink-0 rounded-full px-2 py-0.5 text-xs font-medium",
                             (sessionUsage.cacheHitRate ?? 0) >= 0.7
                               ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
                               : "bg-muted text-muted-foreground"
@@ -671,25 +671,25 @@ export const SessionWorkspaceCard = React.memo(function SessionWorkspaceCard({
                 </div>
 
                 {metricsExpanded ? (
-                  <div className="mt-1 space-y-2.5 px-3.5 pb-1 text-xs">
+                  <div className="mt-1.5 space-y-3 px-3.5 pb-1.5 text-[13px]">
                     {sessionCachePercent !== null ? (
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between font-mono text-[11px] tabular-nums">
-                          <span className="inline-flex items-center gap-1 text-muted-foreground">
-                            <Database className="size-3" />
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between font-mono text-[13px] tabular-nums">
+                          <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                            <Database className="size-3.5" />
                             Prompt 缓存命中
                           </span>
-                          <span className="font-medium text-emerald-600 dark:text-emerald-400">
+                          <span className="font-semibold text-emerald-600 dark:text-emerald-400">
                             {sessionCacheLabel}
                           </span>
                         </div>
-                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                        <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
                           <div
                             className="h-full rounded-full bg-emerald-500 transition-[width] duration-300"
                             style={{ width: `${sessionCachePercent}%` }}
                           />
                         </div>
-                        <div className="flex items-center justify-between font-mono text-[10px] text-muted-foreground tabular-nums">
+                        <div className="flex items-center justify-between font-mono text-xs text-muted-foreground tabular-nums">
                           <span>
                             命中 {formatCompactTokens(sessionUsage.cachedInputTokens)}
                           </span>
@@ -700,7 +700,7 @@ export const SessionWorkspaceCard = React.memo(function SessionWorkspaceCard({
                       </div>
                     ) : null}
 
-                    <div className="grid grid-cols-2 gap-x-2 gap-y-1 rounded-lg bg-muted/40 px-2.5 py-2 font-mono text-[11px] tabular-nums">
+                    <div className="grid grid-cols-2 gap-x-2.5 gap-y-1.5 rounded-lg bg-muted/40 px-3 py-2.5 font-mono text-[13px] tabular-nums">
                       <span className="text-muted-foreground">平均速率</span>
                       <span className="text-right font-medium text-foreground">
                         {sessionSpeedLabel ?? "—"}

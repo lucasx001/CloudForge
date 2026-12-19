@@ -56,7 +56,7 @@ export const UsageMetricsInline = React.memo(function UsageMetricsInline({
         <div
           tabIndex={0}
           className={cn(
-            "inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded font-mono text-xs text-muted-foreground tabular-nums transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            "inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded font-mono text-[13px] text-muted-foreground tabular-nums transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
             className
           )}
         >
@@ -66,7 +66,7 @@ export const UsageMetricsInline = React.memo(function UsageMetricsInline({
             <>
               {modelLabel ? <span className="opacity-45">·</span> : null}
               <span className="inline-flex items-center gap-1 text-foreground/85">
-                <Gauge className="size-3 shrink-0 text-sky-500 dark:text-sky-400" />
+                <Gauge className="size-3.5 shrink-0 text-sky-500 dark:text-sky-400" />
                 <span>{speedLabel}</span>
               </span>
             </>
@@ -85,7 +85,7 @@ export const UsageMetricsInline = React.memo(function UsageMetricsInline({
                     : "text-foreground/80"
                 )}
               >
-                <Database className="size-3 shrink-0" />
+                <Database className="size-3.5 shrink-0" />
                 <span>缓存 {cacheRateLabel}</span>
               </span>
             </>
@@ -105,7 +105,7 @@ export const UsageMetricsInline = React.memo(function UsageMetricsInline({
           )}
 
           {isLive ? (
-            <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground/80">
+            <span className="inline-flex items-center gap-1 text-xs text-muted-foreground/80">
               <span className="size-1.5 animate-pulse rounded-full bg-sky-500" />
               实时
             </span>
@@ -117,18 +117,18 @@ export const UsageMetricsInline = React.memo(function UsageMetricsInline({
         side="top"
         align="start"
         sideOffset={6}
-        className="max-w-xs flex-col items-stretch gap-1.5 rounded-xl border border-border/70 bg-popover px-3 py-2.5 text-popover-foreground shadow-lg [&>svg]:bg-popover [&>svg]:fill-popover"
+        className="max-w-sm flex-col items-stretch gap-2 rounded-xl border border-border/70 bg-popover px-3.5 py-3 text-popover-foreground shadow-lg [&>svg]:bg-popover [&>svg]:fill-popover"
       >
-        <div className="flex items-center justify-between gap-4 border-b border-border/60 pb-1.5 text-[11px] font-medium text-foreground">
+        <div className="flex items-center justify-between gap-4 border-b border-border/60 pb-1.5 text-[13px] font-medium text-foreground">
           <span>{modelLabel ? `${modelLabel} · 推理统计` : "推理统计"}</span>
           {usage.llmCallCount && usage.llmCallCount > 0 ? (
-            <span className="font-mono text-[10px] text-muted-foreground">
+            <span className="font-mono text-xs text-muted-foreground">
               {usage.llmCallCount} 次调用
             </span>
           ) : null}
         </div>
 
-        <div className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 font-mono text-[11px] tabular-nums">
+        <div className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 font-mono text-[13px] tabular-nums">
           {speedLabel ? (
             <>
               <span className="text-muted-foreground">输出速率</span>
