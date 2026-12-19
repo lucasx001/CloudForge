@@ -62,9 +62,15 @@ export async function inspectTriggerRun(
   try {
     const run = await runs.retrieve(runId);
     const status = String(run.status ?? "");
-    const isCompleted = Boolean(run.isCompleted);
-    const isFailed = Boolean(run.isFailed);
+    const isExpired = status === "EXPIRED";
+    const isCompleted = Boolean(run.isCompleted) && !isExpired;
     const isCancelled = Boolean(run.isCancelled);
+    const isFailed =
+      Boolean(run.isFailed) ||
+      isExpired ||
+      status === "CRASHED" ||
+      status === "SYSTEM_FAILURE" ||
+      status === "TIMED_OUT";
     const isTerminal =
       isCompleted || isFailed || isCancelled || Boolean(run.finishedAt);
     const isActive =
