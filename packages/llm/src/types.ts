@@ -18,6 +18,39 @@ export interface StepTokenUsage {
   totalTokens: number;
 }
 
+export interface StepLlmTiming {
+  startedAt: number;
+  firstTokenAt?: number;
+  finishedAt: number;
+  /** 首 Token 延迟（毫秒），涵盖正文、思考内容或工具调用首个 delta */
+  ttftMs: number;
+  /** 纯解码生成耗时（毫秒，finishedAt - firstTokenAt；极短回复时退化为 totalDurationMs） */
+  generationDurationMs: number;
+  /** 单次 LLM 请求总耗时（毫秒，不含沙箱工具与人工中断） */
+  totalDurationMs: number;
+}
+
+export interface AggregatedTokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  cachedInputTokens?: number;
+  cacheMissInputTokens?: number;
+  cacheCreationInputTokens?: number;
+  /** Prompt 缓存命中率（0 ~ 1 小数，前端按百分比展示） */
+  cacheHitRate?: number;
+  /** 累计 LLM 推理调用次数 */
+  llmCallCount?: number;
+  /** 累计纯解码耗时（毫秒） */
+  generationDurationMs?: number;
+  /** 累计 LLM 请求耗时（毫秒，不含工具执行与人工暂停） */
+  llmTotalDurationMs?: number;
+  /** 首字延迟 TTFT（毫秒，多步调用时为平均值） */
+  ttftMs?: number;
+  /** Token 输出速率（tokens/s，按 outputTokens / (generationDurationMs / 1000) 计算） */
+  outputTokensPerSec?: number;
+}
+
 export interface LlmInvokeParams {
   model: string;
   systemPrompt: string;
@@ -68,4 +101,7 @@ export interface LlmProvider {
 
   /** 提取单条 AIMessage / AIMessageChunk 的 Token 与缓存命中统计 */
   extractMessageUsage(msg: AIMessage | AIMessageChunk): StepTokenUsage | null;
+
+  /** 提取单条 AIMessage / AIMessageChunk 的 LLM 耗时打点（TTFT / 解码耗时） */
+  extractMessageTiming(msg: AIMessage | AIMessageChunk): StepLlmTiming | null;
 }

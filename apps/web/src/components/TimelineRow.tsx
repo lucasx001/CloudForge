@@ -59,6 +59,7 @@ import {
   SubagentCard,
   SubagentGroupCard,
 } from "@/components/workbench/subagent-card";
+import { UsageMetricsInline } from "@/components/workbench/usage-metrics-badge";
 import {
   type AttachmentCategory,
   type SerializedMessageAttachment,
@@ -670,14 +671,20 @@ export const TimelineRow = React.memo(function TimelineRow({
           return null;
         })}
 
-        {!isStreamingMessage && (fullCopyableText || usage) ? (
+        {usage || (!isStreamingMessage && fullCopyableText) ? (
           <MessageToolbar className="mt-1">
-            <div className="font-mono text-xs text-muted-foreground">
-              {usage
-                ? `${modelLabel} · ${usage.inputTokens} in / ${usage.outputTokens} out (${usage.totalTokens} total)`
-                : modelLabel}
-            </div>
-            {fullCopyableText ? (
+            {usage ? (
+              <UsageMetricsInline
+                usage={usage}
+                modelLabel={modelLabel}
+                isLive={isStreamingMessage}
+              />
+            ) : (
+              <div className="font-mono text-xs text-muted-foreground">
+                {modelLabel}
+              </div>
+            )}
+            {!isStreamingMessage && fullCopyableText ? (
               <MessageActions>
                 <MessageAction
                   tooltip={copied ? "已复制" : "复制回复"}

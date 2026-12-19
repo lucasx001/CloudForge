@@ -29,6 +29,12 @@ import {
 import type { SubagentCardData } from "@/lib/chat/types";
 import type { SubagentRole } from "@/lib/code-agent/tools";
 import { cn } from "@/lib/utils";
+import {
+  formatCacheHitRate,
+  formatTokensPerSec,
+  resolveCacheHitRate,
+  resolveOutputTokensPerSec,
+} from "@/lib/workbench/usage-format";
 
 const ROLE_META: Record<
   SubagentRole,
@@ -188,6 +194,26 @@ export const SubagentCard = React.memo(function SubagentCard({
                   {formatSubagentDuration(card.durationMs)}
                 </span>
               ) : null}
+
+              {!isRunning && card.usage ? (() => {
+                const speed = formatTokensPerSec(
+                  resolveOutputTokensPerSec(card.usage)
+                );
+                const cacheRate = formatCacheHitRate(
+                  resolveCacheHitRate(card.usage)
+                );
+                if (!speed && !cacheRate) return null;
+                return (
+                  <span className="inline-flex items-center gap-2 font-mono text-[11px] tabular-nums">
+                    {speed ? <span>{speed}</span> : null}
+                    {cacheRate ? (
+                      <span className="text-emerald-600 dark:text-emerald-400">
+                        缓存 {cacheRate}
+                      </span>
+                    ) : null}
+                  </span>
+                );
+              })() : null}
             </div>
           </div>
         </div>

@@ -22,7 +22,15 @@ import {
   UpdatePlanArgsSchema,
 } from "@/lib/code-agent/tools";
 import type { AgentSubagentRow } from "@cloudforge/db/schema";
-import { extractMessageText } from "@cloudforge/llm/message-utils";
+import {
+  computeCacheHitRate,
+  computeOutputTokensPerSec,
+  createUsageAccumulator,
+  extractMessageText,
+  extractStandardMessageTiming,
+  extractStandardMessageUsage,
+  type UsageAccumulator,
+} from "@cloudforge/llm/message-utils";
 import { cleanTextAcrossProviders } from "@cloudforge/llm/registry";
 import type { SlashCommand } from "@/lib/unified-agent/graph";
 import type { SubagentStatus } from "@/lib/unified-agent/subagent-graph";
@@ -72,7 +80,21 @@ function normalizeSubagentStatus(raw: unknown): SubagentStatus {
 }
 
 export function subagentRowToCardData(row: AgentSubagentRow): SubagentCardData {
-  const totalTokens = (row.input_tokens || 0) + (row.output_tokens || 0);
+  const inputTokens = Math.max(0, row.input_tokens || 0);
+  const cachedInputTokens = Math.min(
+    inputTokens,
+    Math.max(0, row.cached_input_tokens || 0)
+  );
+  const outputTokens = Math.max(0, row.output_tokens || 0);
+  const totalTokens = inputTokens + outputTokens;
+  const generationDurationMs = Math.max(0, row.generation_duration_ms || 0);
+  const ttftMs = Math.max(0, row.ttft_ms || 0);
+  const cacheHitRate = computeCacheHitRate(cachedInputTokens, inputTokens);
+  const outputTokensPerSec = computeOutputTokensPerSec(
+    outputTokens,
+    generationDurationMs
+  );
+
   return {
     subagentId: row.id,
     batchId: row.batch_id || row.id,
@@ -91,9 +113,15 @@ export function subagentRowToCardData(row: AgentSubagentRow): SubagentCardData {
     ...(totalTokens > 0
       ? {
           usage: {
-            inputTokens: row.input_tokens || 0,
-            outputTokens: row.output_tokens || 0,
+            inputTokens,
+            cachedInputTokens,
+            cacheMissInputTokens: Math.max(0, inputTokens - cachedInputTokens),
+            outputTokens,
             totalTokens,
+            ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
+            ...(generationDurationMs > 0 ? { generationDurationMs } : {}),
+            ...(ttftMs > 0 ? { ttftMs } : {}),
+            ...(outputTokensPerSec !== undefined ? { outputTokensPerSec } : {}),
           },
         }
       : {}),
@@ -182,6 +210,10 @@ export function hydrateCheckpointMessages(
   }
 
   let currentAssistant: CloudForgeUIMessage | null = null;
+  let currentUsageAccumulator: UsageAccumulator = createUsageAccumulator();
+  let currentSubagentInputTokens = 0;
+  let currentSubagentCachedInputTokens = 0;
+  let currentSubagentOutputTokens = 0;
   let stepCounter = 0;
 
   const upsertPlanPart = (
@@ -213,9 +245,29 @@ export function hydrateCheckpointMessages(
 
   const flushAssistant = () => {
     if (currentAssistant && currentAssistant.parts.length > 0) {
+      const usageSnapshot = currentUsageAccumulator.snapshot();
+      if (usageSnapshot) {
+        const hasSubagentUsage =
+          currentSubagentInputTokens > 0 || currentSubagentOutputTokens > 0;
+        currentAssistant.metadata = {
+          ...currentAssistant.metadata,
+          usage: hasSubagentUsage
+            ? {
+                ...usageSnapshot,
+                subagentInputTokens: currentSubagentInputTokens,
+                subagentCachedInputTokens: currentSubagentCachedInputTokens,
+                subagentOutputTokens: currentSubagentOutputTokens,
+              }
+            : usageSnapshot,
+        };
+      }
       result.push(currentAssistant);
     }
     currentAssistant = null;
+    currentUsageAccumulator = createUsageAccumulator();
+    currentSubagentInputTokens = 0;
+    currentSubagentCachedInputTokens = 0;
+    currentSubagentOutputTokens = 0;
   };
 
   const ensureAssistant = (idHint: string): CloudForgeUIMessage => {
@@ -229,6 +281,10 @@ export function hydrateCheckpointMessages(
         },
         parts: [],
       };
+      currentUsageAccumulator = createUsageAccumulator();
+      currentSubagentInputTokens = 0;
+      currentSubagentCachedInputTokens = 0;
+      currentSubagentOutputTokens = 0;
     }
     return currentAssistant;
   };
@@ -296,6 +352,20 @@ export function hydrateCheckpointMessages(
 
     if (AIMessage.isInstance(msg)) {
       const target = ensureAssistant(msg.id || `assistant-${threadId}-${i}`);
+      const rawModelName = (
+        msg.response_metadata as { model_name?: unknown } | undefined
+      )?.model_name;
+      if (typeof rawModelName === "string" && rawModelName.trim()) {
+        target.metadata = {
+          ...target.metadata,
+          model: rawModelName.trim(),
+        };
+      }
+      const stepUsage = extractStandardMessageUsage(msg);
+      if (stepUsage) {
+        const stepTiming = extractStandardMessageTiming(msg);
+        currentUsageAccumulator.addStep(stepUsage, stepTiming);
+      }
       const text = cleanTextAcrossProviders(
         extractMessageText(msg.content)
       ).trim();
@@ -418,6 +488,23 @@ export function hydrateCheckpointMessages(
           const syncedPlan = toolPlanSnapshots.get(callId);
 
           if (merged) {
+            if (merged.usage) {
+              currentSubagentInputTokens += Math.max(
+                0,
+                Math.floor(merged.usage.inputTokens || 0)
+              );
+              currentSubagentCachedInputTokens += Math.max(
+                0,
+                Math.floor(merged.usage.cachedInputTokens || 0)
+              );
+              currentSubagentOutputTokens += Math.max(
+                0,
+                Math.floor(merged.usage.outputTokens || 0)
+              );
+              currentUsageAccumulator.addAggregated(merged.usage, {
+                includeTiming: false,
+              });
+            }
             target.parts.push({
               type: "data-subagent",
               id: `subagent-${callId}`,

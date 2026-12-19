@@ -12,8 +12,10 @@ import {
   ChevronUp,
   Clock,
   CloudUpload,
+  Database,
   FileDiff,
   Folder,
+  Gauge,
   GitBranch,
   Loader2,
   Plus,
@@ -35,6 +37,14 @@ import {
 import type { SubagentCardData } from "@/lib/chat/types";
 import type { ChangedFileEntry } from "@cloudforge/sandbox/types";
 import { cn } from "@/lib/utils";
+import {
+  type SessionUsageSummary,
+  formatCacheHitRate,
+  formatCompactTokens,
+  formatExactTokens,
+  formatMetricDuration,
+  formatTokensPerSec,
+} from "@/lib/workbench/usage-format";
 import type { SandboxMeta, SessionItem } from "@/stores/types";
 import {
   useWorkbenchStore,
@@ -96,6 +106,7 @@ export interface SessionWorkspaceCardProps {
   fallbackBranchDiffText?: string;
   fallbackUnpushedCommitCount?: number;
   fallbackRepoContext?: RepoContextSummary | null;
+  sessionUsage?: SessionUsageSummary | null;
 }
 
 export const SessionWorkspaceCard = React.memo(function SessionWorkspaceCard({
@@ -109,9 +120,11 @@ export const SessionWorkspaceCard = React.memo(function SessionWorkspaceCard({
   fallbackBranchDiffText,
   fallbackUnpushedCommitCount,
   fallbackRepoContext = null,
+  sessionUsage = null,
 }: SessionWorkspaceCardProps) {
   const storeApi = useWorkbenchStoreApi();
   const [collapsed, setCollapsed] = useState(false);
+  const [metricsExpanded, setMetricsExpanded] = useState(false);
   const [repoContextExpanded, setRepoContextExpanded] = useState(false);
   const [subagentsExpanded, setSubagentsExpanded] = useState(true);
   const [showAllSubagents, setShowAllSubagents] = useState(false);
@@ -413,6 +426,17 @@ export const SessionWorkspaceCard = React.memo(function SessionWorkspaceCard({
   const filesPanelOpen = rightPanelTab === "files";
   const diffPanelOpen = rightPanelTab === "diff";
 
+  const sessionSpeedLabel = formatTokensPerSec(sessionUsage?.outputTokensPerSec);
+  const sessionCacheLabel = formatCacheHitRate(sessionUsage?.cacheHitRate);
+  const sessionTtftLabel = formatMetricDuration(sessionUsage?.ttftMs);
+  const sessionGenDurationLabel = formatMetricDuration(
+    sessionUsage?.generationDurationMs
+  );
+  const sessionCachePercent =
+    sessionUsage?.cacheHitRate !== undefined
+      ? Math.min(100, Math.max(0, Math.round(sessionUsage.cacheHitRate * 1000) / 10))
+      : null;
+
   return (
     <>
       <div className="pointer-events-none absolute top-3 right-4 z-20 flex flex-col items-end">
@@ -603,6 +627,124 @@ export const SessionWorkspaceCard = React.memo(function SessionWorkspaceCard({
                 </button>
               </div>
             </div>
+
+            {sessionUsage ? (
+              <div className="border-t border-border/60 py-2">
+                <div className="px-2">
+                  <button
+                    type="button"
+                    onClick={() => setMetricsExpanded((prev) => !prev)}
+                    aria-expanded={metricsExpanded}
+                    title="展开或收起会话 Token 速率与缓存命中统计"
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-muted/70"
+                  >
+                    <Gauge className="size-[18px] shrink-0 text-sky-500 dark:text-sky-400" />
+                    <span className="flex min-w-0 flex-1 items-center gap-1.5 truncate font-mono text-[12px] tabular-nums">
+                      {sessionSpeedLabel ? (
+                        <span className="shrink-0 font-medium text-foreground">
+                          {sessionSpeedLabel}
+                        </span>
+                      ) : (
+                        <span className="shrink-0 font-sans text-[14px] font-medium text-foreground">
+                          用量统计
+                        </span>
+                      )}
+                      {sessionCacheLabel ? (
+                        <span
+                          className={cn(
+                            "shrink-0 rounded-full px-1.5 py-0.5 text-[11px] font-medium",
+                            (sessionUsage.cacheHitRate ?? 0) >= 0.7
+                              ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                              : "bg-muted text-muted-foreground"
+                          )}
+                        >
+                          缓存 {sessionCacheLabel}
+                        </span>
+                      ) : null}
+                    </span>
+                    {metricsExpanded ? (
+                      <ChevronDown className="size-4 shrink-0 text-muted-foreground" />
+                    ) : (
+                      <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
+                    )}
+                  </button>
+                </div>
+
+                {metricsExpanded ? (
+                  <div className="mt-1 space-y-2.5 px-3.5 pb-1 text-xs">
+                    {sessionCachePercent !== null ? (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between font-mono text-[11px] tabular-nums">
+                          <span className="inline-flex items-center gap-1 text-muted-foreground">
+                            <Database className="size-3" />
+                            Prompt 缓存命中
+                          </span>
+                          <span className="font-medium text-emerald-600 dark:text-emerald-400">
+                            {sessionCacheLabel}
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                          <div
+                            className="h-full rounded-full bg-emerald-500 transition-[width] duration-300"
+                            style={{ width: `${sessionCachePercent}%` }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between font-mono text-[10px] text-muted-foreground tabular-nums">
+                          <span>
+                            命中 {formatCompactTokens(sessionUsage.cachedInputTokens)}
+                          </span>
+                          <span>
+                            未命中 {formatCompactTokens(sessionUsage.cacheMissInputTokens)}
+                          </span>
+                        </div>
+                      </div>
+                    ) : null}
+
+                    <div className="grid grid-cols-2 gap-x-2 gap-y-1 rounded-lg bg-muted/40 px-2.5 py-2 font-mono text-[11px] tabular-nums">
+                      <span className="text-muted-foreground">平均速率</span>
+                      <span className="text-right font-medium text-foreground">
+                        {sessionSpeedLabel ?? "—"}
+                      </span>
+
+                      {sessionTtftLabel ? (
+                        <>
+                          <span className="text-muted-foreground">平均首字</span>
+                          <span className="text-right text-foreground/90">
+                            {sessionTtftLabel}
+                          </span>
+                        </>
+                      ) : null}
+
+                      {sessionGenDurationLabel ? (
+                        <>
+                          <span className="text-muted-foreground">纯解码耗时</span>
+                          <span className="text-right text-foreground/90">
+                            {sessionGenDurationLabel}
+                          </span>
+                        </>
+                      ) : null}
+
+                      <span className="text-muted-foreground">输入 / 输出</span>
+                      <span className="text-right text-foreground/90">
+                        {formatCompactTokens(sessionUsage.inputTokens)} /{" "}
+                        {formatCompactTokens(sessionUsage.outputTokens)}
+                      </span>
+
+                      <span className="text-muted-foreground">会话总计</span>
+                      <span
+                        title={`${formatExactTokens(sessionUsage.totalTokens)} tokens`}
+                        className="text-right font-medium text-foreground"
+                      >
+                        {formatCompactTokens(sessionUsage.totalTokens)} tok
+                        {sessionUsage.llmCallCount > 0
+                          ? ` · ${sessionUsage.llmCallCount}次`
+                          : ""}
+                      </span>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
 
             {subagentList.length > 0 ? (
               <div className="border-t border-border/60 py-2">

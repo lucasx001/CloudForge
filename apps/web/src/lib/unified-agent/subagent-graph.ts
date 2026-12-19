@@ -35,7 +35,11 @@ import {
 import { upsertAgentSubagent } from "@cloudforge/db";
 import { getLangGraphCheckpointer } from "@cloudforge/db/checkpointer";
 import { DEFAULT_LLM_MODEL } from "@cloudforge/llm/catalog";
-import { extractMessageText } from "@cloudforge/llm/message-utils";
+import {
+  createUsageAccumulator,
+  extractMessageText,
+} from "@cloudforge/llm/message-utils";
+import type { AggregatedTokenUsage } from "@cloudforge/llm/types";
 import {
   cleanTextAcrossProviders,
   resolveLlmModel,
@@ -147,11 +151,7 @@ export type SubagentStatus =
   | "failed"
   | "aborted";
 
-export interface SubagentUsageInfo {
-  inputTokens: number;
-  outputTokens: number;
-  totalTokens: number;
-}
+export type SubagentUsageInfo = AggregatedTokenUsage;
 
 export type SubagentTraceInnerEvent =
   | { kind: "reasoning_delta"; delta: string }
@@ -1211,7 +1211,7 @@ async function runSingleSubagent(params: {
   let mutated = false;
   let finalReport = "";
   let recoveredSandboxId: string | undefined;
-  let usage: SubagentUsageInfo | undefined;
+  const usageAccumulator = createUsageAccumulator();
 
   const redact = (value: string) => redactSecrets(value, secrets);
 
@@ -1392,11 +1392,8 @@ async function runSingleSubagent(params: {
 
         const stepUsage = provider.extractMessageUsage(chunk);
         if (stepUsage) {
-          usage = {
-            inputTokens: (usage?.inputTokens ?? 0) + stepUsage.inputTokens,
-            outputTokens: (usage?.outputTokens ?? 0) + stepUsage.outputTokens,
-            totalTokens: (usage?.totalTokens ?? 0) + stepUsage.totalTokens,
-          };
+          const stepTiming = provider.extractMessageTiming(chunk);
+          usageAccumulator.addStep(stepUsage, stepTiming);
         }
 
         const node =
@@ -1461,6 +1458,7 @@ async function runSingleSubagent(params: {
         : safeReport;
     const summary = buildCompactSummary(clippedReport);
     const durationMs = Date.now() - startedAt;
+    const finalUsage = usageAccumulator.snapshot();
 
     await upsertAgentSubagent({
       id: subagentId,
@@ -1477,8 +1475,11 @@ async function runSingleSubagent(params: {
       toolCallCount,
       mutated,
       durationMs,
-      inputTokens: usage?.inputTokens ?? 0,
-      outputTokens: usage?.outputTokens ?? 0,
+      inputTokens: finalUsage?.inputTokens ?? 0,
+      cachedInputTokens: finalUsage?.cachedInputTokens ?? 0,
+      outputTokens: finalUsage?.outputTokens ?? 0,
+      generationDurationMs: finalUsage?.generationDurationMs ?? 0,
+      ttftMs: finalUsage?.ttftMs ?? 0,
       summary,
       finishedAt: Date.now(),
     }).catch(() => {});
@@ -1492,7 +1493,7 @@ async function runSingleSubagent(params: {
       durationMs,
       mutated,
       summary,
-      ...(usage ? { usage } : {}),
+      ...(finalUsage ? { usage: finalUsage } : {}),
     });
 
     const result: SubagentExecutionResult = {
@@ -1512,7 +1513,7 @@ async function runSingleSubagent(params: {
       mutated,
       report: clippedReport,
       summary,
-      ...(usage ? { usage } : {}),
+      ...(finalUsage ? { usage: finalUsage } : {}),
     };
     params.onSubagentStateChange?.({ kind: "finished", call, result });
 
@@ -1534,6 +1535,8 @@ async function runSingleSubagent(params: {
           : "子代理执行失败"
     );
 
+    const finalUsage = usageAccumulator.snapshot();
+
     await upsertAgentSubagent({
       id: subagentId,
       threadId: parentThreadId,
@@ -1549,8 +1552,11 @@ async function runSingleSubagent(params: {
       toolCallCount,
       mutated,
       durationMs,
-      inputTokens: usage?.inputTokens ?? 0,
-      outputTokens: usage?.outputTokens ?? 0,
+      inputTokens: finalUsage?.inputTokens ?? 0,
+      cachedInputTokens: finalUsage?.cachedInputTokens ?? 0,
+      outputTokens: finalUsage?.outputTokens ?? 0,
+      generationDurationMs: finalUsage?.generationDurationMs ?? 0,
+      ttftMs: finalUsage?.ttftMs ?? 0,
       errorText,
       finishedAt: Date.now(),
     }).catch(() => {});
@@ -1565,7 +1571,7 @@ async function runSingleSubagent(params: {
       mutated,
       summary: "",
       errorText,
-      ...(usage ? { usage } : {}),
+      ...(finalUsage ? { usage: finalUsage } : {}),
     });
 
     const result: SubagentExecutionResult = {
@@ -1586,7 +1592,7 @@ async function runSingleSubagent(params: {
       report: `子代理 [${call.role}]「${call.title}」执行${status === "aborted" ? "已中止" : "失败"}：${errorText}`,
       summary: "",
       errorText,
-      ...(usage ? { usage } : {}),
+      ...(finalUsage ? { usage: finalUsage } : {}),
     };
     params.onSubagentStateChange?.({ kind: "finished", call, result });
 

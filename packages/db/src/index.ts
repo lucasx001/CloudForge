@@ -820,7 +820,10 @@ export async function upsertAgentSubagent(params: {
   mutated?: boolean;
   durationMs?: number;
   inputTokens?: number;
+  cachedInputTokens?: number;
   outputTokens?: number;
+  generationDurationMs?: number;
+  ttftMs?: number;
   summary?: string | null;
   errorText?: string | null;
   finishedAt?: number | null;
@@ -851,7 +854,10 @@ export async function upsertAgentSubagent(params: {
       mutated: params.mutated ? 1 : 0,
       duration_ms: params.durationMs ?? 0,
       input_tokens: params.inputTokens ?? 0,
+      cached_input_tokens: params.cachedInputTokens ?? 0,
       output_tokens: params.outputTokens ?? 0,
+      generation_duration_ms: params.generationDurationMs ?? 0,
+      ttft_ms: params.ttftMs ?? 0,
       summary: params.summary ?? null,
       error_text: params.errorText ?? null,
       created_at: now,
@@ -872,7 +878,10 @@ export async function upsertAgentSubagent(params: {
         mutated: params.mutated ? 1 : 0,
         duration_ms: params.durationMs ?? 0,
         input_tokens: params.inputTokens ?? 0,
+        cached_input_tokens: params.cachedInputTokens ?? 0,
         output_tokens: params.outputTokens ?? 0,
+        generation_duration_ms: params.generationDurationMs ?? 0,
+        ttft_ms: params.ttftMs ?? 0,
         summary:
           params.summary !== undefined
             ? params.summary

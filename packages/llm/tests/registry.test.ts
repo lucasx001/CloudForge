@@ -40,6 +40,9 @@ function createStubProvider(
     extractMessageUsage() {
       return null;
     },
+    extractMessageTiming() {
+      return null;
+    },
     ...overrides,
   };
 }

@@ -21,6 +21,10 @@ import {
   fetchConversationDetail,
   shouldRetryConversationQuery,
 } from "@/lib/workbench/conversation-query";
+import {
+  aggregateSessionUsage,
+  computeMessagesUsageSignature,
+} from "@/lib/workbench/usage-format";
 import { useWorkbenchStore } from "@/stores/workbench-store-provider";
 
 const CONVERSATION_STALE_TIME_MS = 30_000;
@@ -199,6 +203,21 @@ export function ConversationRouteView() {
     document.title = `${label} · CloudForge`;
   }, [data?.session, sidebarSession]);
 
+  const displayMessages =
+    messages.length > 0 || isStreamingThisThread
+      ? messages
+      : (data?.messages ?? []);
+
+  // 仅当某条消息的 metadata.usage 变化时才重算会话级聚合，确保单步吐字期间 SessionWorkspaceCard 零多余重渲染
+  const usageSignature = computeMessagesUsageSignature(displayMessages);
+  const displayMessagesRef = useRef(displayMessages);
+  displayMessagesRef.current = displayMessages;
+  const sessionUsage = useMemo(
+    () => aggregateSessionUsage(displayMessagesRef.current),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [usageSignature]
+  );
+
   if (authLoaded && !hasUser) {
     return <HomeRouteView />;
   }
@@ -266,13 +285,6 @@ export function ConversationRouteView() {
     // 正在流式运行的会话直接走活 Chat 实例渲染，不显示骨架屏；仅首次冷加载展示骨架屏
     timelineSlot = <ConversationLoading />;
   } else {
-    // `useChat({ chat: activeChat })` 已按 routeThreadId 同步绑定对应 Chat 实例，
-    // 优先展示活 Chat 实例的实时 messages，未填充时兜底展示 QueryCache 的 messages
-    const displayMessages =
-      messages.length > 0 || isStreamingThisThread
-        ? messages
-        : (data?.messages ?? []);
-
     const isHydratedForRoute = activeThreadId === threadId;
     const overridePendingInterrupt = isHydratedForRoute
       ? undefined
@@ -320,6 +332,7 @@ export function ConversationRouteView() {
           fallbackBranchDiffText={data?.branchDiff}
           fallbackUnpushedCommitCount={data?.unpushedCommitCount}
           fallbackRepoContext={data?.repoContext ?? null}
+          sessionUsage={sessionUsage}
         />
         {timelineSlot}
         <PromptComposer

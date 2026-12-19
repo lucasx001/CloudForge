@@ -14,6 +14,7 @@ import {
   getAgentTaskById,
   updateAgentTaskStatus,
 } from "@cloudforge/db";
+import { createUsageAccumulator } from "@cloudforge/llm/message-utils";
 import { getAllLlmSecrets, resolveLlmTarget } from "@cloudforge/llm/registry";
 import { redactSecrets } from "@cloudforge/sandbox/types";
 import {
@@ -94,7 +95,39 @@ export function createUnifiedAgentUiStream({
       let interrupted = false;
       let createdPr = false;
       let turnMode: AgentTurnMode | undefined;
-      let usage: UsageInfo | undefined;
+      const usageAccumulator = createUsageAccumulator();
+      let subagentInputTokens = 0;
+      let subagentCachedInputTokens = 0;
+      let subagentOutputTokens = 0;
+
+      const buildUsageSnapshot = (): UsageInfo | undefined => {
+        const base = usageAccumulator.snapshot();
+        if (!base) return undefined;
+        const hasSubagentUsage =
+          subagentInputTokens > 0 || subagentOutputTokens > 0;
+        return hasSubagentUsage
+          ? {
+              ...base,
+              subagentInputTokens,
+              subagentCachedInputTokens,
+              subagentOutputTokens,
+            }
+          : base;
+      };
+
+      const emitUsageMetadata = () => {
+        const snapshot = buildUsageSnapshot();
+        if (!snapshot) return;
+        writer.write({
+          type: "message-metadata",
+          messageMetadata: {
+            model: modelId,
+            threadId,
+            ...(turnMode ? { turnMode } : {}),
+            usage: snapshot,
+          },
+        });
+      };
 
       // Track open text/reasoning blocks so tool calls & structured cards interleave in exact order
       let activeTextId: string | null = null;
@@ -481,14 +514,23 @@ export function createUnifiedAgentUiStream({
                 });
               }
               if (customEvent.usage) {
-                usage = {
-                  inputTokens:
-                    (usage?.inputTokens ?? 0) + customEvent.usage.inputTokens,
-                  outputTokens:
-                    (usage?.outputTokens ?? 0) + customEvent.usage.outputTokens,
-                  totalTokens:
-                    (usage?.totalTokens ?? 0) + customEvent.usage.totalTokens,
-                };
+                subagentInputTokens += Math.max(
+                  0,
+                  Math.floor(customEvent.usage.inputTokens || 0)
+                );
+                subagentCachedInputTokens += Math.max(
+                  0,
+                  Math.floor(customEvent.usage.cachedInputTokens || 0)
+                );
+                subagentOutputTokens += Math.max(
+                  0,
+                  Math.floor(customEvent.usage.outputTokens || 0)
+                );
+                // 并行子代理仅合并 Token 与缓存命中统计，不混入主 Agent 的解码耗时，保持主链路 tok/s 口径纯净
+                usageAccumulator.addAggregated(customEvent.usage, {
+                  includeTiming: false,
+                });
+                emitUsageMetadata();
               }
               continue;
             }
@@ -527,11 +569,10 @@ export function createUnifiedAgentUiStream({
 
             const stepUsage = provider.extractMessageUsage(chunk);
             if (stepUsage) {
-              usage = {
-                inputTokens: stepUsage.inputTokens,
-                outputTokens: stepUsage.outputTokens,
-                totalTokens: stepUsage.totalTokens,
-              };
+              const stepTiming = provider.extractMessageTiming(chunk);
+              if (usageAccumulator.addStep(stepUsage, stepTiming)) {
+                emitUsageMetadata();
+              }
             }
 
             if (node === "agent") {
@@ -625,6 +666,7 @@ export function createUnifiedAgentUiStream({
           });
         }
 
+        const finalUsage = buildUsageSnapshot();
         writer.write({
           type: "finish",
           finishReason: "stop",
@@ -632,7 +674,7 @@ export function createUnifiedAgentUiStream({
             model: modelId,
             threadId,
             ...(turnMode ? { turnMode } : {}),
-            ...(usage ? { usage } : {}),
+            ...(finalUsage ? { usage: finalUsage } : {}),
           },
         });
       } catch (err) {
