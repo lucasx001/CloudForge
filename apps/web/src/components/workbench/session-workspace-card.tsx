@@ -2,16 +2,21 @@
 
 import type { RepoContextSummary } from "@cloudforge/repo-context";
 import {
+  AlertCircle,
+  Ban,
   BookOpen,
+  Bot,
   Check,
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Clock,
   CloudUpload,
   FileDiff,
   Folder,
   GitBranch,
   Loader2,
+  Plus,
   Server,
 } from "lucide-react";
 import React, {
@@ -23,6 +28,11 @@ import React, {
 } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { CommitPushDialog } from "@/components/workbench/commit-push-dialog";
+import {
+  formatSubagentDuration,
+  getSubagentRoleMeta,
+} from "@/components/workbench/subagent-card";
+import type { SubagentCardData } from "@/lib/chat/types";
 import type { ChangedFileEntry } from "@cloudforge/sandbox/types";
 import { cn } from "@/lib/utils";
 import type { SandboxMeta, SessionItem } from "@/stores/types";
@@ -30,6 +40,20 @@ import {
   useWorkbenchStore,
   useWorkbenchStoreApi,
 } from "@/stores/workbench-store-provider";
+
+const EMPTY_SUBAGENTS_MAP: Record<string, SubagentCardData> = {};
+const DEFAULT_VISIBLE_SUBAGENTS = 5;
+
+function formatCompactSubagentTime(card: SubagentCardData): string {
+  if (card.status === "running") return "运行中";
+  if (card.status === "queued") return "排队中";
+  if (!card.durationMs || card.durationMs < 1000) return "<1s";
+  const seconds = Math.round(card.durationMs / 1000);
+  if (seconds < 60) return `${seconds}s`;
+  const mins = Math.floor(seconds / 60);
+  if (mins >= 1) return `${mins}m`;
+  return formatSubagentDuration(card.durationMs);
+}
 
 function countUnifiedDiffLineStats(diff: string): {
   additions: number;
@@ -89,6 +113,8 @@ export const SessionWorkspaceCard = React.memo(function SessionWorkspaceCard({
   const storeApi = useWorkbenchStoreApi();
   const [collapsed, setCollapsed] = useState(false);
   const [repoContextExpanded, setRepoContextExpanded] = useState(false);
+  const [subagentsExpanded, setSubagentsExpanded] = useState(true);
+  const [showAllSubagents, setShowAllSubagents] = useState(false);
   const [commitDialogOpen, setCommitDialogOpen] = useState(false);
   const [copiedField, setCopiedField] = useState<"sandbox" | "branch" | null>(
     null
@@ -116,6 +142,8 @@ export const SessionWorkspaceCard = React.memo(function SessionWorkspaceCard({
     storeBranchDiffText,
     storeUnpushedCommitCount,
     storeRepoContext,
+    subagentsMap,
+    inspectedSubagentId,
     sessionInitStatus,
     rightPanelTab,
   } = useWorkbenchStore(
@@ -132,6 +160,8 @@ export const SessionWorkspaceCard = React.memo(function SessionWorkspaceCard({
       storeBranchDiffText: s.branchDiffText,
       storeUnpushedCommitCount: s.unpushedCommitCount,
       storeRepoContext: s.repoContextByThread[threadId] ?? null,
+      subagentsMap: s.subagentsByThread[threadId] ?? EMPTY_SUBAGENTS_MAP,
+      inspectedSubagentId: s.inspectedSubagentIdByThread[threadId] ?? null,
       sessionInitStatus: s.sessionInitStatus,
       rightPanelTab: s.rightPanelTabByThread[threadId] ?? null,
     }))
@@ -272,6 +302,36 @@ export const SessionWorkspaceCard = React.memo(function SessionWorkspaceCard({
     storeApi.getState().toggleRightPanelTab("diff", threadId);
   }, [storeApi, threadId]);
 
+  const subagentList = useMemo(
+    () => Object.values(subagentsMap).reverse(),
+    [subagentsMap]
+  );
+  const runningSubagentCount = useMemo(
+    () =>
+      subagentList.filter(
+        (item) => item.status === "running" || item.status === "queued"
+      ).length,
+    [subagentList]
+  );
+  const visibleSubagents = useMemo(
+    () =>
+      showAllSubagents
+        ? subagentList
+        : subagentList.slice(0, DEFAULT_VISIBLE_SUBAGENTS),
+    [showAllSubagents, subagentList]
+  );
+  const hiddenSubagentCount = Math.max(
+    0,
+    subagentList.length - visibleSubagents.length
+  );
+
+  const handleInspectSubagent = useCallback(
+    (card: SubagentCardData) => {
+      storeApi.getState().openSubagentInspector(card.subagentId, card, threadId);
+    },
+    [storeApi, threadId]
+  );
+
   const repoContext = storeRepoContext ?? fallbackRepoContext ?? null;
   const hasRepoContext = Boolean(
     repoContext &&
@@ -377,10 +437,10 @@ export const SessionWorkspaceCard = React.memo(function SessionWorkspaceCard({
             {hasChanges ? (
               <span className="flex items-center gap-1.5 font-mono text-[13px] tabular-nums">
                 <span className="text-emerald-600 dark:text-emerald-400">
-                  +{diffStats.additions.toLocaleString()}
+                  +{diffStats.additions.toLocaleString("en-US")}
                 </span>
                 <span className="text-rose-600 dark:text-rose-400">
-                  -{diffStats.deletions.toLocaleString()}
+                  -{diffStats.deletions.toLocaleString("en-US")}
                 </span>
               </span>
             ) : null}
@@ -529,10 +589,10 @@ export const SessionWorkspaceCard = React.memo(function SessionWorkspaceCard({
                   {hasChanges ? (
                     <span className="flex shrink-0 items-center gap-1.5 font-mono text-[13px] tabular-nums">
                       <span className="font-medium text-emerald-600 dark:text-emerald-400">
-                        +{diffStats.additions.toLocaleString()}
+                        +{diffStats.additions.toLocaleString("en-US")}
                       </span>
                       <span className="font-medium text-rose-600 dark:text-rose-400">
-                        -{diffStats.deletions.toLocaleString()}
+                        -{diffStats.deletions.toLocaleString("en-US")}
                       </span>
                     </span>
                   ) : (
@@ -543,6 +603,118 @@ export const SessionWorkspaceCard = React.memo(function SessionWorkspaceCard({
                 </button>
               </div>
             </div>
+
+            {subagentList.length > 0 ? (
+              <div className="border-t border-border/60 py-2">
+                <div className="px-2">
+                  <button
+                    type="button"
+                    onClick={() => setSubagentsExpanded((prev) => !prev)}
+                    aria-expanded={subagentsExpanded}
+                    title="展开或收起子代理执行列表"
+                    className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-muted/70"
+                  >
+                    <Bot className="size-[18px] shrink-0 text-muted-foreground" />
+                    <span className="flex min-w-0 flex-1 items-baseline gap-1.5 truncate">
+                      <span className="shrink-0 font-medium">子代理</span>
+                      <span className="truncate text-[12px] text-muted-foreground">
+                        {subagentList.length} 个
+                      </span>
+                    </span>
+                    {runningSubagentCount > 0 ? (
+                      <span className="shrink-0 rounded-full bg-cyan-500/15 px-1.5 py-0.5 text-[11px] font-medium text-cyan-700 dark:text-cyan-300">
+                        {runningSubagentCount} 运行中
+                      </span>
+                    ) : null}
+                    {subagentsExpanded ? (
+                      <ChevronDown className="size-4 shrink-0 text-muted-foreground" />
+                    ) : (
+                      <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
+                    )}
+                  </button>
+                </div>
+
+                {subagentsExpanded ? (
+                  <div className="mt-0.5 max-h-60 space-y-0.5 overflow-y-auto px-2">
+                    {visibleSubagents.map((item) => {
+                      const roleMeta = getSubagentRoleMeta(item.role);
+                      const RoleIcon = roleMeta.icon;
+                      const isActive =
+                        rightPanelTab === "subagent" &&
+                        inspectedSubagentId === item.subagentId;
+                      return (
+                        <button
+                          key={item.subagentId}
+                          type="button"
+                          onClick={() => handleInspectSubagent(item)}
+                          title={[
+                            `[${roleMeta.label}] ${item.title}`,
+                            item.model,
+                            item.durationMs > 0
+                              ? formatSubagentDuration(item.durationMs)
+                              : null,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                          className={cn(
+                            "flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-muted/70",
+                            isActive && "bg-muted/85 text-foreground"
+                          )}
+                        >
+                          <span className="flex size-5 shrink-0 items-center justify-center rounded-md border border-border/70 bg-background/70">
+                            {item.status === "running" ? (
+                              <Loader2 className="size-3.5 animate-spin text-cyan-500" />
+                            ) : item.status === "queued" ? (
+                              <Clock className="size-3.5 text-muted-foreground" />
+                            ) : item.status === "failed" ? (
+                              <AlertCircle className="size-3.5 text-rose-500" />
+                            ) : item.status === "aborted" ? (
+                              <Ban className="size-3.5 text-amber-500" />
+                            ) : (
+                              <RoleIcon className="size-3.5 text-foreground/80" />
+                            )}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-foreground">
+                            {item.title}
+                          </span>
+                          <span
+                            className={cn(
+                              "shrink-0 font-mono text-xs tabular-nums",
+                              item.status === "running"
+                                ? "text-cyan-600 dark:text-cyan-400"
+                                : "text-muted-foreground"
+                            )}
+                          >
+                            {formatCompactSubagentTime(item)}
+                          </span>
+                        </button>
+                      );
+                    })}
+
+                    {hiddenSubagentCount > 0 ? (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllSubagents(true)}
+                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+                      >
+                        <Plus className="size-3.5 shrink-0" />
+                        <span>展开更多 {hiddenSubagentCount} 个</span>
+                      </button>
+                    ) : showAllSubagents &&
+                      subagentList.length > DEFAULT_VISIBLE_SUBAGENTS ? (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllSubagents(false)}
+                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+                      >
+                        <ChevronUp className="size-3.5 shrink-0" />
+                        <span>收起部分子代理</span>
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
 
             {hasRepoContext && repoContext ? (
               <div className="border-t border-border/60 py-2">

@@ -29,13 +29,17 @@ export default function RootLayout({
   return (
     <html
       lang="zh-CN"
+      suppressHydrationWarning
       className={cn(
         "font-serif",
         robotoSlab.variable,
         publicSansHeading.variable
       )}
     >
-      <body className="h-screen w-screen overflow-hidden bg-background text-foreground antialiased">
+      <body
+        suppressHydrationWarning
+        className="h-screen w-screen overflow-hidden bg-background text-foreground antialiased"
+      >
         <QueryProvider>
           <TooltipProvider>{children}</TooltipProvider>
         </QueryProvider>

@@ -48,6 +48,7 @@ import {
 } from "@/stores/workbench-store-provider";
 
 const EMPTY_SUBAGENT_MAP: Record<string, SubagentCardData> = {};
+const EMPTY_LIVE_TRACES_MAP: Record<string, SubagentLiveTraceState> = {};
 
 function buildLiveTraceMessage(
   subagentId: string,
@@ -156,7 +157,8 @@ export const SubagentDetailSheet = React.memo(function SubagentDetailSheet({
       useShallow((s) => ({
         inspectedSubagentId: s.inspectedSubagentIdByThread[threadId] ?? null,
         subagentsMap: s.subagentsByThread[threadId] ?? EMPTY_SUBAGENT_MAP,
-        liveTracesMap: s.liveSubagentTracesByThread[threadId] ?? {},
+        liveTracesMap:
+          s.liveSubagentTracesByThread[threadId] ?? EMPTY_LIVE_TRACES_MAP,
       }))
     );
 
