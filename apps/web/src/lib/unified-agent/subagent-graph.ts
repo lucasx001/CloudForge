@@ -1,0 +1,1603 @@
+import {
+  AIMessage,
+  AIMessageChunk,
+  type BaseMessage,
+  HumanMessage,
+  ToolMessage,
+} from "@langchain/core/messages";
+import type { StructuredToolInterface } from "@langchain/core/tools";
+import {
+  END,
+  type LangGraphRunnableConfig,
+  MessagesValue,
+  START,
+  StateGraph,
+  StateSchema,
+} from "@langchain/langgraph";
+import { z } from "zod";
+import {
+  type LoadedSkillResult,
+  type RepoContextIndex,
+  applyFileToolRepoContext,
+  formatSubagentRepoContextBrief,
+  loadSkillDocument,
+  matchNestedInstructionsForPath,
+  matchPathScopedRulesForPath,
+} from "@cloudforge/repo-context";
+import {
+  LoadSkillArgsSchema,
+  type SubagentModelTier,
+  type SubagentRole,
+  SubagentRoleSchema,
+  createSubagentTools,
+  isReadOnlySubagentRole,
+} from "@/lib/code-agent/tools";
+import { upsertAgentSubagent } from "@cloudforge/db";
+import { getLangGraphCheckpointer } from "@cloudforge/db/checkpointer";
+import { DEFAULT_LLM_MODEL } from "@cloudforge/llm/catalog";
+import { extractMessageText } from "@cloudforge/llm/message-utils";
+import {
+  cleanTextAcrossProviders,
+  resolveLlmModel,
+  resolveLlmTarget,
+} from "@cloudforge/llm/registry";
+import { createSandboxRepoAdapter } from "@/lib/repo-context/sandbox-adapter";
+import {
+  type SandboxSession,
+  isSandboxNotFoundError,
+  isVirtualAttachmentPath,
+  redactSecrets,
+  truncateOutput,
+} from "@cloudforge/sandbox/types";
+
+export const RepoContextIndexSchema: z.ZodType<RepoContextIndex> = z.object({
+  version: z.literal(1),
+  discoveredAt: z.string(),
+  rootInstructions: z.array(
+    z.object({
+      path: z.string(),
+      kind: z.enum(["agents", "agents_override", "claude", "claude_local"]),
+      charCount: z.number(),
+      includedChars: z.number(),
+      truncated: z.boolean(),
+      importedPaths: z.array(z.string()),
+    })
+  ),
+  nestedInstructions: z.array(
+    z.object({
+      path: z.string(),
+      dir: z.string(),
+      kind: z.enum(["agents", "agents_override", "claude"]),
+    })
+  ),
+  pathScopedRules: z.array(
+    z.object({
+      path: z.string(),
+      description: z.string().optional(),
+      globs: z.array(z.string()),
+    })
+  ),
+  skills: z.array(
+    z.object({
+      name: z.string(),
+      description: z.string(),
+      skillFile: z.string(),
+      skillDir: z.string(),
+      source: z.enum(["agents", "claude", "codex", "cursor"]),
+      globs: z.array(z.string()),
+      userInvocable: z.boolean(),
+      disableModelInvocation: z.boolean(),
+      realPath: z.string().optional(),
+      supportingDirs: z.array(z.string()),
+      supportingFileCount: z.number(),
+      license: z.string().optional(),
+      compatibility: z.string().optional(),
+      metadata: z.record(z.string(), z.unknown()).optional(),
+    })
+  ),
+  skillCatalogTruncated: z.boolean(),
+  warnings: z.array(z.string()),
+});
+
+export function formatLoadedSkillOutput(result: LoadedSkillResult): string {
+  if (!result.found) {
+    return result.error;
+  }
+  const header =
+    result.mode === "reference"
+      ? `[Skill 参考文件] ${result.skill.name} · ${result.path}`
+      : `[Skill 主文档] ${result.skill.name}（来源：${result.skill.source} · ${result.path}）`;
+  const parts = [header, "", result.content];
+  if (result.mode === "skill" && result.supportingFiles.length > 0) {
+    const listed = result.supportingFiles
+      .slice(0, 40)
+      .map((f) => `- \`${f}\``)
+      .join("\n");
+    const extra =
+      result.supportingFiles.length > 40
+        ? `\n- ...（共 ${result.supportingFiles.length} 个支持文件）`
+        : "";
+    parts.push(
+      "",
+      `支持文件（可调用 \`load_skill({ name: "${result.skill.name}", reference: "<相对路径>" })\` 按需读取）：\n${listed}${extra}`
+    );
+  }
+  return parts.join("\n");
+}
+
+export const MAX_CONCURRENT_SUBAGENTS = 3;
+export const MAX_SUBAGENTS_PER_BATCH = 4;
+export const DEFAULT_SUBAGENT_MAX_STEPS = 24;
+export const SUBAGENT_TIMEOUT_MS = 5 * 60 * 1000;
+export const MAX_SUBAGENT_REPORT_CHARS = 12_000;
+const TRACE_DELTA_FLUSH_MS = 150;
+
+export type SubagentStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "aborted";
+
+export interface SubagentUsageInfo {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+}
+
+export type SubagentTraceInnerEvent =
+  | { kind: "reasoning_delta"; delta: string }
+  | { kind: "text_delta"; delta: string }
+  | {
+      kind: "tool_start";
+      callId: string;
+      name: string;
+      args: Record<string, unknown>;
+      step: number;
+    }
+  | {
+      kind: "tool_end";
+      callId: string;
+      name: string;
+      output: string;
+      durationMs: number;
+      isError: boolean;
+    };
+
+export type SubagentParentCustomEvent =
+  | {
+      type: "subagent_start";
+      subagentId: string;
+      batchId: string;
+      role: SubagentRole;
+      title: string;
+      prompt: string;
+      scopePaths: string[];
+      model: string;
+    }
+  | {
+      type: "subagent_progress";
+      subagentId: string;
+      status: "queued" | "running";
+      stepCount: number;
+      toolCallCount: number;
+      currentAction: string;
+      elapsedMs: number;
+    }
+  | {
+      type: "subagent_trace_event";
+      subagentId: string;
+      event: SubagentTraceInnerEvent;
+    }
+  | {
+      type: "subagent_end";
+      subagentId: string;
+      status: "completed" | "failed" | "aborted";
+      stepCount: number;
+      toolCallCount: number;
+      durationMs: number;
+      mutated: boolean;
+      summary: string;
+      errorText?: string;
+      usage?: SubagentUsageInfo;
+    };
+
+export interface PendingSubagentCall {
+  callId: string;
+  role: SubagentRole;
+  title: string;
+  prompt: string;
+  scopePaths: string[];
+  modelTier?: SubagentModelTier;
+  skills?: string[];
+}
+
+export interface SubagentExecutionResult {
+  callId: string;
+  batchId: string;
+  role: SubagentRole;
+  title: string;
+  prompt: string;
+  scopePaths: string[];
+  model: string;
+  status: "completed" | "failed" | "aborted";
+  stepCount: number;
+  toolCallCount: number;
+  durationMs: number;
+  mutated: boolean;
+  report: string;
+  summary: string;
+  errorText?: string;
+  usage?: SubagentUsageInfo;
+}
+
+type SubagentInternalEvent =
+  | {
+      type: "sub_progress";
+      stepCount: number;
+      toolCallCount: number;
+      currentAction: string;
+    }
+  | {
+      type: "sub_tool_start";
+      callId: string;
+      name: string;
+      args: Record<string, unknown>;
+      step: number;
+      currentAction: string;
+    }
+  | {
+      type: "sub_tool_end";
+      callId: string;
+      name: string;
+      output: string;
+      durationMs: number;
+      isError: boolean;
+    };
+
+interface SubagentConfigurable {
+  thread_id?: string;
+  model?: string;
+  ensureSandbox?: (opts?: {
+    skipReuse?: boolean;
+  }) => Promise<{ session: SandboxSession; sandboxId: string }>;
+  getSession?: () => Promise<SandboxSession>;
+}
+
+const READ_ONLY_TOOL_NAMES = new Set([
+  "list_files",
+  "search_code",
+  "read_file",
+  "load_skill",
+]);
+
+function parseEnvInt(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number
+): number {
+  const parsed = Number.parseInt(raw?.trim() ?? "", 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(Math.max(parsed, min), max);
+}
+
+export function resolveSubagentMaxSteps(): number {
+  return parseEnvInt(
+    process.env.SUBAGENT_MAX_STEPS,
+    DEFAULT_SUBAGENT_MAX_STEPS,
+    4,
+    100
+  );
+}
+
+export function buildSubagentThreadId(
+  parentThreadId: string,
+  subagentId: string
+): string {
+  return `${parentThreadId}::sub::${subagentId}`;
+}
+
+export function resolveSubagentModel(
+  parentModel: string,
+  role: SubagentRole,
+  modelTier?: SubagentModelTier
+): string {
+  const effectiveTier: SubagentModelTier =
+    modelTier ?? (role === "explore" ? "fast" : "inherit");
+  if (effectiveTier === "fast") {
+    return process.env.SUBAGENT_FAST_MODEL?.trim() || DEFAULT_LLM_MODEL;
+  }
+  return resolveLlmModel(parentModel);
+}
+
+function summarizeSubagentAction(
+  toolName: string,
+  args: Record<string, unknown>
+): string {
+  if (toolName === "read_file" && typeof args.path === "string") {
+    return `正在读取 ${args.path}`;
+  }
+  if (toolName === "search_code" && typeof args.query === "string") {
+    return `正在搜索 "${args.query.slice(0, 40)}"`;
+  }
+  if (toolName === "list_files") {
+    const dir =
+      typeof args.directory === "string" && args.directory.trim()
+        ? args.directory.trim()
+        : ".";
+    return `正在列出目录 ${dir}`;
+  }
+  if (toolName === "edit_file" && typeof args.path === "string") {
+    return `正在编辑 ${args.path}`;
+  }
+  if (toolName === "write_file" && typeof args.path === "string") {
+    return `正在写入 ${args.path}`;
+  }
+  if (toolName === "run_command" && typeof args.command === "string") {
+    return `正在执行 ${args.command.slice(0, 48)}`;
+  }
+  if (toolName === "git_diff") {
+    return "正在检查 git_diff";
+  }
+  if (toolName === "load_skill" && typeof args.name === "string") {
+    const ref =
+      typeof args.reference === "string" && args.reference.trim()
+        ? ` (${args.reference.trim()})`
+        : "";
+    return `正在加载 Skill ${args.name}${ref}`;
+  }
+  return `正在调用 ${toolName}`;
+}
+
+function buildCompactSummary(report: string): string {
+  const cleaned = report.replace(/\r\n/g, "\n").trim();
+  if (!cleaned) return "";
+  if (cleaned.length <= 360) return cleaned;
+  return `${cleaned.slice(0, 357).trimEnd()}...`;
+}
+
+function isAbortError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return (
+    err.name === "AbortError" ||
+    err.message.toLowerCase().includes("aborted")
+  );
+}
+
+const SUBAGENT_PROMPTS: Record<SubagentRole, string> = {
+  explore: [
+    "你是 CloudForge 的只读代码探索子代理（role: explore），由主 Agent 派发，在隔离上下文中工作，不直接面向终端用户。",
+    "工作原则：",
+    "1. 严格只读：仅使用 `list_files`、`search_code`、`read_file`、`load_skill` 聚焦调查分配的目标与 `scopePaths`，避免无关目录扫描。",
+    "2. 遵循仓库规范：认真遵守任务说明书中的仓库规范与读取文件时注入的 `<system-reminder source=\"cloudforge-repo-context\">`；若涉及特定领域 Skill，可调用 `load_skill` 获取约定。",
+    "3. 高效并行：同一步可并发发出多个只读工具调用以缩短调研时间。",
+    "4. 严禁臆造：所有结论必须基于实际读取到的代码文件与行号。",
+    "5. 结构化输出：完成调研后直接输出紧凑、高信息密度的 Markdown 报告，包含：",
+    "   - **核心结论**：直接回答主 Agent 关心的问题",
+    "   - **关键文件与符号**：列出真实文件路径、关键函数/类型与行号范围",
+    "   - **架构/依赖发现**：数据流、约定、约束或边界条件",
+    "   - **待澄清或风险点**（如有）：若发现需求歧义或潜在隐患，明确标注交由主 Agent 决策",
+  ].join("\n"),
+
+  reviewer: [
+    "你是 CloudForge 的只读代码评审子代理（role: reviewer），由主 Agent 派发，在隔离上下文中工作，不直接面向终端用户。",
+    "工作原则：",
+    "1. 严格只读：使用 `list_files`、`search_code`、`read_file`、`load_skill` 审查目标代码、调用链与边界条件。",
+    "2. 对齐仓库规范：评审时务必对照任务说明书中的仓库规范、嵌套规则与匹配的 Skills（必要时调用 `load_skill` 读取具体规则）检查违规点。",
+    "3. 关注真实风险：重点排查逻辑 Bug、并发竞态、空值/异常处理、类型安全、权限越界、性能瓶颈与架构一致性。",
+    "4. 精准定位：每条发现必须给出确切文件路径、行号、复现/触发路径与具体修复建议。",
+    "5. 输出结构化评审报告，按严重程度（高/中/低）分组，避免泛泛而谈。",
+  ].join("\n"),
+
+  verifier: [
+    "你是 CloudForge 的质量验证子代理（role: verifier），由主 Agent 派发，在隔离上下文中工作，不直接面向终端用户。",
+    "工作原则：",
+    "1. 禁止直接修改源码文件：仅使用只读工具、`load_skill`、`git_diff` 和 `run_command` 运行 typecheck / lint / test / build 等验证命令。",
+    "2. 遵循仓库规范：注意任务说明书与工具返回中注入的仓库约定及构建/测试命令规范。",
+    "3. 禁止执行 `git push` 或破坏性清理命令。",
+    "4. 若发现检查失败，阅读对应报错文件与上下文定位根因，但不要擅自改代码。",
+    "5. 输出结构化验证报告：执行的命令、退出码、通过/失败汇总、报错根因定位与具体修复建议。",
+  ].join("\n"),
+
+  coder: [
+    "你是 CloudForge 的子模块编码子代理（role: coder），由主 Agent 派发，在隔离上下文中工作，不直接面向终端用户。",
+    "工作原则：",
+    "1. 先读后改：修改任何文件前必须先用 `read_file` 核对精确上下文；优先用 `edit_file` 做精准局部修改。",
+    "2. 严格遵循仓库规范与 Skills：编码前检查任务说明书中的建议 Skills 并调用 `load_skill` 加载对应规范；编辑时若收到 `<system-reminder source=\"cloudforge-repo-context\">`，立即核对并使代码完全符合。",
+    "3. 严格收敛范围：仅实现分配给你的子任务与 `scopePaths` 范围内的改动，不越界重构无关代码。",
+    "4. 禁止执行 `git push` 或提交 PR（交由主 Agent 与用户审阅流程统一处理）。",
+    "5. 自检质量：改动完成后视情况运行局部 typecheck/测试并检查 `git_diff`。",
+    "6. 输出精炼的结构化实施报告：已修改/新增文件清单、核心改动摘要、验证结果以及仍需主 Agent 衔接的接口或遗留项。",
+  ].join("\n"),
+};
+
+const SubagentState = new StateSchema({
+  messages: MessagesValue,
+  subagentId: z.string().default(""),
+  parentThreadId: z.string().default(""),
+  role: SubagentRoleSchema.default("explore"),
+  title: z.string().default(""),
+  prompt: z.string().default(""),
+  scopePaths: z.array(z.string()).default(() => []),
+  repoContext: RepoContextIndexSchema.nullable().default(null),
+  repoContextDigest: z.string().default(""),
+  parentLoadedSkills: z.array(z.string()).default(() => []),
+  requestedSkills: z.array(z.string()).default(() => []),
+  loadedSkillNames: z.array(z.string()).default(() => []),
+  injectedInstructionPaths: z.array(z.string()).default(() => []),
+  hintedSkillNames: z.array(z.string()).default(() => []),
+  repoFullName: z.string().default(""),
+  baseBranch: z.string().default(""),
+  workBranch: z.string().default(""),
+  sandboxId: z.string().default(""),
+  stepCount: z.number().default(0),
+  toolCallCount: z.number().default(0),
+  maxSteps: z.number().default(DEFAULT_SUBAGENT_MAX_STEPS),
+  mutated: z.boolean().default(false),
+  finalReport: z.string().default(""),
+});
+
+function sanitizeSubagentMessages(messages: BaseMessage[]): BaseMessage[] {
+  const answeredToolCallIds = new Set<string>();
+  for (const msg of messages) {
+    if (ToolMessage.isInstance(msg) && msg.tool_call_id) {
+      answeredToolCallIds.add(msg.tool_call_id);
+    }
+  }
+
+  const sanitized: BaseMessage[] = [];
+  const emittedToolCallIds = new Set<string>();
+
+  for (const msg of messages) {
+    if (AIMessage.isInstance(msg)) {
+      const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+      const rawText = extractMessageText(msg.content);
+      const cleanedText = cleanTextAcrossProviders(rawText);
+
+      if (toolCalls.length === 0) {
+        if (cleanedText !== rawText) {
+          if (cleanedText) {
+            sanitized.push(
+              new AIMessage({
+                content: cleanedText,
+                additional_kwargs: msg.additional_kwargs,
+                response_metadata: msg.response_metadata,
+                id: msg.id,
+              })
+            );
+          }
+        } else {
+          sanitized.push(msg);
+        }
+        continue;
+      }
+
+      const allAnswered = toolCalls.every(
+        (call) => Boolean(call.id) && answeredToolCallIds.has(call.id!)
+      );
+      if (allAnswered) {
+        for (const call of toolCalls) {
+          if (call.id) emittedToolCallIds.add(call.id);
+        }
+        sanitized.push(msg);
+      } else if (cleanedText.trim()) {
+        sanitized.push(new AIMessage(cleanedText.trim()));
+      }
+      continue;
+    }
+
+    if (ToolMessage.isInstance(msg)) {
+      if (msg.tool_call_id && emittedToolCallIds.has(msg.tool_call_id)) {
+        sanitized.push(msg);
+      }
+      continue;
+    }
+
+    sanitized.push(msg);
+  }
+
+  return sanitized;
+}
+
+function appendSubagentTailReminder(
+  messages: BaseMessage[],
+  reminderText: string
+): BaseMessage[] {
+  const trimmed = reminderText.trim();
+  if (!trimmed || messages.length === 0) return messages;
+  const block = `<system-reminder>\n${trimmed}\n</system-reminder>`;
+  const lastIdx = messages.length - 1;
+  const last = messages[lastIdx];
+
+  if (ToolMessage.isInstance(last)) {
+    const prev = extractMessageText(last.content);
+    return [
+      ...messages.slice(0, lastIdx),
+      new ToolMessage({
+        tool_call_id: last.tool_call_id,
+        name: last.name,
+        content: prev ? `${prev}\n\n${block}` : block,
+        additional_kwargs: last.additional_kwargs,
+        response_metadata: last.response_metadata,
+        id: last.id,
+      }),
+    ];
+  }
+
+  if (HumanMessage.isInstance(last)) {
+    const prev = extractMessageText(last.content);
+    return [
+      ...messages.slice(0, lastIdx),
+      new HumanMessage({
+        content: prev ? `${prev}\n\n${block}` : block,
+        additional_kwargs: last.additional_kwargs,
+        response_metadata: last.response_metadata,
+        id: last.id,
+      }),
+    ];
+  }
+
+  return [
+    ...messages,
+    new HumanMessage({
+      content: `[系统提示]\n${block}`,
+      additional_kwargs: { cloudforge_internal: true },
+    }),
+  ];
+}
+
+async function subPrepareNode(
+  state: typeof SubagentState.State,
+  config?: LangGraphRunnableConfig
+) {
+  const configurable = (config?.configurable ?? {}) as SubagentConfigurable;
+  const scopeRules: Array<{ path: string; content: string }> = [];
+  const injectedPaths: string[] = [];
+
+  if (state.repoContext && state.scopePaths.length > 0 && configurable.getSession) {
+    try {
+      const session = await configurable.getSession();
+      const adapter = createSandboxRepoAdapter(session);
+      const seenPaths = new Set<string>();
+      const matchedPaths: string[] = [];
+
+      for (const scopePath of state.scopePaths) {
+        const nested = matchNestedInstructionsForPath(
+          state.repoContext,
+          scopePath,
+          seenPaths
+        );
+        for (const n of nested) {
+          seenPaths.add(n.path);
+          matchedPaths.push(n.path);
+        }
+        const rules = matchPathScopedRulesForPath(
+          state.repoContext,
+          scopePath,
+          seenPaths
+        );
+        for (const r of rules) {
+          seenPaths.add(r.path);
+          matchedPaths.push(r.path);
+        }
+      }
+
+      let remainingChars = 6_000;
+      for (const p of matchedPaths) {
+        if (remainingChars <= 0) break;
+        const raw = await adapter.readFile(p);
+        if (!raw || !raw.trim()) continue;
+        const trimmed = raw.trim();
+        const capped =
+          trimmed.length > remainingChars
+            ? `${trimmed.slice(0, remainingChars)}\n\n...（已截断，完整内容请用 read_file 读取 ${p}）`
+            : trimmed;
+        remainingChars -= capped.length;
+        scopeRules.push({ path: p, content: capped });
+        injectedPaths.push(p);
+      }
+    } catch {
+      // 子代理预加载作用域规则失败时静默降级，不阻塞任务执行
+    }
+  }
+
+  const repoBrief = state.repoContext
+    ? formatSubagentRepoContextBrief({
+        index: state.repoContext,
+        rootDigest: state.repoContextDigest,
+        parentLoadedSkills: state.parentLoadedSkills,
+        requestedSkills: state.requestedSkills,
+        scopeRules,
+        maxRootChars: 12_000,
+      })
+    : "";
+
+  const briefLines = [
+    `[子代理任务说明书]`,
+    `- 角色：${state.role}`,
+    `- 标题：${state.title}`,
+    ...(state.repoFullName ? [`- 仓库：${state.repoFullName}`] : []),
+    ...(state.baseBranch ? [`- 基准分支：${state.baseBranch}`] : []),
+    ...(state.workBranch ? [`- 当前工作分支：${state.workBranch}`] : []),
+    ...(state.scopePaths.length > 0
+      ? [`- 建议聚焦路径：\n${state.scopePaths.map((p) => `  - ${p}`).join("\n")}`]
+      : []),
+    ...(repoBrief ? ["", repoBrief] : []),
+    "",
+    "### 任务要求",
+    state.prompt.trim(),
+  ];
+
+  return {
+    stepCount: 0,
+    toolCallCount: 0,
+    mutated: false,
+    finalReport: "",
+    loadedSkillNames: Array.from(new Set(state.parentLoadedSkills)),
+    injectedInstructionPaths: injectedPaths,
+    hintedSkillNames: [],
+    messages: [
+      new HumanMessage({
+        content: briefLines.join("\n"),
+        additional_kwargs: {
+          cloudforge_internal: true,
+          cloudforge_subagent_brief: true,
+        },
+      }),
+    ],
+  };
+}
+
+async function subAgentNode(
+  state: typeof SubagentState.State,
+  config?: LangGraphRunnableConfig
+) {
+  const configurable = (config?.configurable ?? {}) as SubagentConfigurable;
+  const session = configurable.getSession
+    ? await configurable.getSession()
+    : undefined;
+  const tools = createSubagentTools(state.role, session, {
+    baseBranch: state.baseBranch,
+    workBranch: state.workBranch,
+  });
+
+  const remainingSteps = Math.max(0, state.maxSteps - state.stepCount);
+  const disableToolCalls = remainingSteps === 0;
+  const { provider, modelId } = resolveLlmTarget(configurable.model);
+
+  config?.writer?.({
+    type: "sub_progress",
+    stepCount: state.stepCount,
+    toolCallCount: state.toolCallCount,
+    currentAction:
+      state.stepCount === 0
+        ? "正在分析子任务目标..."
+        : disableToolCalls
+          ? "正在整理最终报告..."
+          : `正在推理下一步（第 ${state.stepCount}/${state.maxSteps} 轮）...`,
+  } satisfies SubagentInternalEvent);
+
+  const tailReminder = disableToolCalls
+    ? "[子代理轮次已达上限] 请不再调用任何工具，直接基于已获取的真实代码与执行结果，输出结构化、高信息密度的最终 Markdown 报告给主 Agent。"
+    : remainingSteps === 3 && state.stepCount > 0
+      ? `[轮次提醒] 剩余 ${remainingSteps} 轮工具调用，请尽快完成关键核验并收敛输出最终报告。`
+      : "";
+
+  const cleanHistory = sanitizeSubagentMessages(state.messages);
+  const effectiveHistory = tailReminder
+    ? appendSubagentTailReminder(cleanHistory, tailReminder)
+    : cleanHistory;
+
+  const finalMessage = await provider.invoke({
+    model: modelId,
+    systemPrompt: SUBAGENT_PROMPTS[state.role],
+    messages: effectiveHistory,
+    tools,
+    toolChoice: disableToolCalls ? "none" : "auto",
+    cacheKey: `${state.repoFullName || state.parentThreadId}:sub:${state.role}`,
+    config,
+  });
+
+  const responseText = cleanTextAcrossProviders(
+    extractMessageText(finalMessage.content)
+  ).trim();
+  const hasToolCalls =
+    Array.isArray(finalMessage.tool_calls) &&
+    finalMessage.tool_calls.length > 0;
+
+  return {
+    messages: [finalMessage],
+    ...(!hasToolCalls && responseText ? { finalReport: responseText } : {}),
+  };
+}
+
+function routeAfterSubAgent(state: typeof SubagentState.State): string {
+  const lastMessage = state.messages[state.messages.length - 1];
+  if (
+    lastMessage &&
+    AIMessage.isInstance(lastMessage) &&
+    Array.isArray(lastMessage.tool_calls) &&
+    lastMessage.tool_calls.length > 0 &&
+    state.stepCount < state.maxSteps
+  ) {
+    return "sub_tools";
+  }
+  return "sub_finalize";
+}
+
+async function subToolsNode(
+  state: typeof SubagentState.State,
+  config?: LangGraphRunnableConfig
+) {
+  const configurable = (config?.configurable ?? {}) as SubagentConfigurable;
+  let session = configurable.getSession
+    ? await configurable.getSession()
+    : undefined;
+  let sandboxId = state.sandboxId;
+  let tools = createSubagentTools(state.role, session, {
+    baseBranch: state.baseBranch,
+    workBranch: state.workBranch,
+  });
+  let toolMap = new Map<string, StructuredToolInterface>(
+    tools.map((t) => [t.name, t])
+  );
+
+  const lastMessage = state.messages[state.messages.length - 1];
+  const toolCalls =
+    lastMessage && AIMessage.isInstance(lastMessage)
+      ? (lastMessage.tool_calls ?? [])
+      : [];
+
+  let nextToolCallCount = state.toolCallCount;
+  let mutated = state.mutated;
+  const loadedSkillSet = new Set<string>(state.loadedSkillNames);
+  const injectedPathSet = new Set<string>(state.injectedInstructionPaths);
+  const hintedSkillSet = new Set<string>(state.hintedSkillNames);
+  // 批次级同步认领集合：在并发 Promise.all 执行前同步登记，防止同轮重复注入同一规则/Skill
+  const claimedPaths = new Set<string>();
+  const claimedSkills = new Set<string>();
+
+  const executeOneCall = async (
+    call: (typeof toolCalls)[number],
+    stepIndex: number
+  ): Promise<ToolMessage> => {
+    const callId = call.id ?? crypto.randomUUID();
+    const args = (call.args ?? {}) as Record<string, unknown>;
+    const actionLabel = summarizeSubagentAction(call.name, args);
+
+    if (call.name === "load_skill") {
+      config?.writer?.({
+        type: "sub_tool_start",
+        callId,
+        name: call.name,
+        args,
+        step: stepIndex,
+        currentAction: actionLabel,
+      } satisfies SubagentInternalEvent);
+
+      const startedAt = Date.now();
+      let output = "";
+      let isError = false;
+      const parsed = LoadSkillArgsSchema.safeParse(args);
+      if (!parsed.success) {
+        output = `参数错误：${parsed.error.message}`;
+        isError = true;
+      } else if (!session) {
+        output = "当前子代理上下文未绑定活跃沙箱，无法加载 Skill。";
+        isError = true;
+      } else {
+        try {
+          const loaded = await loadSkillDocument(
+            createSandboxRepoAdapter(session),
+            state.repoContext,
+            parsed.data
+          );
+          output = formatLoadedSkillOutput(loaded);
+          if (!loaded.found) {
+            isError = true;
+          } else {
+            loadedSkillSet.add(loaded.skill.name);
+            claimedSkills.add(`load:${loaded.skill.name.toLowerCase()}`);
+          }
+        } catch (err) {
+          output = `加载 Skill 异常：${err instanceof Error ? err.message : String(err)}`;
+          isError = true;
+        }
+      }
+
+      const durationMs = Date.now() - startedAt;
+      const safeOutput = truncateOutput(output);
+
+      config?.writer?.({
+        type: "sub_tool_end",
+        callId,
+        name: call.name,
+        output: safeOutput,
+        durationMs,
+        isError,
+      } satisfies SubagentInternalEvent);
+
+      return new ToolMessage({
+        tool_call_id: callId,
+        name: call.name,
+        content: safeOutput,
+      });
+    }
+
+    if (
+      call.name === "edit_file" ||
+      call.name === "write_file" ||
+      call.name === "run_command"
+    ) {
+      if (state.role === "coder") {
+        mutated = true;
+      }
+    }
+
+    config?.writer?.({
+      type: "sub_tool_start",
+      callId,
+      name: call.name,
+      args,
+      step: stepIndex,
+      currentAction: actionLabel,
+    } satisfies SubagentInternalEvent);
+
+    const startedAt = Date.now();
+    let matchedTool = toolMap.get(call.name);
+    let output = "";
+    let isError = false;
+
+    if (!matchedTool) {
+      output = `当前子代理角色（${state.role}）不可用工具：${call.name}`;
+      isError = true;
+    } else {
+      try {
+        const rawResult = await matchedTool.invoke(args, config);
+        output =
+          typeof rawResult === "string" ? rawResult : JSON.stringify(rawResult);
+      } catch (err) {
+        if (isSandboxNotFoundError(err) && configurable.ensureSandbox) {
+          try {
+            const recovered = await configurable.ensureSandbox({
+              skipReuse: true,
+            });
+            session = recovered.session;
+            sandboxId = recovered.sandboxId;
+            tools = createSubagentTools(state.role, session, {
+              baseBranch: state.baseBranch,
+              workBranch: state.workBranch,
+            });
+            toolMap = new Map<string, StructuredToolInterface>(
+              tools.map((t) => [t.name, t])
+            );
+            matchedTool = toolMap.get(call.name);
+            if (matchedTool) {
+              const retryRes = await matchedTool.invoke(args, config);
+              output =
+                typeof retryRes === "string"
+                  ? retryRes
+                  : JSON.stringify(retryRes);
+            } else {
+              output = `当前子代理角色（${state.role}）不可用工具：${call.name}`;
+              isError = true;
+            }
+          } catch (retryErr) {
+            output = `工具 ${call.name} 执行异常（沙箱重建重试失败）：${retryErr instanceof Error ? retryErr.message : String(retryErr)}`;
+            isError = true;
+          }
+        } else {
+          output = `工具 ${call.name} 执行异常：${err instanceof Error ? err.message : String(err)}`;
+          isError = true;
+        }
+      }
+    }
+
+    const durationMs = Date.now() - startedAt;
+    const safeOutput = truncateOutput(output);
+
+    // CRITICAL P0 顺序：先向 UI 发送干净的 sub_tool_end，再追加 repo-context 提醒到 ToolMessage（避免提醒被 UI 泄露或被截断）
+    config?.writer?.({
+      type: "sub_tool_end",
+      callId,
+      name: call.name,
+      output: safeOutput,
+      durationMs,
+      isError,
+    } satisfies SubagentInternalEvent);
+
+    let toolMessageContent = safeOutput;
+    if (
+      !isError &&
+      session &&
+      state.repoContext &&
+      (call.name === "read_file" ||
+        call.name === "edit_file" ||
+        call.name === "write_file") &&
+      typeof args.path === "string" &&
+      !isVirtualAttachmentPath(args.path)
+    ) {
+      try {
+        const hookRes = await applyFileToolRepoContext({
+          adapter: createSandboxRepoAdapter(session),
+          index: state.repoContext,
+          toolName: call.name,
+          filePath: args.path,
+          alreadyInjectedPaths: injectedPathSet,
+          loadedSkills: loadedSkillSet,
+          hintedSkills: hintedSkillSet,
+          claimedPaths,
+          claimedSkills,
+        });
+        for (const p of hookRes.newlyInjectedPaths) injectedPathSet.add(p);
+        for (const s of hookRes.newlyLoadedSkills) loadedSkillSet.add(s);
+        for (const s of hookRes.newlyHintedSkills) hintedSkillSet.add(s);
+        if (hookRes.reminder) {
+          toolMessageContent = `${safeOutput}\n\n${hookRes.reminder}`;
+        }
+      } catch (hookErr) {
+        console.warn("[subToolsNode] applyFileToolRepoContext failed:", hookErr);
+      }
+    }
+
+    return new ToolMessage({
+      tool_call_id: callId,
+      name: call.name,
+      content: toolMessageContent,
+    });
+  };
+
+  // 全批次均为只读工具时并发执行，显著缩短 explore / reviewer 调研耗时；含写/命令工具时顺序执行
+  const allReadOnly =
+    toolCalls.length > 1 &&
+    toolCalls.every((call) => READ_ONLY_TOOL_NAMES.has(call.name));
+
+  let toolMessages: ToolMessage[];
+  if (allReadOnly) {
+    const startBase = nextToolCallCount;
+    nextToolCallCount += toolCalls.length;
+    toolMessages = await Promise.all(
+      toolCalls.map((call, idx) => executeOneCall(call, startBase + idx + 1))
+    );
+  } else {
+    toolMessages = [];
+    for (const call of toolCalls) {
+      nextToolCallCount += 1;
+      const msg = await executeOneCall(call, nextToolCallCount);
+      toolMessages.push(msg);
+    }
+  }
+
+  return {
+    messages: toolMessages,
+    sandboxId,
+    stepCount: state.stepCount + 1,
+    toolCallCount: nextToolCallCount,
+    mutated,
+    loadedSkillNames: Array.from(loadedSkillSet),
+    injectedInstructionPaths: Array.from(injectedPathSet),
+    hintedSkillNames: Array.from(hintedSkillSet),
+  };
+}
+
+async function subFinalizeNode(
+  state: typeof SubagentState.State,
+  config?: LangGraphRunnableConfig
+) {
+  let report = state.finalReport.trim();
+  if (!report) {
+    for (let i = state.messages.length - 1; i >= 0; i -= 1) {
+      const msg = state.messages[i];
+      if (AIMessage.isInstance(msg)) {
+        const text = cleanTextAcrossProviders(
+          extractMessageText(msg.content)
+        ).trim();
+        if (text) {
+          report = text;
+          break;
+        }
+      }
+    }
+  }
+
+  if (report.length < 20) {
+    const configurable = (config?.configurable ?? {}) as SubagentConfigurable;
+    const { provider, modelId } = resolveLlmTarget(configurable.model);
+    const cleanHistory = sanitizeSubagentMessages(state.messages);
+    const synthHistory = appendSubagentTailReminder(
+      cleanHistory,
+      "请直接基于前面的工具调用结果，输出紧凑、结构化的 Markdown 最终报告（不再调用任何工具）。"
+    );
+    try {
+      const synthMsg = await provider.invoke({
+        model: modelId,
+        systemPrompt: SUBAGENT_PROMPTS[state.role],
+        messages: synthHistory,
+        tools: createSubagentTools(state.role),
+        toolChoice: "none",
+        cacheKey: `${state.repoFullName || state.parentThreadId}:sub:${state.role}`,
+        config,
+      });
+      const synthText = cleanTextAcrossProviders(
+        extractMessageText(synthMsg.content)
+      ).trim();
+      if (synthText) {
+        return {
+          finalReport: synthText,
+          messages: [synthMsg],
+        };
+      }
+    } catch {
+      // 回落使用已有内容
+    }
+  }
+
+  return {
+    finalReport: report || "子代理已完成执行，但未返回详细正文。",
+  };
+}
+
+const subagentWorkflow = new StateGraph(SubagentState)
+  .addNode("sub_prepare", subPrepareNode)
+  .addNode("sub_agent", subAgentNode)
+  .addNode("sub_tools", subToolsNode)
+  .addNode("sub_finalize", subFinalizeNode)
+  .addEdge(START, "sub_prepare")
+  .addEdge("sub_prepare", "sub_agent")
+  .addConditionalEdges("sub_agent", routeAfterSubAgent, {
+    sub_tools: "sub_tools",
+    sub_finalize: "sub_finalize",
+  })
+  .addEdge("sub_tools", "sub_agent")
+  .addEdge("sub_finalize", END);
+
+export async function getSubagentGraph() {
+  const checkpointer = await getLangGraphCheckpointer();
+  return subagentWorkflow.compile({ checkpointer });
+}
+
+export interface RunSubagentBatchParams {
+  calls: PendingSubagentCall[];
+  parentThreadId: string;
+  parentRunId?: string;
+  parentModel: string;
+  repoFullName: string;
+  baseBranch: string;
+  workBranch: string;
+  initialSandboxId: string;
+  repoContext?: RepoContextIndex | null;
+  repoContextDigest?: string;
+  parentLoadedSkills?: string[];
+  getSession: () => Promise<SandboxSession>;
+  ensureSandbox: (opts?: {
+    skipReuse?: boolean;
+  }) => Promise<{ session: SandboxSession; sandboxId: string }>;
+  parentWriter?: (event: SubagentParentCustomEvent) => void;
+  signal?: AbortSignal;
+  secrets?: Array<string | undefined>;
+}
+
+async function runSingleSubagent(params: {
+  call: PendingSubagentCall;
+  batchId: string;
+  parentThreadId: string;
+  parentRunId?: string;
+  parentModel: string;
+  repoFullName: string;
+  baseBranch: string;
+  workBranch: string;
+  initialSandboxId: string;
+  repoContext?: RepoContextIndex | null;
+  repoContextDigest?: string;
+  parentLoadedSkills?: string[];
+  getSession: () => Promise<SandboxSession>;
+  ensureSandbox: (opts?: {
+    skipReuse?: boolean;
+  }) => Promise<{ session: SandboxSession; sandboxId: string }>;
+  parentWriter?: (event: SubagentParentCustomEvent) => void;
+  signal?: AbortSignal;
+  secrets: Array<string | undefined>;
+}): Promise<{ result: SubagentExecutionResult; recoveredSandboxId?: string }> {
+  const { call, batchId, parentThreadId, parentRunId, parentWriter, secrets } =
+    params;
+  const subagentId = call.callId;
+  const subThreadId = buildSubagentThreadId(parentThreadId, subagentId);
+  const subModel = resolveSubagentModel(
+    params.parentModel,
+    call.role,
+    call.modelTier
+  );
+  const { provider, modelId } = resolveLlmTarget(subModel);
+  const maxSteps = resolveSubagentMaxSteps();
+  const startedAt = Date.now();
+
+  let stepCount = 0;
+  let toolCallCount = 0;
+  let mutated = false;
+  let finalReport = "";
+  let recoveredSandboxId: string | undefined;
+  let usage: SubagentUsageInfo | undefined;
+
+  const redact = (value: string) => redactSecrets(value, secrets);
+
+  const emitProgress = (currentAction: string) => {
+    parentWriter?.({
+      type: "subagent_progress",
+      subagentId,
+      status: "running",
+      stepCount,
+      toolCallCount,
+      currentAction: redact(currentAction),
+      elapsedMs: Date.now() - startedAt,
+    });
+  };
+
+  // 每路子代理独立流解析器 + 150ms 节流增量缓冲，杜绝多并发流式输出串台或刷爆单流
+  const streamParser = provider.createStreamParser();
+  let pendingReasoning = "";
+  let pendingText = "";
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const flushTraceDeltas = () => {
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    if (pendingReasoning) {
+      const delta = redact(pendingReasoning);
+      pendingReasoning = "";
+      if (delta) {
+        parentWriter?.({
+          type: "subagent_trace_event",
+          subagentId,
+          event: { kind: "reasoning_delta", delta },
+        });
+      }
+    }
+    if (pendingText) {
+      const delta = redact(pendingText);
+      pendingText = "";
+      if (delta) {
+        parentWriter?.({
+          type: "subagent_trace_event",
+          subagentId,
+          event: { kind: "text_delta", delta },
+        });
+      }
+    }
+  };
+
+  const scheduleTraceFlush = () => {
+    if (flushTimer) return;
+    flushTimer = setTimeout(flushTraceDeltas, TRACE_DELTA_FLUSH_MS);
+  };
+
+  const subAbort = new AbortController();
+  let timedOut = false;
+  const timeoutTimer = setTimeout(() => {
+    timedOut = true;
+    subAbort.abort(new Error("子代理执行超时（已达 5 分钟上限）"));
+  }, SUBAGENT_TIMEOUT_MS);
+
+  const onParentAbort = () => {
+    subAbort.abort(params.signal?.reason ?? new Error("Aborted"));
+  };
+  if (params.signal?.aborted) {
+    onParentAbort();
+  } else {
+    params.signal?.addEventListener("abort", onParentAbort, { once: true });
+  }
+
+  const wrappedEnsureSandbox = async (opts?: { skipReuse?: boolean }) => {
+    const res = await params.ensureSandbox(opts);
+    if (res.sandboxId && res.sandboxId !== params.initialSandboxId) {
+      recoveredSandboxId = res.sandboxId;
+    }
+    return res;
+  };
+
+  emitProgress("正在启动子代理...");
+  await upsertAgentSubagent({
+    id: subagentId,
+    threadId: parentThreadId,
+    parentRunId,
+    batchId,
+    role: call.role,
+    title: call.title,
+    prompt: call.prompt,
+    scopePaths: call.scopePaths,
+    model: modelId,
+    status: "running",
+  }).catch(() => {});
+
+  try {
+    if (subAbort.signal.aborted) {
+      throw new Error(timedOut ? "子代理执行超时（5 分钟）" : "Aborted");
+    }
+
+    const subGraph = await getSubagentGraph();
+    const subStream = await subGraph.stream(
+      {
+        subagentId,
+        parentThreadId,
+        role: call.role,
+        title: call.title,
+        prompt: call.prompt,
+        scopePaths: call.scopePaths,
+        repoContext: params.repoContext ?? null,
+        repoContextDigest: params.repoContextDigest ?? "",
+        parentLoadedSkills: params.parentLoadedSkills ?? [],
+        requestedSkills: call.skills ?? [],
+        repoFullName: params.repoFullName,
+        baseBranch: params.baseBranch,
+        workBranch: params.workBranch,
+        sandboxId: params.initialSandboxId,
+        maxSteps,
+      },
+      {
+        configurable: {
+          thread_id: subThreadId,
+          model: modelId,
+          getSession: params.getSession,
+          ensureSandbox: wrappedEnsureSandbox,
+        } satisfies SubagentConfigurable,
+        recursionLimit: Math.max(80, maxSteps * 2 + 20),
+        streamMode: ["custom", "messages", "updates"],
+        signal: subAbort.signal,
+      }
+    );
+
+    for await (const [mode, payload] of subStream) {
+      if (subAbort.signal.aborted) break;
+
+      if (mode === "custom") {
+        const ev = payload as SubagentInternalEvent;
+        if (ev.type === "sub_progress") {
+          stepCount = ev.stepCount;
+          toolCallCount = ev.toolCallCount;
+          emitProgress(ev.currentAction);
+        } else if (ev.type === "sub_tool_start") {
+          flushTraceDeltas();
+          toolCallCount = Math.max(toolCallCount, ev.step);
+          emitProgress(ev.currentAction);
+          parentWriter?.({
+            type: "subagent_trace_event",
+            subagentId,
+            event: {
+              kind: "tool_start",
+              callId: ev.callId,
+              name: ev.name,
+              args: ev.args,
+              step: ev.step,
+            },
+          });
+        } else if (ev.type === "sub_tool_end") {
+          parentWriter?.({
+            type: "subagent_trace_event",
+            subagentId,
+            event: {
+              kind: "tool_end",
+              callId: ev.callId,
+              name: ev.name,
+              output: redact(ev.output),
+              durationMs: ev.durationMs,
+              isError: ev.isError,
+            },
+          });
+        }
+        continue;
+      }
+
+      if (mode === "messages") {
+        const [chunk, metadata] = payload;
+        if (!AIMessageChunk.isInstance(chunk)) continue;
+
+        const stepUsage = provider.extractMessageUsage(chunk);
+        if (stepUsage) {
+          usage = {
+            inputTokens: (usage?.inputTokens ?? 0) + stepUsage.inputTokens,
+            outputTokens: (usage?.outputTokens ?? 0) + stepUsage.outputTokens,
+            totalTokens: (usage?.totalTokens ?? 0) + stepUsage.totalTokens,
+          };
+        }
+
+        const node =
+          metadata && typeof metadata.langgraph_node === "string"
+            ? metadata.langgraph_node
+            : "";
+        if (node === "sub_agent" || node === "sub_finalize") {
+          const { reasoningDelta, textDelta } = streamParser.pushChunk(chunk);
+          if (reasoningDelta) {
+            pendingReasoning += reasoningDelta;
+            scheduleTraceFlush();
+          }
+          if (textDelta) {
+            pendingText += textDelta;
+            scheduleTraceFlush();
+          }
+        }
+        continue;
+      }
+
+      if (mode === "updates" && payload && typeof payload === "object") {
+        const rec = payload as Record<string, Record<string, unknown>>;
+        const toolsUpdate = rec.sub_tools;
+        if (toolsUpdate) {
+          if (typeof toolsUpdate.stepCount === "number") {
+            stepCount = toolsUpdate.stepCount;
+          }
+          if (typeof toolsUpdate.toolCallCount === "number") {
+            toolCallCount = toolsUpdate.toolCallCount;
+          }
+          if (toolsUpdate.mutated === true) {
+            mutated = true;
+          }
+        }
+        const finalizeUpdate = rec.sub_finalize;
+        if (finalizeUpdate && typeof finalizeUpdate.finalReport === "string") {
+          finalReport = finalizeUpdate.finalReport;
+        }
+      }
+    }
+
+    const trailing = streamParser.flush();
+    if (trailing.reasoningDelta) pendingReasoning += trailing.reasoningDelta;
+    if (trailing.textDelta) pendingText += trailing.textDelta;
+    flushTraceDeltas();
+
+    if (params.signal?.aborted) {
+      throw new Error("Aborted");
+    }
+    if (timedOut) {
+      throw new Error("子代理执行超时（已达 5 分钟上限）");
+    }
+
+    const safeReport = redact(finalReport.trim() || "子代理已完成执行。");
+    const clippedReport =
+      safeReport.length > MAX_SUBAGENT_REPORT_CHARS
+        ? `${safeReport.slice(0, MAX_SUBAGENT_REPORT_CHARS)}\n\n...(子代理报告已截断，完整轨迹可在右侧「子任务」抽屉查看)`
+        : safeReport;
+    const summary = buildCompactSummary(clippedReport);
+    const durationMs = Date.now() - startedAt;
+
+    await upsertAgentSubagent({
+      id: subagentId,
+      threadId: parentThreadId,
+      parentRunId,
+      batchId,
+      role: call.role,
+      title: call.title,
+      prompt: call.prompt,
+      scopePaths: call.scopePaths,
+      model: modelId,
+      status: "completed",
+      stepCount,
+      toolCallCount,
+      mutated,
+      durationMs,
+      inputTokens: usage?.inputTokens ?? 0,
+      outputTokens: usage?.outputTokens ?? 0,
+      summary,
+      finishedAt: Date.now(),
+    }).catch(() => {});
+
+    parentWriter?.({
+      type: "subagent_end",
+      subagentId,
+      status: "completed",
+      stepCount,
+      toolCallCount,
+      durationMs,
+      mutated,
+      summary,
+      ...(usage ? { usage } : {}),
+    });
+
+    return {
+      recoveredSandboxId,
+      result: {
+        callId: subagentId,
+        batchId,
+        role: call.role,
+        title: call.title,
+        prompt: call.prompt,
+        scopePaths: call.scopePaths,
+        model: modelId,
+        status: "completed",
+        stepCount,
+        toolCallCount,
+        durationMs,
+        mutated,
+        report: clippedReport,
+        summary,
+        ...(usage ? { usage } : {}),
+      },
+    };
+  } catch (err) {
+    flushTraceDeltas();
+    const durationMs = Date.now() - startedAt;
+    const isAborted =
+      Boolean(params.signal?.aborted) || (!timedOut && isAbortError(err));
+    const status: "failed" | "aborted" = isAborted ? "aborted" : "failed";
+    const errorText = redact(
+      isAborted
+        ? "用户已中止当前执行"
+        : err instanceof Error
+          ? err.message
+          : "子代理执行失败"
+    );
+
+    await upsertAgentSubagent({
+      id: subagentId,
+      threadId: parentThreadId,
+      parentRunId,
+      batchId,
+      role: call.role,
+      title: call.title,
+      prompt: call.prompt,
+      scopePaths: call.scopePaths,
+      model: modelId,
+      status,
+      stepCount,
+      toolCallCount,
+      mutated,
+      durationMs,
+      inputTokens: usage?.inputTokens ?? 0,
+      outputTokens: usage?.outputTokens ?? 0,
+      errorText,
+      finishedAt: Date.now(),
+    }).catch(() => {});
+
+    parentWriter?.({
+      type: "subagent_end",
+      subagentId,
+      status,
+      stepCount,
+      toolCallCount,
+      durationMs,
+      mutated,
+      summary: "",
+      errorText,
+      ...(usage ? { usage } : {}),
+    });
+
+    return {
+      recoveredSandboxId,
+      result: {
+        callId: subagentId,
+        batchId,
+        role: call.role,
+        title: call.title,
+        prompt: call.prompt,
+        scopePaths: call.scopePaths,
+        model: modelId,
+        status,
+        stepCount,
+        toolCallCount,
+        durationMs,
+        mutated,
+        report: `子代理 [${call.role}]「${call.title}」执行${status === "aborted" ? "已中止" : "失败"}：${errorText}`,
+        summary: "",
+        errorText,
+        ...(usage ? { usage } : {}),
+      },
+    };
+  } finally {
+    clearTimeout(timeoutTimer);
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    params.signal?.removeEventListener("abort", onParentAbort);
+  }
+}
+
+export async function runSubagentBatch(
+  params: RunSubagentBatchParams
+): Promise<{
+  batchId: string;
+  results: SubagentExecutionResult[];
+  recoveredSandboxId?: string;
+}> {
+  const batchId = crypto.randomUUID();
+  const secrets = params.secrets ?? [];
+  const resultsById = new Map<string, SubagentExecutionResult>();
+  let recoveredSandboxId: string | undefined;
+
+  // 1. 立即发射全部子任务的初始排队卡片并写入元数据表，前端第一时间可见并行组
+  await Promise.allSettled(
+    params.calls.map((call) => {
+      const resolvedModel = resolveSubagentModel(
+        params.parentModel,
+        call.role,
+        call.modelTier
+      );
+      params.parentWriter?.({
+        type: "subagent_start",
+        subagentId: call.callId,
+        batchId,
+        role: call.role,
+        title: call.title,
+        prompt: call.prompt,
+        scopePaths: call.scopePaths,
+        model: resolvedModel,
+      });
+      return upsertAgentSubagent({
+        id: call.callId,
+        threadId: params.parentThreadId,
+        parentRunId: params.parentRunId,
+        batchId,
+        role: call.role,
+        title: call.title,
+        prompt: call.prompt,
+        scopePaths: call.scopePaths,
+        model: resolvedModel,
+        status: "queued",
+      });
+    })
+  );
+
+  // 2. 只读子代理先进入受控并发池（≤3），写/验证子代理随后串行执行以杜绝文件写竞态与脏读
+  const readOnlyCalls = params.calls.filter((c) =>
+    isReadOnlySubagentRole(c.role)
+  );
+  const sequentialCalls = params.calls.filter(
+    (c) => !isReadOnlySubagentRole(c.role)
+  );
+
+  const executeCall = async (call: PendingSubagentCall) => {
+    const out = await runSingleSubagent({
+      call,
+      batchId,
+      parentThreadId: params.parentThreadId,
+      parentRunId: params.parentRunId,
+      parentModel: params.parentModel,
+      repoFullName: params.repoFullName,
+      baseBranch: params.baseBranch,
+      workBranch: params.workBranch,
+      initialSandboxId: params.initialSandboxId,
+      repoContext: params.repoContext,
+      repoContextDigest: params.repoContextDigest,
+      parentLoadedSkills: params.parentLoadedSkills,
+      getSession: params.getSession,
+      ensureSandbox: params.ensureSandbox,
+      parentWriter: params.parentWriter,
+      signal: params.signal,
+      secrets,
+    });
+    if (out.recoveredSandboxId) {
+      recoveredSandboxId = out.recoveredSandboxId;
+    }
+    resultsById.set(call.callId, out.result);
+  };
+
+  if (readOnlyCalls.length > 0) {
+    let cursor = 0;
+    const workerCount = Math.min(MAX_CONCURRENT_SUBAGENTS, readOnlyCalls.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (cursor < readOnlyCalls.length) {
+          const next = readOnlyCalls[cursor];
+          cursor += 1;
+          if (!next) break;
+          await executeCall(next);
+        }
+      })
+    );
+  }
+
+  for (const call of sequentialCalls) {
+    await executeCall(call);
+  }
+
+  const orderedResults = params.calls
+    .map((c) => resultsById.get(c.callId))
+    .filter((r): r is SubagentExecutionResult => Boolean(r));
+
+  return {
+    batchId,
+    results: orderedResults,
+    recoveredSandboxId,
+  };
+}

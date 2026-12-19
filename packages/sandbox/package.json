@@ -1,0 +1,38 @@
+{
+  "name": "@cloudforge/sandbox",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./types": {
+      "types": "./src/types.ts",
+      "default": "./src/types.ts"
+    },
+    "./e2b-provider": {
+      "types": "./src/e2b-provider.ts",
+      "default": "./src/e2b-provider.ts"
+    },
+    "./registry": {
+      "types": "./src/registry.ts",
+      "default": "./src/registry.ts"
+    }
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "e2b": "^2.66.0"
+  },
+  "devDependencies": {
+    "@cloudforge/ts-config": "workspace:*",
+    "@types/bun": "latest",
+    "@types/node": "latest"
+  }
+}

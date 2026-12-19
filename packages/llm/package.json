@@ -1,0 +1,51 @@
+{
+  "name": "@cloudforge/llm",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./catalog": {
+      "types": "./src/catalog.ts",
+      "default": "./src/catalog.ts"
+    },
+    "./types": {
+      "types": "./src/types.ts",
+      "default": "./src/types.ts"
+    },
+    "./message-utils": {
+      "types": "./src/message-utils.ts",
+      "default": "./src/message-utils.ts"
+    },
+    "./registry": {
+      "types": "./src/registry.ts",
+      "default": "./src/registry.ts"
+    },
+    "./providers/deepseek": {
+      "types": "./src/providers/deepseek/index.ts",
+      "default": "./src/providers/deepseek/index.ts"
+    },
+    "./providers/deepseek/dsml": {
+      "types": "./src/providers/deepseek/dsml.ts",
+      "default": "./src/providers/deepseek/dsml.ts"
+    }
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@langchain/core": "^1.5.1",
+    "@langchain/langgraph": "^1.7.5",
+    "@langchain/openai": "^1.8.5"
+  },
+  "devDependencies": {
+    "@cloudforge/ts-config": "workspace:*",
+    "@types/bun": "latest"
+  }
+}

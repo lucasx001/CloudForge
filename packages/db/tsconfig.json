@@ -1,0 +1,5 @@
+{
+  "extends": "@cloudforge/ts-config/base.json",
+  "include": ["src/**/*.ts", "drizzle.config.ts"],
+  "exclude": ["node_modules"]
+}
