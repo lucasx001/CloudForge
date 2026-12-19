@@ -87,6 +87,7 @@ const defaultWorkbenchState: WorkbenchState = {
   sessions: [],
   loadingSessions: false,
   deletingSessionIds: {},
+  deleteConfirmSessionId: null,
   newSessionDialogOpen: false,
   rightPanelTabByThread: {},
   sidebarOpen: false,
@@ -229,6 +230,7 @@ export function createWorkbenchStore(
         activePrNumber: null,
         activePrState: null,
         closedPrDialogOpen: false,
+        deleteConfirmSessionId: null,
         reopeningPr: false,
         sessionInitStatus: "idle",
         sessionInitMessage: "",
@@ -284,6 +286,8 @@ export function createWorkbenchStore(
     // --- Shell & Dialog controls ---
     setNewSessionDialogOpen: (newSessionDialogOpen) =>
       set({ newSessionDialogOpen }),
+    setDeleteConfirmSessionId: (deleteConfirmSessionId) =>
+      set({ deleteConfirmSessionId }),
     setClosedPrDialogOpen: (closedPrDialogOpen) => set({ closedPrDialogOpen }),
     setReopeningPr: (reopeningPr) => set({ reopeningPr }),
     setActivePrInfo: ({ prUrl, prNumber, prState }) =>
@@ -569,6 +573,10 @@ export function createWorkbenchStore(
         delete nextRepoContextMap[id];
         return {
           sessions: state.sessions.filter((s) => s.id !== id),
+          deleteConfirmSessionId:
+            state.deleteConfirmSessionId === id
+              ? null
+              : state.deleteConfirmSessionId,
           rightPanelTabByThread: nextTabMap,
           previewPlanDocByThread: nextPlanMap,
           inspectedSubagentIdByThread: nextInspectedMap,
@@ -805,6 +813,7 @@ export function createWorkbenchStore(
         activePrNumber: null,
         activePrState: null,
         closedPrDialogOpen: false,
+        deleteConfirmSessionId: null,
         reopeningPr: false,
         sessionInitStatus: "idle",
         sessionInitMessage: "",

@@ -86,6 +86,7 @@ export interface WorkbenchState {
   sessions: SessionItem[];
   loadingSessions: boolean;
   deletingSessionIds: Record<string, boolean>;
+  deleteConfirmSessionId: string | null;
   newSessionDialogOpen: boolean;
   rightPanelTabByThread: Record<string, RightPanelTab | null>;
   sidebarOpen: boolean;
@@ -150,6 +151,7 @@ export interface WorkbenchActions {
 
   // Shell & Dialog controls
   setNewSessionDialogOpen: (open: boolean) => void;
+  setDeleteConfirmSessionId: (sessionId: string | null) => void;
   setClosedPrDialogOpen: (open: boolean) => void;
   setReopeningPr: (reopening: boolean) => void;
   setActivePrInfo: (info: {
