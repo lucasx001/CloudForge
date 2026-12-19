@@ -132,20 +132,23 @@ export const DeleteSessionDialog = React.memo(function DeleteSessionDialog({
         </DialogHeader>
 
         {displayInfo ? (
-          <div className="space-y-1.5 rounded-md border border-border bg-muted/40 px-3.5 py-2.5 text-[13px]">
-            <div className="truncate font-medium text-foreground">
+          <div className="min-w-0 space-y-1.5 overflow-hidden rounded-md border border-border bg-muted/40 px-3.5 py-2.5 text-[13px]">
+            <div
+              title={displayInfo.title}
+              className="line-clamp-2 break-words font-medium text-foreground"
+            >
               {displayInfo.title}
             </div>
             {displayInfo.repoFullName || displayInfo.workBranch ? (
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
                 {displayInfo.repoFullName ? (
-                  <span className="inline-flex min-w-0 items-center gap-1.5 font-mono">
+                  <span className="inline-flex max-w-full min-w-0 items-center gap-1.5 font-mono">
                     <FolderGit2 className="size-3.5 shrink-0" />
                     <span className="truncate">{displayInfo.repoFullName}</span>
                   </span>
                 ) : null}
                 {displayInfo.workBranch ? (
-                  <span className="inline-flex min-w-0 items-center gap-1 font-mono">
+                  <span className="inline-flex max-w-full min-w-0 items-center gap-1 font-mono">
                     <GitBranch className="size-3 shrink-0" />
                     <span className="truncate">{displayInfo.workBranch}</span>
                   </span>

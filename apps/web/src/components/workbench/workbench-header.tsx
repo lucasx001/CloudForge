@@ -26,6 +26,11 @@ import {
   resolveActiveSessionStatusMeta,
 } from "@/lib/workbench/session-status";
 import {
+  THEME_STORAGE_KEY,
+  applyThemeMode,
+  readStoredTheme,
+} from "@/lib/workbench/theme";
+import {
   useWorkbenchStore,
   useWorkbenchStoreApi,
 } from "@/stores/workbench-store-provider";
@@ -50,7 +55,25 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
   const [isDark, setIsDark] = useState(false);
 
   useEffect(() => {
-    setIsDark(document.documentElement.classList.contains("dark"));
+    const stored = readStoredTheme();
+    if (stored) {
+      applyThemeMode(stored, { persist: false });
+      setIsDark(stored === "dark");
+    } else {
+      setIsDark(document.documentElement.classList.contains("dark"));
+    }
+
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== THEME_STORAGE_KEY) return;
+      if (event.newValue === "dark" || event.newValue === "light") {
+        applyThemeMode(event.newValue, { persist: false });
+        setIsDark(event.newValue === "dark");
+      }
+    };
+    window.addEventListener("storage", handleStorage);
+    return () => {
+      window.removeEventListener("storage", handleStorage);
+    };
   }, []);
 
   const {
@@ -192,9 +215,8 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
   }, [storeApi]);
 
   const handleToggleTheme = useCallback(() => {
-    const root = document.documentElement;
-    const nextDark = !root.classList.contains("dark");
-    root.classList.toggle("dark", nextDark);
+    const nextDark = !document.documentElement.classList.contains("dark");
+    applyThemeMode(nextDark ? "dark" : "light", { persist: true });
     setIsDark(nextDark);
   }, []);
 
