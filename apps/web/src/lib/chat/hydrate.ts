@@ -9,6 +9,7 @@ import type { SerializedMessageAttachment } from "@/lib/attachments/types";
 import {
   type CloudForgeUIMessage,
   DEFAULT_MODEL_LABEL,
+  type PlanCardData,
   type SubagentCardData,
   summarizeToolArgs,
 } from "@/lib/chat/types";
@@ -111,6 +112,7 @@ export function hydrateCheckpointMessages(
   const result: CloudForgeUIMessage[] = [];
   const toolOutputs = new Map<string, string>();
   const toolSubagentMeta = new Map<string, SubagentCardData>();
+  const toolPlanSnapshots = new Map<string, PlanCardData>();
   const dbSubagentsById = new Map<string, SubagentCardData>();
 
   if (opts?.subagents) {
@@ -158,12 +160,56 @@ export function hydrateCheckpointMessages(
             ...(rawSub.usage ? { usage: rawSub.usage } : {}),
           });
         }
+        const rawPlanSnap = (
+          msg.additional_kwargs as
+            | { cloudforge_plan_snapshot?: unknown }
+            | undefined
+        )?.cloudforge_plan_snapshot;
+        if (rawPlanSnap && typeof rawPlanSnap === "object") {
+          const parsedSnap = UpdatePlanArgsSchema.safeParse(rawPlanSnap);
+          if (parsedSnap.success) {
+            toolPlanSnapshots.set(callId, {
+              title: parsedSnap.data.title?.trim() || "执行计划",
+              steps: parsedSnap.data.steps.map((s) => ({
+                title: s.title.trim(),
+                status: s.status,
+              })),
+            });
+          }
+        }
       }
     }
   }
 
   let currentAssistant: CloudForgeUIMessage | null = null;
   let stepCounter = 0;
+
+  const upsertPlanPart = (
+    target: CloudForgeUIMessage,
+    idHint: string,
+    next: { title?: string; steps: PlanCardData["steps"] }
+  ) => {
+    const existingIdx = target.parts.findIndex((p) => p.type === "data-plan");
+    const existingPart = existingIdx >= 0 ? target.parts[existingIdx] : null;
+    const existingPlan =
+      existingPart && existingPart.type === "data-plan" ? existingPart : null;
+    const planPart = {
+      type: "data-plan" as const,
+      id: existingPlan?.id || idHint,
+      data: {
+        title: next.title?.trim() || existingPlan?.data.title || "执行计划",
+        steps: next.steps.map((s) => ({
+          title: s.title.trim(),
+          status: s.status,
+        })),
+      },
+    };
+    if (existingIdx >= 0) {
+      target.parts[existingIdx] = planPart;
+    } else {
+      target.parts.push(planPart);
+    }
+  };
 
   const flushAssistant = () => {
     if (currentAssistant && currentAssistant.parts.length > 0) {
@@ -312,22 +358,10 @@ export function hydrateCheckpointMessages(
           }
           const parsed = UpdatePlanArgsSchema.safeParse(args);
           if (parsed.success) {
-            const existingIdx = target.parts.findIndex(
-              (p) => p.type === "data-plan"
-            );
-            const planPart = {
-              type: "data-plan" as const,
-              id: `plan-${threadId}-${i}`,
-              data: {
-                title: parsed.data.title?.trim() || "执行计划",
-                steps: parsed.data.steps,
-              },
-            };
-            if (existingIdx >= 0) {
-              target.parts[existingIdx] = planPart;
-            } else {
-              target.parts.push(planPart);
-            }
+            upsertPlanPart(target, `plan-${threadId}-${i}`, {
+              title: parsed.data.title,
+              steps: parsed.data.steps,
+            });
           }
           continue;
         }
@@ -381,6 +415,7 @@ export function hydrateCheckpointMessages(
           const fromDb = dbSubagentsById.get(callId);
           const merged = fromTool ?? fromDb;
           const toolOut = toolOutputs.get(callId);
+          const syncedPlan = toolPlanSnapshots.get(callId);
 
           if (merged) {
             target.parts.push({
@@ -388,6 +423,9 @@ export function hydrateCheckpointMessages(
               id: `subagent-${callId}`,
               data: merged,
             });
+            if (syncedPlan) {
+              upsertPlanPart(target, `plan-${threadId}-${i}`, syncedPlan);
+            }
             continue;
           }
 
@@ -396,7 +434,8 @@ export function hydrateCheckpointMessages(
             const isGuardRejected =
               typeof toolOut === "string" &&
               (toolOut.startsWith("当前处于 ") ||
-                toolOut.startsWith("单批次最多"));
+                toolOut.startsWith("单批次最多") ||
+                toolOut.startsWith("本轮子代理派发已达上限"));
             target.parts.push({
               type: "data-subagent",
               id: `subagent-${callId}`,
@@ -422,6 +461,9 @@ export function hydrateCheckpointMessages(
                   : {}),
               },
             });
+            if (syncedPlan) {
+              upsertPlanPart(target, `plan-${threadId}-${i}`, syncedPlan);
+            }
             continue;
           }
         }

@@ -75,8 +75,10 @@ import {
   MAX_SUBAGENTS_PER_BATCH,
   type PendingSubagentCall,
   RepoContextIndexSchema,
+  type SubagentLifecycleEvent,
   type SubagentParentCustomEvent,
   formatLoadedSkillOutput,
+  resolveMaxSubagentsPerTurn,
   runSubagentBatch,
 } from "@/lib/unified-agent/subagent-graph";
 
@@ -332,11 +334,22 @@ const PendingSubagentCallSchema = z.object({
   scopePaths: z.array(z.string()).default(() => []),
   modelTier: SubagentModelTierSchema.optional(),
   skills: z.array(z.string()).default(() => []),
+  planStepIndex: z.number().int().min(1).max(12).optional(),
 });
 
 const ChangedFileSchema = z.object({
   status: z.string(),
   path: z.string(),
+});
+
+const CurrentPlanStateSchema = z.object({
+  title: z.string(),
+  steps: z.array(
+    z.object({
+      title: z.string(),
+      status: z.enum(["pending", "in_progress", "completed"]),
+    })
+  ),
 });
 
 const PendingQuestionStateSchema = z.object({
@@ -382,13 +395,18 @@ const UnifiedAgentState = new StateSchema({
   planSubmitted: z.boolean().default(false),
   planNudgeCount: z.number().default(0),
 
+  // Agent 编码模式实时执行计划（update_plan 持久化，跨中断恢复保留，新回合重置）
+  currentPlan: CurrentPlanStateSchema.nullable().default(null),
+  planLastUpdatedStep: z.number().default(0),
+
   // 主动提问挂起态（tools -> ask_user 节点交接）
   pendingQuestion: PendingQuestionStateSchema.nullable().default(null),
 
-  // 子代理委派队列（tools -> run_subagents 节点交接）
+  // 子代理委派队列（tools -> run_subagents 节点交接）与本轮累计派发计数
   pendingSubagentCalls: z
     .array(PendingSubagentCallSchema)
     .default(() => []),
+  subagentCountInTurn: z.number().default(0),
 
   // 云端工作区状态
   repoUrl: z.string().default(""),
@@ -458,7 +476,7 @@ const UNIFIED_SYSTEM_PROMPT = [
   "3. 明确的小 Bug 修复、文案补充或局部代码改动：先阅读相关代码确认上下文，再使用 `edit_file` / `write_file` 精准最小改动，必要时通过 `run_command` 验证，最后汇总结果。",
   "4. 较复杂的需求、多文件重构或新功能开发：",
   "   - 如果需求存在不明确之处、关键边界条件缺失或存在多种合理的技术/交互方案，**先调用 `ask_user_question` 主动向用户提问，并给出清晰的 A、B、C 等候选选项**，待用户反馈后再继续。",
-  "   - 在动手改代码前，先调用 `update_plan` 制定简洁的分步执行计划（3~6 步），并在执行过程中随进度更新各步骤状态（`pending` → `in_progress` → `completed`）。",
+  "   - 在动手改代码前，先调用 `update_plan` 制定简洁的分步执行计划（通常 3~8 步，最多 12 步），并将当前立即要执行的步骤标为 `in_progress`（普通单线编码时同一时刻保持最多 1 个 `in_progress`）。`update_plan` 不消耗步数预算，可与 `read_file` / `edit_file` / `run_command` 在同一轮并行调用：每完成并核验一步立即更新为 `completed` 并推进下一步，输出最终总结前务必将全部已完成步骤更新为 `completed`。",
   "   - 逐步实施代码改动，完成后运行可用的 typecheck / lint / test 验证并自检 `git_diff`。",
   "5. Agent 编码模式约束：",
   "   - 修改任何现有文件前务必先用 `read_file` 核对内容；优先用 `edit_file` 局部修改，保持原有风格。",
@@ -489,6 +507,11 @@ const UNIFIED_SYSTEM_PROMPT = [
   "  1. **用户明确要求（最高优先级）**：当用户使用 `/subagent` 命令，或在自然语言中明确说「使用 subagent / 子代理 / 并行分派」来完成任务时，你**必须**响应用户意图，先最多用 1~2 步快速确认目录边界（如已明确可直接派发），随后将核心调研/审查/编码/验证任务拆解并调用 `delegate_subagent` 委派执行。",
   "  2. **自主判断（中优先级）**：即使用户未显式提及，当任务涉及同时调研 2~4 个独立模块、隔离大范围代码搜索以免撑爆主上下文、或需要“实现 + 独立验证”分离时，可自主使用 `delegate_subagent`（在 `/plan` 模式下也鼓励并行派发多个 `explore` / `reviewer` 子代理）。",
   "  3. **轻量任务直接执行**：仅读取 1~2 个文件、简单问答或局部小修改，且用户未要求使用子代理时，直接调用常规工具完成，避免额外开销。",
+  "- 拆解与预算规范（关键）：",
+  "  1. **控制粒度与总量**：优先按子系统/职责合并为 **2~4 个粗粒度、边界互不重叠的子任务**（单批最多 4 个，单轮总计有严格数量上限，严禁按单个文件或细碎问题派发 8~10 个子代理）。",
+  "  2. **任务边界清晰可收敛**：每个子代理拥有有限工具轮次，务必通过 `scopePaths` 与明确的验收问题限定范围，不要把「全仓通读」或「端到端全部改造」笼统丢给单个子代理。",
+  "  3. **避免接力重试雪崩**：若某子代理因触碰轮次上限只返回了部分结果，优先复用其已有结论，对少量遗留缺口由主 Agent 直接读取或补齐，不要盲目重复派发新一轮多个子代理。",
+  "  4. **与 `update_plan` 实时联动**：在 Agent 编码模式下使用子代理协作完成复杂任务时，先调用 `update_plan` 列出有序步骤，并在每次调用 `delegate_subagent` 时填写对应的 `planStepIndex`（从 1 开始）；系统会在子代理实际启动时自动将对应步骤置为 `in_progress`、顺利完成时自动置为 `completed` 并实时更新前端卡片。由主 Agent 亲自执行的整合、收尾或未绑定步骤仍需调用 `update_plan` 及时同步。",
   "",
   "### 仓库规范与 Agent Skills 遵循机制",
   "- 严格遵守工作区就绪时注入的根级规范（`AGENTS.md` / `CLAUDE.md` 等），以及读取或编辑文件时工具返回的 `<system-reminder source=\"cloudforge-repo-context\">` 子目录规范与路径级规则。",
@@ -506,8 +529,9 @@ const SUBAGENT_COMMAND_ENTRY_REMINDER = [
   "[系统提示：用户通过 /subagent 命令显式启用了子代理协作模式]",
   "本轮你必须作为协调者（Orchestrator）工作：",
   "1. 如需摸清目录或文件边界，最多先用 1~2 步只读工具快速定位；若范围已经清晰，可直接派发；",
-  "2. 将核心调研、评审、编码或验证工作拆解为 1~4 个职责清晰、自包含的子任务，调用 `delegate_subagent` 委派执行（相互独立的 `explore` / `reviewer` 任务请在同一步并发发出多个调用）；",
-  "3. 不要跳过子代理亲自包揽全部代码扫描或修改；待所有子代理返回结构化报告后，由你负责整合汇总、补充衔接处理并向用户输出最终答复。",
+  "2. 若任务包含多个阶段，先（或同轮）调用 `update_plan` 列出有序执行步骤，随后将核心调研、评审、编码或验证工作按子系统/职责合并拆解为 **2~4 个职责清晰、互不重叠、自包含的子任务**，调用 `delegate_subagent` 委派执行并**传入对应的 `planStepIndex`（从 1 开始）**以便实时自动更新计划进度（相互独立的 `explore` / `reviewer` 任务请在同一步并发发出；严禁过度切分或无休止分波派发超过本轮预算）；",
+  "3. 每个子代理都必须给出精准的 `scopePaths` 与可收敛的目标清单，避免其在大范围扫描中触碰轮次上限；",
+  "4. 不要跳过子代理亲自包揽全部代码扫描或修改；待子代理返回结构化报告后，由你负责整合汇总、补齐少量遗留细节并同步更新剩余 `update_plan` 步骤后向用户输出最终答复。",
 ].join("\n");
 
 const PLAN_SYNTHESIS_TAIL_REMINDER = [
@@ -700,6 +724,73 @@ function appendTailReminder(
       additional_kwargs: { cloudforge_internal: true },
     }),
   ];
+}
+
+function formatUpdatePlanToolReply(steps: AgentPlanStep[]): string {
+  const total = steps.length;
+  const completed = steps.filter((s) => s.status === "completed").length;
+  if (total > 0 && completed === total) {
+    return `已更新任务执行计划（已完成 ${completed}/${total} 步，全部步骤已完成）。`;
+  }
+  const activeLabels = steps
+    .map((s, idx) =>
+      s.status === "in_progress" ? `${idx + 1}. ${s.title}` : null
+    )
+    .filter((label): label is string => Boolean(label));
+  if (activeLabels.length > 0) {
+    return `已更新任务执行计划（已完成 ${completed}/${total} 步；当前进行中：${activeLabels.join("、")}）。`;
+  }
+  return `已更新任务执行计划（已完成 ${completed}/${total} 步）。`;
+}
+
+function formatCurrentPlanReminder(plan: {
+  title: string;
+  steps: AgentPlanStep[];
+}): string {
+  const total = plan.steps.length;
+  if (total === 0) return "";
+  const completed = plan.steps.filter((s) => s.status === "completed").length;
+  if (completed === total) return "";
+
+  const lines = [
+    `[计划进度同步提醒] 当前执行计划「${plan.title || "执行计划"}」（已完成 ${completed}/${total} 步）：`,
+    ...plan.steps.map((s, idx) => `${idx + 1}. [${s.status}] ${s.title}`),
+    "若当前步骤已完成或已切换到下一步，请在本轮工具调用中顺带调用 `update_plan` 同步进度（可与读写/命令工具同轮并行调用，不消耗步数预算）；所有改动与验证完成后请务必将全部已完成步骤更新为 `completed` 再输出最终总结。",
+  ];
+  return lines.join("\n");
+}
+
+function formatSubagentPlanSyncNotice(
+  plan: { title: string; steps: AgentPlanStep[] },
+  autoSynced: boolean
+): string {
+  const total = plan.steps.length;
+  if (total === 0) return "";
+  const completed = plan.steps.filter((s) => s.status === "completed").length;
+  if (completed === total) {
+    return autoSynced
+      ? `\n\n[计划进度已自动同步] 当前执行计划「${plan.title || "执行计划"}」全部 ${total}/${total} 步已自动更新为 completed。`
+      : "";
+  }
+
+  const stepLines = plan.steps.map(
+    (s, idx) => `${idx + 1}. [${s.status}] ${s.title}`
+  );
+  if (autoSynced) {
+    return [
+      "",
+      `[计划进度已自动同步] 当前执行计划「${plan.title || "执行计划"}」（已完成 ${completed}/${total} 步）：`,
+      ...stepLines,
+      "后续派发子代理时请继续填写对应的 `planStepIndex`；由主 Agent 亲自执行的整合/验证或因上限未自动勾选的步骤，请调用 `update_plan` 及时更新。",
+    ].join("\n");
+  }
+
+  return [
+    "",
+    `[计划进度同步提醒] 当前执行计划「${plan.title || "执行计划"}」（已完成 ${completed}/${total} 步）：`,
+    ...stepLines,
+    "本批次子代理未触发计划自动勾选（未填写 `planStepIndex` 或有子代理失败/触碰轮次上限）。请根据以上报告调用 `update_plan` 更新步骤进度，后续派发子代理时请填写对应的 `planStepIndex`（从 1 开始）。",
+  ].join("\n");
 }
 
 function normalizeQuestionList(
@@ -940,6 +1031,7 @@ async function prepareTurnNode(
     turnMode: nextTurnMode,
     subagentCommandActive: isSubagentCommand,
     pendingSubagentCalls: [],
+    subagentCountInTurn: 0,
     hintedSkillNamesInTurn: [],
     stepCount: 0,
     toolCallCount: 0,
@@ -948,6 +1040,8 @@ async function prepareTurnNode(
     mutatedInTurn: false,
     planSubmitted: false,
     planNudgeCount: 0,
+    currentPlan: null,
+    planLastUpdatedStep: 0,
     pendingQuestion: null,
     decision: "pending" as const,
     lastSummary: "",
@@ -1414,21 +1508,47 @@ async function agentNode(
   const { provider, modelId } = resolveLlmTarget(configurable.model);
 
   // 动态轮次提醒仅在关键里程碑 / 边界触发，并注入消息尾部（绝不污染 SystemMessage）
-  const tailReminder = isPlanMode
-    ? forcePlanSubmission
-      ? "[探索轮次已达上限] 你已完成充分的代码调研，现在请立即调用 `submit_plan` 工具提交完整的 Markdown `implement.md` 规划文档（与用户提问语言一致，涵盖背景目标、现有代码分析、详细实施方案、涉及文件清单、验证与测试计划、风险与注意事项），不要再调用其他只读探测工具。"
-      : remainingSteps === 3
-        ? `[轮次提醒] 当前已执行 ${state.stepCount}/${state.maxSteps} 轮探索（剩余 ${remainingSteps} 轮）。请尽快收尾调研，直接调用 \`submit_plan\` 提交完整的 Markdown \`implement.md\` 文档（与用户提问语言一致）。`
-        : ""
-    : remainingSteps === 0
-      ? "[工具轮次已达上限] 当前已达到本轮工具调用上限，请不再调用任何工具，直接基于前面已读取的真实代码与执行结果，使用与用户提问一致的语言输出清晰简洁的 Markdown 最终总结。"
-      : state.subagentCommandActive &&
-          state.stepCount >= 1 &&
-          state.stepCount <= 2
-        ? "[/subagent 委派提醒] 你已完成了初步目录定位，现在请立即调用 `delegate_subagent` 将核心任务拆解派发给子代理执行，而不是继续亲自逐个读取或修改文件。"
-        : remainingSteps === 5 && state.stepCount > 0
-          ? `[轮次提醒] 当前已执行 ${state.stepCount}/${state.maxSteps} 轮工具调用（剩余 ${remainingSteps} 轮）。请优先收尾核心改动、运行必要的 typecheck / test 验证并检查 git_diff，避免在上限前遗留未完成修改。`
-          : "";
+  const tailReminders: string[] = [];
+  if (isPlanMode) {
+    if (forcePlanSubmission) {
+      tailReminders.push(
+        "[探索轮次已达上限] 你已完成充分的代码调研，现在请立即调用 `submit_plan` 工具提交完整的 Markdown `implement.md` 规划文档（与用户提问语言一致，涵盖背景目标、现有代码分析、详细实施方案、涉及文件清单、验证与测试计划、风险与注意事项），不要再调用其他只读探测工具。"
+      );
+    } else if (remainingSteps === 3) {
+      tailReminders.push(
+        `[轮次提醒] 当前已执行 ${state.stepCount}/${state.maxSteps} 轮探索（剩余 ${remainingSteps} 轮）。请尽快收尾调研，直接调用 \`submit_plan\` 提交完整的 Markdown \`implement.md\` 文档（与用户提问语言一致）。`
+      );
+    }
+  } else if (remainingSteps === 0) {
+    tailReminders.push(
+      "[工具轮次已达上限] 当前已达到本轮工具调用上限，请不再调用任何工具，直接基于前面已读取的真实代码与执行结果，使用与用户提问一致的语言输出清晰简洁的 Markdown 最终总结。"
+    );
+  } else {
+    if (
+      state.subagentCommandActive &&
+      state.stepCount >= 1 &&
+      state.stepCount <= 2
+    ) {
+      tailReminders.push(
+        "[/subagent 委派提醒] 你已完成了初步目录定位，现在请立即调用 `delegate_subagent` 将核心任务拆解派发给子代理执行，而不是继续亲自逐个读取或修改文件。"
+      );
+    }
+    if (remainingSteps === 5 && state.stepCount > 0) {
+      tailReminders.push(
+        `[轮次提醒] 当前已执行 ${state.stepCount}/${state.maxSteps} 轮工具调用（剩余 ${remainingSteps} 轮）。请优先收尾核心改动、运行必要的 typecheck / test 验证并检查 git_diff，避免在上限前遗留未完成修改。`
+      );
+    }
+    if (
+      state.currentPlan &&
+      state.stepCount - state.planLastUpdatedStep >= 2
+    ) {
+      const planReminder = formatCurrentPlanReminder(state.currentPlan);
+      if (planReminder) {
+        tailReminders.push(planReminder);
+      }
+    }
+  }
+  const tailReminder = tailReminders.join("\n\n");
 
   const baseSystemPrompt =
     configurable.systemPrompt?.trim() || UNIFIED_SYSTEM_PROMPT;
@@ -1544,6 +1664,9 @@ async function toolsNode(
   let planSummary = state.planSummary;
   let planDoc = state.planDoc;
   let planSubmitted = state.planSubmitted;
+  let currentPlan = state.currentPlan;
+  let planLastUpdatedStep = state.planLastUpdatedStep;
+  let updatedPlanInRound = false;
 
   const queuedAskCallIds: string[] = [];
   const queuedQuestions: ClarificationQuestion[] = [];
@@ -1652,22 +1775,27 @@ async function toolsNode(
 
       const title =
         parsed.data.title?.trim() ||
+        currentPlan?.title ||
         state.turnInput.slice(0, 50) ||
         "执行计划";
+      const steps: AgentPlanStep[] = parsed.data.steps.map((s) => ({
+        title: s.title.trim(),
+        status: s.status,
+      }));
+      currentPlan = { title, steps };
+      updatedPlanInRound = true;
+
       config?.writer?.({
         type: "plan_updated",
         title,
-        steps: parsed.data.steps,
+        steps,
       } satisfies UnifiedAgentCustomEvent);
 
-      const completed = parsed.data.steps.filter(
-        (s) => s.status === "completed"
-      ).length;
       toolMessages.push(
         new ToolMessage({
           tool_call_id: callId,
           name: call.name,
-          content: `已更新任务执行计划（已完成 ${completed}/${parsed.data.steps.length} 步）。`,
+          content: formatUpdatePlanToolReply(steps),
         })
       );
       continue;
@@ -1753,12 +1881,26 @@ async function toolsNode(
         continue;
       }
 
+      const maxSubagentsPerTurn = resolveMaxSubagentsPerTurn();
+      const usedInTurn =
+        state.subagentCountInTurn + queuedSubagentCalls.length;
+      if (usedInTurn >= maxSubagentsPerTurn) {
+        toolMessages.push(
+          new ToolMessage({
+            tool_call_id: callId,
+            name: call.name,
+            content: `本轮子代理派发已达上限（共 ${maxSubagentsPerTurn} 个）。请不再派发新的子代理，直接整合已有子代理报告并在主上下文中完成剩余核验或改动。`,
+          })
+        );
+        continue;
+      }
+
       if (queuedSubagentCalls.length >= MAX_SUBAGENTS_PER_BATCH) {
         toolMessages.push(
           new ToolMessage({
             tool_call_id: callId,
             name: call.name,
-            content: `单批次最多同时派发 ${MAX_SUBAGENTS_PER_BATCH} 个子代理，请先等待当前批次完成后再派发其余任务。`,
+            content: `单批次最多同时派发 ${MAX_SUBAGENTS_PER_BATCH} 个子代理（本轮总上限 ${maxSubagentsPerTurn} 个，当前已排队/已派发 ${usedInTurn} 个）。请先整合本批次结果，仅在确实必要时合并剩余任务后再派发，避免过度拆分。`,
           })
         );
         continue;
@@ -1779,6 +1921,9 @@ async function toolsNode(
                 .map((s) => s.trim())
                 .filter(Boolean),
             }
+          : {}),
+        ...(typeof parsed.data.planStepIndex === "number"
+          ? { planStepIndex: parsed.data.planStepIndex }
           : {}),
       });
       continue;
@@ -2005,6 +2150,9 @@ async function toolsNode(
   if (executedSandboxToolInRound) {
     nextStepCount += 1;
   }
+  if (updatedPlanInRound) {
+    planLastUpdatedStep = nextStepCount;
+  }
 
   return {
     messages: toolMessages,
@@ -2021,6 +2169,8 @@ async function toolsNode(
     planSummary,
     planDoc,
     planSubmitted,
+    currentPlan,
+    planLastUpdatedStep,
     pendingQuestion,
     pendingSubagentCalls: queuedSubagentCalls,
     loadedSkillNames: Array.from(loadedSkillSet),
@@ -2118,6 +2268,84 @@ async function runSubagentsNode(
     ...getAllLlmSecrets(),
   ];
 
+  // 若存在当前执行计划（Agent 模式），在子代理实际启动/完成时实时同步对应计划步骤并推送前端
+  const workingPlan: { title: string; steps: AgentPlanStep[] } | null =
+    state.turnMode === "agent" && state.currentPlan
+      ? {
+          title: state.currentPlan.title,
+          steps: state.currentPlan.steps.map((s) => ({ ...s })),
+        }
+      : null;
+
+  let planMutatedBySubagents = false;
+  const boundStepTrackers = new Map<
+    number,
+    { total: number; completedCleanly: number }
+  >();
+  if (workingPlan) {
+    for (const call of calls) {
+      if (typeof call.planStepIndex !== "number") continue;
+      const stepIdx = call.planStepIndex - 1;
+      if (stepIdx < 0 || stepIdx >= workingPlan.steps.length) continue;
+      const prev = boundStepTrackers.get(stepIdx);
+      if (prev) {
+        prev.total += 1;
+      } else {
+        boundStepTrackers.set(stepIdx, { total: 1, completedCleanly: 0 });
+      }
+    }
+  }
+
+  const emitWorkingPlanUpdate = () => {
+    if (!workingPlan) return;
+    config?.writer?.({
+      type: "plan_updated",
+      title: workingPlan.title,
+      steps: workingPlan.steps.map((s) => ({ ...s })),
+    } satisfies UnifiedAgentCustomEvent);
+  };
+
+  const handleSubagentStateChange =
+    workingPlan && boundStepTrackers.size > 0
+      ? (event: SubagentLifecycleEvent) => {
+          if (typeof event.call.planStepIndex !== "number") return;
+          const stepIdx = event.call.planStepIndex - 1;
+          if (stepIdx < 0 || stepIdx >= workingPlan.steps.length) return;
+
+          if (event.kind === "started") {
+            if (workingPlan.steps[stepIdx].status === "pending") {
+              workingPlan.steps[stepIdx] = {
+                ...workingPlan.steps[stepIdx],
+                status: "in_progress",
+              };
+              planMutatedBySubagents = true;
+              emitWorkingPlanUpdate();
+            }
+            return;
+          }
+
+          const tracker = boundStepTrackers.get(stepIdx);
+          if (
+            tracker &&
+            event.result.status === "completed" &&
+            !event.result.hitStepLimit
+          ) {
+            tracker.completedCleanly += 1;
+            if (
+              tracker.completedCleanly >= tracker.total &&
+              workingPlan.steps[stepIdx].status !== "completed"
+            ) {
+              workingPlan.steps[stepIdx] = {
+                ...workingPlan.steps[stepIdx],
+                status: "completed",
+              };
+              planMutatedBySubagents = true;
+              emitWorkingPlanUpdate();
+            }
+          }
+        }
+      : undefined;
+
   const batchResult = await runSubagentBatch({
     calls,
     parentThreadId: threadId,
@@ -2135,42 +2363,78 @@ async function runSubagentsNode(
     parentWriter: config?.writer
       ? (ev) => config.writer?.(ev satisfies UnifiedAgentCustomEvent)
       : undefined,
+    onSubagentStateChange: handleSubagentStateChange,
     signal: config?.signal,
     secrets,
   });
 
-  const toolMessages = batchResult.results.map(
-    (res) =>
-      new ToolMessage({
-        tool_call_id: res.callId,
-        name: "delegate_subagent",
-        content: [
-          `[Subagent 报告 · role=${res.role} · model=${res.model} · status=${res.status}]`,
-          `标题：${res.title}`,
-          "",
-          res.report,
-        ].join("\n"),
-        additional_kwargs: {
-          cloudforge_subagent: {
-            subagentId: res.callId,
-            batchId: res.batchId,
-            role: res.role,
-            title: res.title,
-            prompt: res.prompt,
-            scopePaths: res.scopePaths,
-            model: res.model,
-            status: res.status,
-            stepCount: res.stepCount,
-            toolCallCount: res.toolCallCount,
-            durationMs: res.durationMs,
-            mutated: res.mutated,
-            summary: res.summary,
-            ...(res.errorText ? { errorText: res.errorText } : {}),
-            ...(res.usage ? { usage: res.usage } : {}),
-          },
-        },
-      })
+  const nextSubagentCountInTurn =
+    state.subagentCountInTurn + batchResult.results.length;
+  const maxSubagentsPerTurn = resolveMaxSubagentsPerTurn();
+  const remainingSubagentQuota = Math.max(
+    0,
+    maxSubagentsPerTurn - nextSubagentCountInTurn
   );
+
+  const planSyncNotice = workingPlan
+    ? formatSubagentPlanSyncNotice(workingPlan, planMutatedBySubagents)
+    : "";
+
+  const toolMessages = batchResult.results.map((res, idx) => {
+    const budgetTag = res.hitStepLimit
+      ? ` · ⚠️ 触碰轮次上限(${res.stepCount}/${res.maxSteps})`
+      : ` · rounds=${res.stepCount}/${res.maxSteps}`;
+    const isLastInBatch = idx === batchResult.results.length - 1;
+    const quotaNotice =
+      isLastInBatch && remainingSubagentQuota <= 2
+        ? remainingSubagentQuota === 0
+          ? `\n\n[子代理预算提示] 本轮已派发 ${nextSubagentCountInTurn}/${maxSubagentsPerTurn} 个子代理（已达上限）。请直接整合以上报告并在主上下文中完成剩余工作。`
+          : `\n\n[子代理预算提示] 本轮已派发 ${nextSubagentCountInTurn}/${maxSubagentsPerTurn} 个子代理（剩余额度 ${remainingSubagentQuota} 个）。请优先复用已有结论，避免再过度拆分派发。`
+        : "";
+    const stepLimitNotice = res.hitStepLimit
+      ? "注意：该子代理已触碰工具轮次上限并提前收敛；请优先复用其已有结论，对少量遗留缺口由主 Agent 直接读取/补齐，避免重复派发重叠子代理。\n"
+      : "";
+    const trailingPlanNotice = isLastInBatch ? planSyncNotice : "";
+
+    return new ToolMessage({
+      tool_call_id: res.callId,
+      name: "delegate_subagent",
+      content: [
+        `[Subagent 报告 · role=${res.role} · model=${res.model} · status=${res.status}${budgetTag}]`,
+        `标题：${res.title}`,
+        ...(stepLimitNotice ? [stepLimitNotice] : []),
+        "",
+        `${res.report}${quotaNotice}${trailingPlanNotice}`,
+      ].join("\n"),
+      additional_kwargs: {
+        cloudforge_subagent: {
+          subagentId: res.callId,
+          batchId: res.batchId,
+          role: res.role,
+          title: res.title,
+          prompt: res.prompt,
+          scopePaths: res.scopePaths,
+          model: res.model,
+          status: res.status,
+          stepCount: res.stepCount,
+          toolCallCount: res.toolCallCount,
+          durationMs: res.durationMs,
+          mutated: res.mutated,
+          summary: res.summary,
+          ...(res.errorText ? { errorText: res.errorText } : {}),
+          ...(res.usage ? { usage: res.usage } : {}),
+        },
+        ...(isLastInBatch && planMutatedBySubagents && workingPlan
+          ? {
+              cloudforge_plan_snapshot: {
+                title: workingPlan.title,
+                steps: workingPlan.steps.map((s) => ({ ...s })),
+              },
+            }
+          : {}),
+      },
+    });
+  });
 
   const anyMutated = batchResult.results.some((r) => r.mutated);
   const finalSandboxId = batchResult.recoveredSandboxId || currentSandboxId;
@@ -2178,10 +2442,17 @@ async function runSubagentsNode(
   return {
     messages: toolMessages,
     pendingSubagentCalls: [],
+    subagentCountInTurn: nextSubagentCountInTurn,
     subagentCommandActive: false,
     stepCount: state.stepCount + 1,
     toolCallCount: state.toolCallCount + batchResult.results.length,
     mutatedInTurn: state.mutatedInTurn || anyMutated,
+    ...(planMutatedBySubagents && workingPlan
+      ? {
+          currentPlan: workingPlan,
+          planLastUpdatedStep: state.stepCount + 1,
+        }
+      : {}),
     ...(finalSandboxId && finalSandboxId !== state.sandboxId
       ? {
           sandboxId: finalSandboxId,
@@ -2651,6 +2922,9 @@ function planReviewNode(
       decision: "approve_plan" as const,
       turnMode: "agent" as const,
       planSubmitted: false,
+      currentPlan: null,
+      planLastUpdatedStep: 0,
+      subagentCountInTurn: 0,
       stepCount: 0,
       toolCallCount: 0,
       maxSteps: resolveMaxCodeSteps(),
@@ -2675,6 +2949,7 @@ function planReviewNode(
       planSubmitted: false,
       planDoc: "",
       planNudgeCount: 0,
+      subagentCountInTurn: 0,
       lastSummary: "",
       maxSteps: state.stepCount + DEFAULT_RESUME_EXTRA_STEPS,
       messages: [
@@ -2882,6 +3157,7 @@ function publishApprovalNode(
       decision: "revise" as const,
       turnMode: "agent" as const,
       mutatedInTurn: true,
+      subagentCountInTurn: 0,
       suggestedCommitMessage: "",
       lastSummary: "",
       maxSteps: state.stepCount + DEFAULT_RESUME_EXTRA_STEPS,

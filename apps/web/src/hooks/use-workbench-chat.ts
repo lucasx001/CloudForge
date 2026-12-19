@@ -108,6 +108,74 @@ function formatClarificationUserDisplay(
   return lines.join("\n");
 }
 
+function isSameMessagePart(
+  a: CloudForgeUIMessage["parts"][number],
+  b: CloudForgeUIMessage["parts"][number]
+): boolean {
+  if (a === b) return true;
+  if (a.type !== b.type) return false;
+
+  if (a.type === "text" && b.type === "text") {
+    return a.text === b.text && a.state === b.state;
+  }
+  if (a.type === "reasoning" && b.type === "reasoning") {
+    return a.text === b.text && a.state === b.state;
+  }
+  if (a.type === "dynamic-tool" && b.type === "dynamic-tool") {
+    return (
+      a.toolCallId === b.toolCallId &&
+      a.state === b.state &&
+      a.toolName === b.toolName
+    );
+  }
+  if (a.type === "data-plan" && b.type === "data-plan") {
+    if (a.id !== b.id || a.data.title !== b.data.title) return false;
+    const stepsA = a.data.steps ?? [];
+    const stepsB = b.data.steps ?? [];
+    if (stepsA.length !== stepsB.length) return false;
+    for (let i = 0; i < stepsA.length; i += 1) {
+      if (
+        stepsA[i].title !== stepsB[i].title ||
+        stepsA[i].status !== stepsB[i].status
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (a.type === "data-subagent" && b.type === "data-subagent") {
+    return (
+      a.data.subagentId === b.data.subagentId &&
+      a.data.status === b.data.status &&
+      a.data.stepCount === b.data.stepCount &&
+      a.data.toolCallCount === b.data.toolCallCount &&
+      a.data.summary === b.data.summary &&
+      a.data.errorText === b.data.errorText
+    );
+  }
+  if (a.type === "data-plan-doc" && b.type === "data-plan-doc") {
+    return (
+      a.id === b.id &&
+      a.data.title === b.data.title &&
+      a.data.content === b.data.content
+    );
+  }
+  if (a.type === "data-clarification" && b.type === "data-clarification") {
+    return a.id === b.id && a.data.responseSummary === b.data.responseSummary;
+  }
+  if (a.type === "data-pr" && b.type === "data-pr") {
+    return (
+      a.data.prNumber === b.data.prNumber &&
+      a.data.prUrl === b.data.prUrl &&
+      a.data.updated === b.data.updated
+    );
+  }
+  if (a.type === "data-status" && b.type === "data-status") {
+    return a.data.phase === b.data.phase && a.data.message === b.data.message;
+  }
+  return true;
+}
+
 function isSameMessageList(
   a: CloudForgeUIMessage[],
   b: CloudForgeUIMessage[]
@@ -115,8 +183,15 @@ function isSameMessageList(
   if (a === b) return true;
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {
-    if (a[i].id !== b[i].id || a[i].parts.length !== b[i].parts.length) {
+    const partsA = a[i].parts;
+    const partsB = b[i].parts;
+    if (a[i].id !== b[i].id || partsA.length !== partsB.length) {
       return false;
+    }
+    for (let j = 0; j < partsA.length; j += 1) {
+      if (!isSameMessagePart(partsA[j], partsB[j])) {
+        return false;
+      }
     }
   }
   return true;

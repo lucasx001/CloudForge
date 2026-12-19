@@ -97,7 +97,7 @@ export const UpdatePlanArgsSchema = z.object({
   steps: z
     .array(UpdatePlanStepSchema)
     .min(1)
-    .max(8)
+    .max(12)
     .describe("当前任务的有序执行步骤及最新状态"),
 });
 
@@ -167,6 +167,15 @@ export const DelegateSubagentArgsSchema = z.object({
     .max(4)
     .optional()
     .describe("可选：明确要求该子代理必须遵循的仓库 Skill 名称列表"),
+  planStepIndex: z
+    .number()
+    .int()
+    .min(1)
+    .max(12)
+    .optional()
+    .describe(
+      "可选（Agent 编码模式）：绑定当前 update_plan 执行计划中对应的步骤序号（从 1 开始）。填写后，该子代理启动时自动将该步骤标为 in_progress，成功完成时自动标为 completed 并实时推送到前端（多个子代理绑定同一步骤时，等全部均顺利完成后再标为 completed）"
+    ),
 });
 
 export function isReadOnlySubagentRole(role: SubagentRole): boolean {
@@ -310,7 +319,7 @@ function createReadOnlySandboxTools(session?: SandboxSession) {
       const content = await liveSession.readFile(path);
       const lines = content.split(/\r?\n/);
       const start = Math.max(1, startLine ?? 1);
-      const end = Math.min(lines.length, endLine ?? start + 249);
+      const end = Math.min(lines.length, endLine ?? start + 399);
       const sliced = lines
         .slice(start - 1, end)
         .map((line, i) => `${start + i}: ${line}`)
@@ -322,7 +331,7 @@ function createReadOnlySandboxTools(session?: SandboxSession) {
     {
       name: "read_file",
       description:
-        "按行号读取仓库中的文件内容（默认最多读取 250 行）。修改任何文件前请先读取确认上下文。",
+        "按行号读取仓库中的文件内容（默认最多读取 400 行）。修改任何文件前请先读取确认上下文。",
       schema: z.object({
         path: z.string().min(1).describe("相对仓库根目录的文件路径"),
         startLine: z
@@ -336,7 +345,7 @@ function createReadOnlySandboxTools(session?: SandboxSession) {
           .int()
           .min(1)
           .optional()
-          .describe("结束行号（包含），默认 startLine + 249"),
+          .describe("结束行号（包含），默认 startLine + 399"),
       }),
     }
   );
@@ -550,7 +559,7 @@ function createUpdatePlanTool() {
     {
       name: "update_plan",
       description:
-        "当遇到较复杂的多文件改动或新功能开发时，用于制定并实时更新分步执行计划（pending / in_progress / completed），让用户清晰看到你的规划与推进进度（仅 Agent 编码模式可用，/plan 只读模式禁止调用）。",
+        "当遇到较复杂的多文件改动或新功能开发时，用于制定并实时更新分步执行计划（pending / in_progress / completed），让用户清晰看到你的规划与推进进度（仅 Agent 编码模式可用，/plan 只读模式禁止调用）。该工具不消耗步数预算，可与读写/命令工具在同一轮并行调用：进入下一步前将其标为 in_progress（普通编码模式下同一时刻保持最多 1 个 in_progress），完成核验后立即标为 completed；输出最终总结前请将所有已完成步骤全部更新为 completed。",
       schema: UpdatePlanArgsSchema,
     }
   );
@@ -575,7 +584,7 @@ function createDelegateSubagentTool() {
     {
       name: "delegate_subagent",
       description:
-        "将独立的代码调研、评审、子模块编码或测试验证任务委派给拥有隔离上下文的子代理执行。同轮可一次发出多个只读调用（explore/reviewer）实现并行调研；子代理看不到主对话历史，必须在 prompt 中写清任务背景与期望返回格式。/plan 模式下仅允许 explore 与 reviewer。",
+        "将独立的代码调研、评审、子模块编码或测试验证任务委派给拥有隔离上下文的子代理执行。同轮可一次发出多个只读调用（explore/reviewer）实现并行调研；请合并为 2~4 个粗粒度且边界清晰的任务并尽量指定 scopePaths，避免过度拆分或重复派发；若在 Agent 编码模式下已调用 update_plan 制定计划，请尽量填写对应的 planStepIndex（从 1 开始）以便子代理执行期间自动实时更新计划进度；子代理看不到主对话历史，必须在 prompt 中写清任务背景与期望返回格式。/plan 模式下仅允许 explore 与 reviewer。",
       schema: DelegateSubagentArgsSchema,
     }
   );

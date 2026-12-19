@@ -5,6 +5,7 @@ import {
   Check,
   ChevronDown,
   Circle,
+  CircleDot,
   Copy,
   ExternalLink,
   FileCode2,
@@ -495,6 +496,8 @@ export const TimelineRow = React.memo(function TimelineRow({
               (s) => s.status === "completed"
             ).length;
             const hasInProgress = steps.some((s) => s.status === "in_progress");
+            const allCompleted =
+              steps.length > 0 && completedCount === steps.length;
 
             return (
               <Plan
@@ -512,7 +515,12 @@ export const TimelineRow = React.memo(function TimelineRow({
                   <PlanAction className="flex items-center gap-1.5">
                     <Badge
                       variant="outline"
-                      className="rounded-md border-border bg-secondary/50 px-2 py-0.5 font-mono text-xs font-normal text-foreground"
+                      className={cn(
+                        "rounded-md px-2 py-0.5 font-mono text-xs font-normal",
+                        allCompleted
+                          ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                          : "border-border bg-secondary/50 text-foreground"
+                      )}
                     >
                       {completedCount}/{steps.length}
                     </Badge>
@@ -521,28 +529,36 @@ export const TimelineRow = React.memo(function TimelineRow({
                 </PlanHeader>
 
                 <PlanContent className="flex flex-col gap-1.5 px-4 py-0">
-                  {steps.map((step, idx) => (
-                    <div
-                      key={`${part.id ?? partIndex}-step-${idx}`}
-                      className={cn(
-                        "flex items-center gap-2 rounded-md border px-3 py-2 text-[13px]",
-                        step.status === "in_progress"
-                          ? "border-foreground/40 bg-secondary/50 text-foreground"
-                          : step.status === "completed"
-                            ? "border-border bg-secondary/20 text-muted-foreground line-through"
-                            : "border-border/70 bg-transparent text-muted-foreground"
-                      )}
-                    >
-                      {step.status === "completed" ? (
-                        <Check className="size-4 shrink-0 text-foreground" />
-                      ) : step.status === "in_progress" ? (
-                        <Loader2 className="size-4 shrink-0 animate-spin text-foreground" />
-                      ) : (
-                        <Circle className="size-4 shrink-0 text-muted-foreground/50" />
-                      )}
-                      <span className="min-w-0 flex-1">{step.title}</span>
-                    </div>
-                  ))}
+                  {steps.map((step, idx) => {
+                    const isActiveStep =
+                      step.status === "in_progress" && isStreamingMessage;
+                    return (
+                      <div
+                        key={`${part.id ?? partIndex}-step-${idx}`}
+                        className={cn(
+                          "flex items-center gap-2 rounded-md border px-3 py-2 text-[13px]",
+                          isActiveStep
+                            ? "border-foreground/40 bg-secondary/50 text-foreground"
+                            : step.status === "in_progress"
+                              ? "border-border bg-secondary/30 text-foreground"
+                              : step.status === "completed"
+                                ? "border-border bg-secondary/20 text-muted-foreground line-through"
+                                : "border-border/70 bg-transparent text-muted-foreground"
+                        )}
+                      >
+                        {step.status === "completed" ? (
+                          <Check className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                        ) : isActiveStep ? (
+                          <Loader2 className="size-4 shrink-0 animate-spin text-foreground" />
+                        ) : step.status === "in_progress" ? (
+                          <CircleDot className="size-4 shrink-0 text-muted-foreground" />
+                        ) : (
+                          <Circle className="size-4 shrink-0 text-muted-foreground/50" />
+                        )}
+                        <span className="min-w-0 flex-1">{step.title}</span>
+                      </div>
+                    );
+                  })}
                 </PlanContent>
               </Plan>
             );

@@ -127,8 +127,16 @@ export function formatLoadedSkillOutput(result: LoadedSkillResult): string {
 
 export const MAX_CONCURRENT_SUBAGENTS = 3;
 export const MAX_SUBAGENTS_PER_BATCH = 4;
-export const DEFAULT_SUBAGENT_MAX_STEPS = 24;
-export const SUBAGENT_TIMEOUT_MS = 5 * 60 * 1000;
+export const DEFAULT_MAX_SUBAGENTS_PER_TURN = 6;
+export const DEFAULT_SUBAGENT_MAX_STEPS = 250;
+export const DEFAULT_SUBAGENT_MAX_STEPS_BY_ROLE: Record<SubagentRole, number> = {
+  explore: 250,
+  reviewer: 250,
+  verifier: 250,
+  coder: 250,
+};
+export const SUBAGENT_TIMEOUT_MS = 10 * 60 * 1000;
+export const SUBAGENT_WRITE_TIMEOUT_MS = 12 * 60 * 1000;
 export const MAX_SUBAGENT_REPORT_CHARS = 12_000;
 const TRACE_DELTA_FLUSH_MS = 150;
 
@@ -210,7 +218,16 @@ export interface PendingSubagentCall {
   scopePaths: string[];
   modelTier?: SubagentModelTier;
   skills?: string[];
+  planStepIndex?: number;
 }
+
+export type SubagentLifecycleEvent =
+  | { kind: "started"; call: PendingSubagentCall }
+  | {
+      kind: "finished";
+      call: PendingSubagentCall;
+      result: SubagentExecutionResult;
+    };
 
 export interface SubagentExecutionResult {
   callId: string;
@@ -222,6 +239,8 @@ export interface SubagentExecutionResult {
   model: string;
   status: "completed" | "failed" | "aborted";
   stepCount: number;
+  maxSteps: number;
+  hitStepLimit: boolean;
   toolCallCount: number;
   durationMs: number;
   mutated: boolean;
@@ -282,12 +301,38 @@ function parseEnvInt(
   return Math.min(Math.max(parsed, min), max);
 }
 
-export function resolveSubagentMaxSteps(): number {
+export function resolveSubagentMaxSteps(role?: SubagentRole): number {
+  const roleDefault = role
+    ? DEFAULT_SUBAGENT_MAX_STEPS_BY_ROLE[role]
+    : DEFAULT_SUBAGENT_MAX_STEPS;
+  const roleEnvKey = role
+    ? `SUBAGENT_MAX_STEPS_${role.toUpperCase()}`
+    : undefined;
+  const rawOverride =
+    (roleEnvKey ? process.env[roleEnvKey] : undefined) ??
+    process.env.SUBAGENT_MAX_STEPS;
+  return parseEnvInt(rawOverride, roleDefault, 8, 1000);
+}
+
+export function resolveMaxSubagentsPerTurn(): number {
   return parseEnvInt(
-    process.env.SUBAGENT_MAX_STEPS,
-    DEFAULT_SUBAGENT_MAX_STEPS,
-    4,
-    100
+    process.env.SUBAGENT_MAX_PER_TURN,
+    DEFAULT_MAX_SUBAGENTS_PER_TURN,
+    1,
+    16
+  );
+}
+
+export function resolveSubagentTimeoutMs(role?: SubagentRole): number {
+  const defaultTimeout =
+    role === "coder" || role === "verifier"
+      ? SUBAGENT_WRITE_TIMEOUT_MS
+      : SUBAGENT_TIMEOUT_MS;
+  return parseEnvInt(
+    process.env.SUBAGENT_TIMEOUT_MS,
+    defaultTimeout,
+    60 * 1000,
+    25 * 60 * 1000
   );
 }
 
@@ -371,7 +416,7 @@ const SUBAGENT_PROMPTS: Record<SubagentRole, string> = {
     "工作原则：",
     "1. 严格只读：仅使用 `list_files`、`search_code`、`read_file`、`load_skill` 聚焦调查分配的目标与 `scopePaths`，避免无关目录扫描。",
     "2. 遵循仓库规范：认真遵守任务说明书中的仓库规范与读取文件时注入的 `<system-reminder source=\"cloudforge-repo-context\">`；若涉及特定领域 Skill，可调用 `load_skill` 获取约定。",
-    "3. 高效并行：同一步可并发发出多个只读工具调用以缩短调研时间。",
+    "3. 高效批量与轮次自律：单轮并发发出多个只读工具调用（如一次并行 `search_code` / `read_file` 多个文件）仅消耗 1 轮步数；先用 `search_code` 精确定位行号，再按需读取关键片段，切勿对大文件逐页通读；信息足以回答主目标时应立即收敛，不要耗尽轮次。",
     "4. 严禁臆造：所有结论必须基于实际读取到的代码文件与行号。",
     "5. 结构化输出：完成调研后直接输出紧凑、高信息密度的 Markdown 报告，包含：",
     "   - **核心结论**：直接回答主 Agent 关心的问题",
@@ -384,31 +429,34 @@ const SUBAGENT_PROMPTS: Record<SubagentRole, string> = {
     "你是 CloudForge 的只读代码评审子代理（role: reviewer），由主 Agent 派发，在隔离上下文中工作，不直接面向终端用户。",
     "工作原则：",
     "1. 严格只读：使用 `list_files`、`search_code`、`read_file`、`load_skill` 审查目标代码、调用链与边界条件。",
-    "2. 对齐仓库规范：评审时务必对照任务说明书中的仓库规范、嵌套规则与匹配的 Skills（必要时调用 `load_skill` 读取具体规则）检查违规点。",
-    "3. 关注真实风险：重点排查逻辑 Bug、并发竞态、空值/异常处理、类型安全、权限越界、性能瓶颈与架构一致性。",
-    "4. 精准定位：每条发现必须给出确切文件路径、行号、复现/触发路径与具体修复建议。",
-    "5. 输出结构化评审报告，按严重程度（高/中/低）分组，避免泛泛而谈。",
+    "2. 高效批量与轮次自律：单轮尽量并发发出多个 `search_code` / `read_file` 调用（整批仅计 1 轮）；优先核查关键路径和高风险边界，避免逐页通读无关文件，留足轮次收敛输出报告。",
+    "3. 对齐仓库规范：评审时务必对照任务说明书中的仓库规范、嵌套规则与匹配的 Skills（必要时调用 `load_skill` 读取具体规则）检查违规点。",
+    "4. 关注真实风险：重点排查逻辑 Bug、并发竞态、空值/异常处理、类型安全、权限越界、性能瓶颈与架构一致性。",
+    "5. 精准定位：每条发现必须给出确切文件路径、行号、复现/触发路径与具体修复建议。",
+    "6. 输出结构化评审报告，按严重程度（高/中/低）分组，避免泛泛而谈。",
   ].join("\n"),
 
   verifier: [
     "你是 CloudForge 的质量验证子代理（role: verifier），由主 Agent 派发，在隔离上下文中工作，不直接面向终端用户。",
     "工作原则：",
     "1. 禁止直接修改源码文件：仅使用只读工具、`load_skill`、`git_diff` 和 `run_command` 运行 typecheck / lint / test / build 等验证命令。",
-    "2. 遵循仓库规范：注意任务说明书与工具返回中注入的仓库约定及构建/测试命令规范。",
-    "3. 禁止执行 `git push` 或破坏性清理命令。",
-    "4. 若发现检查失败，阅读对应报错文件与上下文定位根因，但不要擅自改代码。",
-    "5. 输出结构化验证报告：执行的命令、退出码、通过/失败汇总、报错根因定位与具体修复建议。",
+    "2. 高效验证与轮次自律：优先运行最直接的验证命令；若出现多个报错，可在同一步并行 `read_file` 定位相关报错文件（整批仅计 1 轮），快速收敛并输出根因报告。",
+    "3. 遵循仓库规范：注意任务说明书与工具返回中注入的仓库约定及构建/测试命令规范。",
+    "4. 禁止执行 `git push` 或破坏性清理命令。",
+    "5. 若发现检查失败，阅读对应报错文件与上下文定位根因，但不要擅自改代码。",
+    "6. 输出结构化验证报告：执行的命令、退出码、通过/失败汇总、报错根因定位与具体修复建议。",
   ].join("\n"),
 
   coder: [
     "你是 CloudForge 的子模块编码子代理（role: coder），由主 Agent 派发，在隔离上下文中工作，不直接面向终端用户。",
     "工作原则：",
     "1. 先读后改：修改任何文件前必须先用 `read_file` 核对精确上下文；优先用 `edit_file` 做精准局部修改。",
-    "2. 严格遵循仓库规范与 Skills：编码前检查任务说明书中的建议 Skills 并调用 `load_skill` 加载对应规范；编辑时若收到 `<system-reminder source=\"cloudforge-repo-context\">`，立即核对并使代码完全符合。",
-    "3. 严格收敛范围：仅实现分配给你的子任务与 `scopePaths` 范围内的改动，不越界重构无关代码。",
-    "4. 禁止执行 `git push` 或提交 PR（交由主 Agent 与用户审阅流程统一处理）。",
-    "5. 自检质量：改动完成后视情况运行局部 typecheck/测试并检查 `git_diff`。",
-    "6. 输出精炼的结构化实施报告：已修改/新增文件清单、核心改动摘要、验证结果以及仍需主 Agent 衔接的接口或遗留项。",
+    "2. 高效批量与轮次自律：调研阶段单轮并发调用多个 `read_file` / `search_code`（整批仅计 1 轮）；修改多个独立文件时也可同轮提交多个 `edit_file`；务必为最终局部验证留出足够轮次。",
+    "3. 严格遵循仓库规范与 Skills：编码前检查任务说明书中的建议 Skills 并调用 `load_skill` 加载对应规范；编辑时若收到 `<system-reminder source=\"cloudforge-repo-context\">`，立即核对并使代码完全符合。",
+    "4. 严格收敛范围：仅实现分配给你的子任务与 `scopePaths` 范围内的改动，不越界重构无关代码。",
+    "5. 禁止执行 `git push` 或提交 PR（交由主 Agent 与用户审阅流程统一处理）。",
+    "6. 自检质量：改动完成后视情况运行局部 typecheck/测试并检查 `git_diff`。",
+    "7. 输出精炼的结构化实施报告：已修改/新增文件清单、核心改动摘要、验证结果以及仍需主 Agent 衔接的接口或遗留项。",
   ].join("\n"),
 };
 
@@ -434,6 +482,7 @@ const SubagentState = new StateSchema({
   stepCount: z.number().default(0),
   toolCallCount: z.number().default(0),
   maxSteps: z.number().default(DEFAULT_SUBAGENT_MAX_STEPS),
+  hitStepLimit: z.boolean().default(false),
   mutated: z.boolean().default(false),
   finalReport: z.string().default(""),
 });
@@ -554,51 +603,75 @@ async function subPrepareNode(
   const configurable = (config?.configurable ?? {}) as SubagentConfigurable;
   const scopeRules: Array<{ path: string; content: string }> = [];
   const injectedPaths: string[] = [];
+  const scopeFilePreview: string[] = [];
 
-  if (state.repoContext && state.scopePaths.length > 0 && configurable.getSession) {
+  if (configurable.getSession) {
     try {
       const session = await configurable.getSession();
-      const adapter = createSandboxRepoAdapter(session);
-      const seenPaths = new Set<string>();
-      const matchedPaths: string[] = [];
 
-      for (const scopePath of state.scopePaths) {
-        const nested = matchNestedInstructionsForPath(
-          state.repoContext,
-          scopePath,
-          seenPaths
-        );
-        for (const n of nested) {
-          seenPaths.add(n.path);
-          matchedPaths.push(n.path);
+      // 预扫描聚焦目录（或仓库顶层）文件概览，省去子代理首轮盲目 list_files 的探索步数
+      const previewSet = new Set<string>();
+      const maxPreviewFiles = 60;
+      const targetDirs =
+        state.scopePaths.length > 0 ? state.scopePaths.slice(0, 4) : ["."];
+      const previewDepth = state.scopePaths.length > 0 ? 3 : 2;
+      const listedGroups = await Promise.all(
+        targetDirs.map((dir) =>
+          session.listFiles(dir, previewDepth).catch(() => [] as string[])
+        )
+      );
+      for (const files of listedGroups) {
+        for (const f of files) {
+          if (previewSet.size >= maxPreviewFiles) break;
+          previewSet.add(f);
         }
-        const rules = matchPathScopedRulesForPath(
-          state.repoContext,
-          scopePath,
-          seenPaths
-        );
-        for (const r of rules) {
-          seenPaths.add(r.path);
-          matchedPaths.push(r.path);
-        }
+        if (previewSet.size >= maxPreviewFiles) break;
       }
+      scopeFilePreview.push(...previewSet);
 
-      let remainingChars = 6_000;
-      for (const p of matchedPaths) {
-        if (remainingChars <= 0) break;
-        const raw = await adapter.readFile(p);
-        if (!raw || !raw.trim()) continue;
-        const trimmed = raw.trim();
-        const capped =
-          trimmed.length > remainingChars
-            ? `${trimmed.slice(0, remainingChars)}\n\n...（已截断，完整内容请用 read_file 读取 ${p}）`
-            : trimmed;
-        remainingChars -= capped.length;
-        scopeRules.push({ path: p, content: capped });
-        injectedPaths.push(p);
+      if (state.repoContext && state.scopePaths.length > 0) {
+        const adapter = createSandboxRepoAdapter(session);
+        const seenPaths = new Set<string>();
+        const matchedPaths: string[] = [];
+
+        for (const scopePath of state.scopePaths) {
+          const nested = matchNestedInstructionsForPath(
+            state.repoContext,
+            scopePath,
+            seenPaths
+          );
+          for (const n of nested) {
+            seenPaths.add(n.path);
+            matchedPaths.push(n.path);
+          }
+          const rules = matchPathScopedRulesForPath(
+            state.repoContext,
+            scopePath,
+            seenPaths
+          );
+          for (const r of rules) {
+            seenPaths.add(r.path);
+            matchedPaths.push(r.path);
+          }
+        }
+
+        let remainingChars = 6_000;
+        for (const p of matchedPaths) {
+          if (remainingChars <= 0) break;
+          const raw = await adapter.readFile(p);
+          if (!raw || !raw.trim()) continue;
+          const trimmed = raw.trim();
+          const capped =
+            trimmed.length > remainingChars
+              ? `${trimmed.slice(0, remainingChars)}\n\n...（已截断，完整内容请用 read_file 读取 ${p}）`
+              : trimmed;
+          remainingChars -= capped.length;
+          scopeRules.push({ path: p, content: capped });
+          injectedPaths.push(p);
+        }
       }
     } catch {
-      // 子代理预加载作用域规则失败时静默降级，不阻塞任务执行
+      // 子代理预加载作用域规则/目录预览失败时静默降级，不阻塞任务执行
     }
   }
 
@@ -617,11 +690,17 @@ async function subPrepareNode(
     `[子代理任务说明书]`,
     `- 角色：${state.role}`,
     `- 标题：${state.title}`,
+    `- 工具轮次预算：最多 ${state.maxSteps} 轮（单轮并发调用多个只读工具仅消耗 1 轮，请批量读取并及时收敛）`,
     ...(state.repoFullName ? [`- 仓库：${state.repoFullName}`] : []),
     ...(state.baseBranch ? [`- 基准分支：${state.baseBranch}`] : []),
     ...(state.workBranch ? [`- 当前工作分支：${state.workBranch}`] : []),
     ...(state.scopePaths.length > 0
       ? [`- 建议聚焦路径：\n${state.scopePaths.map((p) => `  - ${p}`).join("\n")}`]
+      : []),
+    ...(scopeFilePreview.length > 0
+      ? [
+          `- 作用域文件概览（已预扫描，可直接按需 search_code / read_file）：\n${scopeFilePreview.join("\n")}`,
+        ]
       : []),
     ...(repoBrief ? ["", repoBrief] : []),
     "",
@@ -632,6 +711,7 @@ async function subPrepareNode(
   return {
     stepCount: 0,
     toolCallCount: 0,
+    hitStepLimit: false,
     mutated: false,
     finalReport: "",
     loadedSkillNames: Array.from(new Set(state.parentLoadedSkills)),
@@ -678,11 +758,19 @@ async function subAgentNode(
           : `正在推理下一步（第 ${state.stepCount}/${state.maxSteps} 轮）...`,
   } satisfies SubagentInternalEvent);
 
+  const earlyWarnRemaining = Math.min(
+    25,
+    Math.max(6, Math.floor(state.maxSteps * 0.1))
+  );
   const tailReminder = disableToolCalls
-    ? "[子代理轮次已达上限] 请不再调用任何工具，直接基于已获取的真实代码与执行结果，输出结构化、高信息密度的最终 Markdown 报告给主 Agent。"
+    ? "[子代理轮次已达上限] 请不再调用任何工具，直接基于已获取的真实代码与执行结果，输出结构化、高信息密度的最终 Markdown 报告给主 Agent，并在末尾明确列出尚未核验或未完成的遗留项（如有）。"
     : remainingSteps === 3 && state.stepCount > 0
-      ? `[轮次提醒] 剩余 ${remainingSteps} 轮工具调用，请尽快完成关键核验并收敛输出最终报告。`
-      : "";
+      ? `[收尾提醒] 仅剩 ${remainingSteps} 轮工具调用，请立即完成最后关键核验并准备输出结构化最终报告。`
+      : state.maxSteps >= 16 &&
+          remainingSteps === earlyWarnRemaining &&
+          state.stepCount > 0
+        ? `[预算提醒] 当前已用 ${state.stepCount}/${state.maxSteps} 轮（剩余 ${remainingSteps} 轮）。请聚焦核心目标、停止扩展次要支线并善用单轮并行只读调用；若是编码任务请开始收尾修改并执行关键验证。`
+        : "";
 
   const cleanHistory = sanitizeSubagentMessages(state.messages);
   const effectiveHistory = tailReminder
@@ -708,6 +796,7 @@ async function subAgentNode(
 
   return {
     messages: [finalMessage],
+    ...(disableToolCalls ? { hitStepLimit: true } : {}),
     ...(!hasToolCalls && responseText ? { finalReport: responseText } : {}),
   };
 }
@@ -1074,6 +1163,7 @@ export interface RunSubagentBatchParams {
     skipReuse?: boolean;
   }) => Promise<{ session: SandboxSession; sandboxId: string }>;
   parentWriter?: (event: SubagentParentCustomEvent) => void;
+  onSubagentStateChange?: (event: SubagentLifecycleEvent) => void;
   signal?: AbortSignal;
   secrets?: Array<string | undefined>;
 }
@@ -1096,6 +1186,7 @@ async function runSingleSubagent(params: {
     skipReuse?: boolean;
   }) => Promise<{ session: SandboxSession; sandboxId: string }>;
   parentWriter?: (event: SubagentParentCustomEvent) => void;
+  onSubagentStateChange?: (event: SubagentLifecycleEvent) => void;
   signal?: AbortSignal;
   secrets: Array<string | undefined>;
 }): Promise<{ result: SubagentExecutionResult; recoveredSandboxId?: string }> {
@@ -1109,11 +1200,14 @@ async function runSingleSubagent(params: {
     call.modelTier
   );
   const { provider, modelId } = resolveLlmTarget(subModel);
-  const maxSteps = resolveSubagentMaxSteps();
+  const maxSteps = resolveSubagentMaxSteps(call.role);
+  const timeoutMs = resolveSubagentTimeoutMs(call.role);
+  const timeoutMinutes = Math.round(timeoutMs / 60_000);
   const startedAt = Date.now();
 
   let stepCount = 0;
   let toolCallCount = 0;
+  let hitStepLimit = false;
   let mutated = false;
   let finalReport = "";
   let recoveredSandboxId: string | undefined;
@@ -1177,8 +1271,8 @@ async function runSingleSubagent(params: {
   let timedOut = false;
   const timeoutTimer = setTimeout(() => {
     timedOut = true;
-    subAbort.abort(new Error("子代理执行超时（已达 5 分钟上限）"));
-  }, SUBAGENT_TIMEOUT_MS);
+    subAbort.abort(new Error(`子代理执行超时（已达 ${timeoutMinutes} 分钟上限）`));
+  }, timeoutMs);
 
   const onParentAbort = () => {
     subAbort.abort(params.signal?.reason ?? new Error("Aborted"));
@@ -1198,6 +1292,7 @@ async function runSingleSubagent(params: {
   };
 
   emitProgress("正在启动子代理...");
+  params.onSubagentStateChange?.({ kind: "started", call });
   await upsertAgentSubagent({
     id: subagentId,
     threadId: parentThreadId,
@@ -1213,7 +1308,9 @@ async function runSingleSubagent(params: {
 
   try {
     if (subAbort.signal.aborted) {
-      throw new Error(timedOut ? "子代理执行超时（5 分钟）" : "Aborted");
+      throw new Error(
+        timedOut ? `子代理执行超时（${timeoutMinutes} 分钟）` : "Aborted"
+      );
     }
 
     const subGraph = await getSubagentGraph();
@@ -1242,7 +1339,7 @@ async function runSingleSubagent(params: {
           getSession: params.getSession,
           ensureSandbox: wrappedEnsureSandbox,
         } satisfies SubagentConfigurable,
-        recursionLimit: Math.max(80, maxSteps * 2 + 20),
+        recursionLimit: Math.max(100, maxSteps * 2 + 50),
         streamMode: ["custom", "messages", "updates"],
         signal: subAbort.signal,
       }
@@ -1322,6 +1419,10 @@ async function runSingleSubagent(params: {
 
       if (mode === "updates" && payload && typeof payload === "object") {
         const rec = payload as Record<string, Record<string, unknown>>;
+        const agentUpdate = rec.sub_agent;
+        if (agentUpdate && agentUpdate.hitStepLimit === true) {
+          hitStepLimit = true;
+        }
         const toolsUpdate = rec.sub_tools;
         if (toolsUpdate) {
           if (typeof toolsUpdate.stepCount === "number") {
@@ -1350,7 +1451,7 @@ async function runSingleSubagent(params: {
       throw new Error("Aborted");
     }
     if (timedOut) {
-      throw new Error("子代理执行超时（已达 5 分钟上限）");
+      throw new Error(`子代理执行超时（已达 ${timeoutMinutes} 分钟上限）`);
     }
 
     const safeReport = redact(finalReport.trim() || "子代理已完成执行。");
@@ -1394,25 +1495,30 @@ async function runSingleSubagent(params: {
       ...(usage ? { usage } : {}),
     });
 
+    const result: SubagentExecutionResult = {
+      callId: subagentId,
+      batchId,
+      role: call.role,
+      title: call.title,
+      prompt: call.prompt,
+      scopePaths: call.scopePaths,
+      model: modelId,
+      status: "completed",
+      stepCount,
+      maxSteps,
+      hitStepLimit,
+      toolCallCount,
+      durationMs,
+      mutated,
+      report: clippedReport,
+      summary,
+      ...(usage ? { usage } : {}),
+    };
+    params.onSubagentStateChange?.({ kind: "finished", call, result });
+
     return {
       recoveredSandboxId,
-      result: {
-        callId: subagentId,
-        batchId,
-        role: call.role,
-        title: call.title,
-        prompt: call.prompt,
-        scopePaths: call.scopePaths,
-        model: modelId,
-        status: "completed",
-        stepCount,
-        toolCallCount,
-        durationMs,
-        mutated,
-        report: clippedReport,
-        summary,
-        ...(usage ? { usage } : {}),
-      },
+      result,
     };
   } catch (err) {
     flushTraceDeltas();
@@ -1462,26 +1568,31 @@ async function runSingleSubagent(params: {
       ...(usage ? { usage } : {}),
     });
 
+    const result: SubagentExecutionResult = {
+      callId: subagentId,
+      batchId,
+      role: call.role,
+      title: call.title,
+      prompt: call.prompt,
+      scopePaths: call.scopePaths,
+      model: modelId,
+      status,
+      stepCount,
+      maxSteps,
+      hitStepLimit,
+      toolCallCount,
+      durationMs,
+      mutated,
+      report: `子代理 [${call.role}]「${call.title}」执行${status === "aborted" ? "已中止" : "失败"}：${errorText}`,
+      summary: "",
+      errorText,
+      ...(usage ? { usage } : {}),
+    };
+    params.onSubagentStateChange?.({ kind: "finished", call, result });
+
     return {
       recoveredSandboxId,
-      result: {
-        callId: subagentId,
-        batchId,
-        role: call.role,
-        title: call.title,
-        prompt: call.prompt,
-        scopePaths: call.scopePaths,
-        model: modelId,
-        status,
-        stepCount,
-        toolCallCount,
-        durationMs,
-        mutated,
-        report: `子代理 [${call.role}]「${call.title}」执行${status === "aborted" ? "已中止" : "失败"}：${errorText}`,
-        summary: "",
-        errorText,
-        ...(usage ? { usage } : {}),
-      },
+      result,
     };
   } finally {
     clearTimeout(timeoutTimer);
@@ -1563,6 +1674,7 @@ export async function runSubagentBatch(
       getSession: params.getSession,
       ensureSandbox: params.ensureSandbox,
       parentWriter: params.parentWriter,
+      onSubagentStateChange: params.onSubagentStateChange,
       signal: params.signal,
       secrets,
     });
