@@ -19,7 +19,14 @@ A third cross-cutting interaction, **active clarification** (`ask_user_question`
 
 ## Tech Stack & Key Conventions
 
-- **Runtime / Package Manager**: Bun (`bun.lock`, `type: "module"`), TypeScript (`strict: true`, path alias `@/*` -> `./src/*`).
+- **Monorepo Layout**: Bun workspaces (`apps/*`, `packages/*`, `configs/*`):
+  - `apps/web` (`@cloudforge/web`) — Next.js 16 App Router app, API routes, Trigger.dev worker (**Vercel Root Directory: `apps/web`**).
+  - `packages/db` (`@cloudforge/db`) — Neon PostgreSQL pool, Drizzle ORM schema (`src/schema.ts`) & migrations (`drizzle/`), repository queries, and LangGraph `PostgresSaver` checkpointer (`./schema`, `./pool`, `./drizzle`, `./checkpointer`).
+  - `packages/llm` (`@cloudforge/llm`) — Provider registry, DeepSeek adapter & DSML recovery/streaming filter, message utilities, and client-safe model catalog (`./catalog`, `./types`, `./message-utils`, `./registry`, `./providers/deepseek`, `./providers/deepseek/dsml`). Client components must only import `@cloudforge/llm/catalog`.
+  - `packages/sandbox` (`@cloudforge/sandbox`) — Pluggable `SandboxProvider` / `SandboxSession` abstraction, E2B Firecracker provider, registry, and redaction/path helpers (`./types`, `./e2b-provider`, `./registry`).
+  - `packages/repo-context` (`@cloudforge/repo-context`) — Reusable repository instruction (`CLAUDE.md`, `AGENTS.md`, `.claude/rules`) & Skills (`.agents`/`.claude`/`.codex`/`.cursor`) discovery, progressive loader, and prompt formatter. Main entry is 100% client-safe (zero `node:*` imports); Node-only helpers live under `@cloudforge/repo-context/node`.
+  - `configs/ts` (`@cloudforge/ts-config`) — Shared TypeScript base configs.
+- **Runtime / Package Manager**: Bun (`bun.lock`, `type: "module"`), TypeScript (`strict: true`, path alias `@/*` -> `./src/*` inside `apps/web`).
 - **Web Framework**: Next.js 16 (App Router) + React 19.
   - API routes export `runtime = "nodejs"` and `dynamic = "force-dynamic"`.
   - `/api/agent/stream`, `/api/agent/resume` and `/api/agent/tasks` are **fast JSON dispatch/meta endpoints** (no `maxDuration`). `POST /api/agent/sessions` is the only long route (`maxDuration = 300`) because it eagerly creates the E2B sandbox and clones the repo while streaming NDJSON progress.
@@ -28,9 +35,9 @@ A third cross-cutting interaction, **active clarification** (`ask_user_question`
 - **Durable Execution / Streaming**: **Trigger.dev v4** (`task()`, `streams.define()`, `streams.pipe()`, `tasks.trigger()`, `runs.retrieve/cancel`, `auth.createPublicToken`). `trigger.config.ts` requires `TRIGGER_PROJECT_REF` (except during cloud indexing) and pins `maxDuration: 1800`, `retries.maxAttempts: 1` (never blind-retry LLM + sandbox write workloads).
 - **Frontend–Backend Streaming**: **Vercel AI SDK v7** (`createUIMessageStream` in the worker, `@ai-sdk/react` `useChat`) with a custom `ChatTransport` (`src/lib/workbench/trigger-chat-transport.ts`) instead of `DefaultChatTransport`. The shared typed protocol lives in `src/lib/chat/types.ts` (`CloudForgeUIMessage`, `CloudForgeUIMessageChunk`, `CloudForgeDataParts`, `AGENT_UI_STREAM_KEY`).
 - **Client State Management**: **Zustand v5** (`zustand/vanilla` `createStore` + React Context `<WorkbenchStoreProvider>` mounted in `src/app/layout.tsx`) for SSR-safe Next.js App Router state management (`src/stores/`). Prefer Zustand selectors (`useWorkbenchStore` + `useShallow`) and actions (`useWorkbenchStoreApi().getState()`) instead of scattering local `useState` across application components.
-- **LLM**: DeepSeek via `@langchain/openai` (`ChatOpenAI` with `useResponsesApi: false`, default model `deepseek-flash`, base URL `https://api.deepseek.com`). A custom completions subclass re-attaches `reasoning_content` across tool-call turns, and `src/lib/llm/dsml.ts` recovers/strips leaked DSML tool-call markup (both in one-shot parsing and in the streaming filter).
-- **Cloud Sandbox**: `e2b` (`Sandbox.create` / `Sandbox.connect`) behind the pluggable `SandboxProvider` / `SandboxSession` abstraction (`src/lib/sandbox/`). Default VM timeout 30 min (`E2B_SANDBOX_TIMEOUT_MS`, clamped 5–60 min), keep-alive throttled to one renewal per 2 min, in-process idle cleanup at `timeout - 2 min`.
-- **Database**: Neon PostgreSQL via `pg.Pool` (PgBouncer-friendly: `max: 5`, `idleTimeoutMillis: 20_000`) shared by both Drizzle ORM (`drizzle-orm/node-postgres`) and LangGraph `PostgresSaver`.
+- **LLM**: DeepSeek via `@cloudforge/llm` (`@langchain/openai` `ChatOpenAI` with `useResponsesApi: false`, default model `deepseek-flash`, base URL `https://api.deepseek.com`). A custom completions subclass re-attaches `reasoning_content` across tool-call turns, and `packages/llm/src/providers/deepseek/dsml.ts` recovers/strips leaked DSML tool-call markup (both in one-shot parsing and in the streaming filter).
+- **Cloud Sandbox**: `e2b` (`Sandbox.create` / `Sandbox.connect`) behind the pluggable `SandboxProvider` / `SandboxSession` abstraction (`@cloudforge/sandbox`; app-specific env snapshots & diff restore remain in `apps/web/src/lib/sandbox/`). Default VM timeout 30 min (`E2B_SANDBOX_TIMEOUT_MS`, clamped 5–60 min), keep-alive throttled to one renewal per 2 min, in-process idle cleanup at `timeout - 2 min`.
+- **Database**: Neon PostgreSQL via `@cloudforge/db` (`pg.Pool`, PgBouncer-friendly: `max: 5`, `idleTimeoutMillis: 20_000`) shared by both Drizzle ORM (`drizzle-orm/node-postgres`) and LangGraph `PostgresSaver`.
 - **Validation**: `zod` v4 (tool argument schemas live in `src/lib/code-agent/tools.ts`).
 - **Markdown & Diff Rendering**: AI Elements `MessageResponse` / `ReasoningContent` powered by `streamdown` (`@streamdown/code`, `@streamdown/cjk`, `@streamdown/math`, `@streamdown/mermaid`, Shiki highlighting); diffs render through `src/components/workbench/pierre-diff-list.tsx` + `src/components/DiffViewer.tsx` backed by lazy-loaded `@pierre/diffs`.
 - **UI Copy Language**: User-facing strings, prompts, and status messages are in Simplified Chinese (中文).
@@ -40,24 +47,26 @@ A third cross-cutting interaction, **active clarification** (`ask_user_question`
 ## Development Commands
 
 ```bash
-bun install              # Install dependencies
-bun run dev              # Next.js dev server (:3000) + `trigger dev` in parallel
-bun run dev:web          # Only the Next.js dev server
-bun run trigger:dev      # Only the Trigger.dev worker in dev mode
-bun run build            # Production build
-bun run start            # Start production server on port 3000
-bun run typecheck        # TypeScript check (tsc --noEmit)
-bun run db:generate      # Generate Drizzle SQL migrations into ./drizzle
-bun run db:migrate       # Apply Drizzle SQL migrations to Neon PostgreSQL
-bun run db:push          # Push Drizzle schema directly to Neon PostgreSQL
-bun run db:studio        # Open Drizzle Studio
-bun run trigger:deploy   # Deploy Trigger.dev tasks (CI passes --env prod ...)
-bun run e2b:build-template  # Build a 4GB+ E2B template (ripgrep/node tooling); needs E2B_API_KEY
+bun install                        # Install workspace dependencies
+bun run dev                        # Next.js dev server (:3000) + `trigger dev` in parallel (apps/web)
+bun run dev:web                    # Only the Next.js dev server
+bun run trigger:dev                # Only the Trigger.dev worker in dev mode
+bun run build                      # Production build (apps/web)
+bun run start                      # Start production server on port 3000
+bun run typecheck                  # TypeScript check for all 5 workspaces (repo-context, db, llm, sandbox, web)
+bun test                           # Run unit tests (packages/repo-context, packages/llm, packages/sandbox)
+bun test packages/repo-context     # Explicitly run repo-context unit tests
+bun run db:generate                # Generate Drizzle SQL migrations into packages/db/drizzle
+bun run db:migrate                 # Apply Drizzle SQL migrations from packages/db to Neon PostgreSQL
+bun run db:push                    # Push Drizzle schema directly from packages/db to Neon PostgreSQL
+bun run db:studio                  # Open Drizzle Studio (packages/db)
+bun run trigger:deploy             # Deploy Trigger.dev tasks (CI passes --env prod ...)
+bun run e2b:build-template         # Build a 4GB+ E2B template (ripgrep/node tooling); needs E2B_API_KEY
 ```
 
 `bun scripts/reset-db.ts` (wrapped by the manual **Reset Neon Database** GitHub workflow) drops CloudForge tables + LangGraph checkpoint tables; it requires `CONFIRM_DB_RESET=RESET_NEON_DB`.
 
-> **Verification**: There is still no automated test runner or linter. Always run `bun run typecheck` after changes, plus `bun run build` when touching routes, pages, components, `trigger.config.ts`, or worker code.
+> **Verification**: `bun test` covers `packages/repo-context`, `packages/llm`, and `packages/sandbox` unit tests; there is no ESLint or web E2E suite configured. Always run `bun run typecheck` after changes, `bun test` when touching shared packages, and `bun run build` when touching routes, pages, components, `trigger.config.ts`, or worker code.
 
 CI (`.github/workflows/`):
 - `deploy-main.yml` (on push to `main`): `bun run db:migrate` against `secrets.DATABASE_URL`, then `bun run trigger:deploy -- --env prod --external-id $GITHUB_SHA` using `secrets.TRIGGER_ACCESS_TOKEN` + `vars/secrets.TRIGGER_PROJECT_REF`.
@@ -70,101 +79,80 @@ CI (`.github/workflows/`):
 
 ```text
 .
-├── components.json                        # shadcn/ui configuration (New York style, dark theme)
-├── drizzle/                               # Drizzle Kit generated SQL migrations & metadata
-├── drizzle.config.ts                      # Drizzle Kit config (schema: src/lib/db/schema.ts)
-├── next.config.ts                         # Next.js config
-├── postcss.config.mjs                     # PostCSS config (@tailwindcss/postcss)
-├── trigger.config.ts                      # Trigger.dev project config (project ref, runtime, dirs, retries)
+├── package.json                           # Monorepo root workspaces & aggregated scripts
+├── configs/
+│   └── ts/                                # @cloudforge/ts-config shared tsconfig presets
+├── packages/
+│   ├── db/                                # @cloudforge/db (Drizzle schema, migrations, pool, checkpointer, queries)
+│   │   ├── drizzle/                       #   Drizzle Kit generated SQL migrations & metadata
+│   │   ├── drizzle.config.ts              #   Drizzle Kit config (schema: ./src/schema.ts)
+│   │   └── src/                           #   index, schema, pool, drizzle, checkpointer
+│   ├── llm/                               # @cloudforge/llm (catalog, registry, DeepSeek provider, DSML filter, tests)
+│   │   └── src/                           #   catalog (client-safe), types, message-utils, registry, providers/deepseek/
+│   ├── sandbox/                           # @cloudforge/sandbox (SandboxProvider/Session, E2B provider, registry, tests)
+│   │   └── src/                           #   index, types, e2b-provider, registry
+│   └── repo-context/                      # @cloudforge/repo-context (client-safe entry + ./node adapter + unit tests)
+│       └── src/
+│           ├── types.ts                   #   RepoContextIndex, RepoContextSummary, RepoSkillMeta, adapter contracts
+│           ├── prompt-formatter.ts        #   XML reminder wrapping, subagent briefs, buildRepoContextSummary()
+│           └── ...                        #   Discovery, @import expansion, path-scoped rules & skill loader
 ├── scripts/
 │   ├── build-e2b-template.ts              # E2B custom template builder (CPU / 4GB memory, ripgrep, ...)
 │   └── reset-db.ts                        # Destructive DB reset (CONFIRM_DB_RESET=RESET_NEON_DB)
-├── src/
-│   ├── app/
-│   │   ├── layout.tsx                     # Root layout (lang="zh-CN", dark class, Tooltip + Zustand providers)
-│   │   ├── globals.css                    # Tailwind v4 + shadcn/ui dark tokens & Streamdown @source scans
-│   │   ├── page.tsx                       # Slim Server Component entry rendering <WorkbenchShell />
-│   │   └── api/
-│   │       ├── agent/
-│   │       │   ├── stream/route.ts        # POST: dispatch agent turn Run; DELETE: cancel Run + destroy sandbox
-│   │       │   ├── resume/route.ts        # POST: dispatch resume Run (7 HITL actions)
-│   │       │   ├── tasks/route.ts         # GET: recent agent_tasks for the signed-in user
-│   │       │   └── sessions/
-│   │       │       ├── route.ts           # GET list / POST create session (NDJSON: creates sandbox + clones repo)
-│   │       │       └── [id]/route.ts      # GET session snapshot (messages/diff/interrupt/activeRun) / DELETE
-│   │       ├── auth/
-│   │       │   ├── github/login/route.ts      # GET: initiate GitHub OAuth + store CSRF oauth_states
-│   │       │   ├── github/callback/route.ts   # GET: exchange code, sync installations, set HttpOnly cookie
-│   │       │   ├── me/route.ts                # GET: config diagnostics, current user & installations
-│   │       │   └── logout/route.ts            # POST: delete DB session & clear cookie
-│   │       └── github/
-│   │           ├── repos/route.ts         # GET: sync & list GitHub App authorized repositories
-│   │           ├── repos/branches/route.ts# GET: branches of one authorized repo (new-session dialog)
-│   │           └── webhook/route.ts       # POST: HMAC-SHA256 verified installation delete/suspend handler
-│   ├── trigger/
-│   │   ├── agent-turn.ts                  # `cloudforge-agent-turn` task: mints ephemeral token, runs graph, pipes stream
-│   │   └── streams.ts                     # `streams.define()` for the shared UI message stream
-│   ├── components/
-│   │   ├── ai-elements/                   # shadcn/ui AI Elements (conversation, message, reasoning, tool, plan, ...)
-│   │   ├── ui/                            # shadcn/ui primitives (button, badge, input, textarea, select, card, ...)
-│   │   ├── workbench/                     # Modular workbench shell + store-bound containers & widgets
-│   │   │   ├── workbench-shell.tsx        #   Top-level layout: sidebar | timeline | review panel
-│   │   │   ├── workbench-sidebar.tsx      #   Session list, GitHub login, repo picker entry
-│   │   │   ├── new-session-dialog.tsx     #   Repo + base branch picker → POST /api/agent/sessions
-│   │   │   ├── conversation-timeline.tsx  #   Streamed parts → timeline rows (memoized)
-│   │   │   ├── prompt-composer.tsx        #   Composer + slash-command menu + HITL-aware placeholder
-│   │   │   ├── clarification-card.tsx     #   ask_user_question A/B/C answer form
-│   │   │   ├── plan-doc-card.tsx          #   implement.md card + preview sheet
-│   │   │   ├── plan-review-card.tsx       #   approve_plan / revise_plan / cancel_plan actions
-│   │   │   ├── publish-review-card.tsx    #   approve_pr / revise / finish actions
-│   │   │   ├── review-diff-panel.tsx      #   Right-hand Unified Diff review panel
-│   │   │   └── pierre-diff-list.tsx       #   @pierre/diffs renderer used by DiffViewer
-│   │   ├── TimelineRow.tsx                # Memoized timeline row renderer
-│   │   └── DiffViewer.tsx                 # Store-agnostic diff viewer (Unified/Split, wrap, word-level)
-│   ├── hooks/
-│   │   ├── use-auth-bootstrap.ts          # Once-per-load OAuth callback notice & session bootstrap
-│   │   └── use-workbench-chat.ts          # useChat + TriggerChatTransport: create/select/submit/resume/stop/reconnect
-│   ├── stores/
-│   │   ├── types.ts                       # WorkbenchState/Actions + domain view models
-│   │   ├── workbench-store.ts             # Vanilla Zustand store (Auth/GitHub, Sessions, Composer, HITL slices)
-│   │   └── workbench-store-provider.tsx   # SSR-safe provider + useWorkbenchStore / useWorkbenchStoreApi
-│   └── lib/
-│       ├── utils.ts                       # cn() Tailwind class merge helper
-│       ├── chat/
-│       │   ├── types.ts                   # CloudForgeUIMessage, data-* parts, tool arg summary, stream key
-│       │   └── hydrate.ts                 # Checkpoint BaseMessage[] → CloudForgeUIMessage[] (history replay)
-│       ├── workbench/
-│       │   ├── commands.ts                # Slash-command registry (`/plan`), parsing, composer placeholders
-│       │   ├── errors.ts                  # User-facing error message mapping
-│       │   ├── github-popup.ts            # GitHub OAuth popup helper
-│       │   └── trigger-chat-transport.ts  # AI SDK ChatTransport over Trigger.dev Realtime Streams + reconnect
-│       ├── unified-agent/
-│       │   └── graph.ts                   # Single StateGraph: prepare_turn → ensure_workspace → agent/tools/HITL
-│       ├── code-agent/
-│       │   ├── tools.ts                   # Sandbox tools (read/write), ask_user_question, update_plan, submit_plan
-│       │   ├── github.ts                  # Repo URL parsing, shallow clone, token-safe push & PR creation
-│       │   └── ui-stream.ts               # LangGraph stream → AI SDK UIMessageChunk + DB status tracking
-│       ├── trigger/
-│       │   └── server.ts                  # Dispatch/inspect/cancel Runs, public access tokens, msg-count probe
-│       ├── sandbox/
-│       │   ├── types.ts                   # SandboxProvider/SandboxSession, resolveRepoPath, shellQuote, redactSecrets
-│       │   ├── e2b-provider.ts            # E2B Firecracker provider (DEFAULT_REPO_DIR = /home/user/repo)
-│       │   └── registry.ts                # Global session cache, idle TTL cleanup, cross-instance reconnect & kill
-│       ├── db/
-│       │   ├── pool.ts                    # Singleton pg.Pool (DATABASE_URL, PgBouncer-friendly)
-│       │   ├── schema.ts                  # Drizzle PostgreSQL schema (5 tables, single source of truth)
-│       │   ├── drizzle.ts                 # Synchronous singleton Drizzle instance sharing pg.Pool
-│       │   ├── checkpointer.ts            # Singleton PostgresSaver (or MemorySaver fallback)
-│       │   └── index.ts                   # Repository helpers for users/sessions/oauthStates/installations/agentTasks
-│       ├── github-app/
-│       │   └── client.ts                  # RS256 App JWT, OAuth exchange/refresh, repo-scoped token, webhook verify
-│       ├── auth/
-│       │   ├── crypto.ts                  # AES-256-GCM encryptSecret/decryptSecret (v1:iv:tag:ct)
-│       │   ├── session.ts                 # HttpOnly `code_agent_session` cookie lookup & auth context
-│       │   └── user-token.ts              # Valid GitHub user token (with transparent refresh)
-│       └── llm/
-│           ├── deepseek.ts                # ChatOpenAI factory, chunk/text/reasoning extractors
-│           └── dsml.ts                    # DSML markup parse strip + streaming filter for leaked tool calls
+└── apps/
+    └── web/                               # @cloudforge/web (Vercel Root Directory)
+        ├── components.json                # shadcn/ui configuration (New York style, dark theme)
+        ├── next.config.ts                 # Next.js config
+        ├── postcss.config.mjs             # PostCSS config (@tailwindcss/postcss)
+        ├── trigger.config.ts              # Trigger.dev project config (project ref, runtime, dirs, retries)
+        └── src/                           # App Router, Trigger worker, components, hooks, Zustand stores, libs
+```
+
+Key directories inside `apps/web/src/`:
+
+```text
+src/
+├── app/
+│   ├── layout.tsx                         # Root layout (lang="zh-CN", dark class, Tooltip + Zustand providers)
+│   ├── globals.css                        # Tailwind v4 + shadcn/ui dark tokens & Streamdown @source scans
+│   ├── page.tsx                           # Slim Server Component entry rendering <WorkbenchShell />
+│   └── api/
+│       ├── agent/
+│       │   ├── stream/route.ts            # POST: dispatch agent turn Run; DELETE: cancel Run + destroy sandbox
+│       │   ├── resume/route.ts            # POST: dispatch resume Run (7 HITL actions)
+│       │   ├── tasks/route.ts             # GET: recent agent_tasks for the signed-in user
+│       │   └── sessions/
+│       │       ├── route.ts               # GET list / POST create session (NDJSON: creates sandbox + clones repo)
+│       │       └── [id]/route.ts          # GET session snapshot (messages/diff/interrupt/activeRun/repoContext) / DELETE
+│       ├── auth/github/{login,callback}   # GitHub OAuth flow + CSRF oauth_states
+│       ├── auth/{me,logout}               # Session diagnostics & logout
+│       └── github/{repos,repos/branches,webhook}
+├── trigger/
+│   ├── agent-turn.ts                      # `cloudforge-agent-turn` task: mints ephemeral token, runs graph, pipes stream
+│   └── streams.ts                         # `streams.define()` for the shared UI message stream
+├── components/
+│   ├── ai-elements/                       # shadcn/ui AI Elements
+│   ├── ui/                                # shadcn/ui primitives
+│   ├── workbench/                         # Modular workbench shell, session workspace card (repo rules/skills), diff panel
+│   ├── TimelineRow.tsx                    # Memoized timeline row renderer
+│   └── DiffViewer.tsx                     # Store-agnostic diff viewer
+├── hooks/
+│   ├── use-auth-bootstrap.ts              # Once-per-load OAuth callback notice & session bootstrap
+│   └── use-workbench-chat.ts              # Multi-session Chat pool + TriggerChatTransport + QueryCache sync
+├── stores/
+│   ├── types.ts                           # WorkbenchState/Actions (incl. repoContextByThread)
+│   ├── workbench-store.ts                 # Vanilla Zustand store
+│   └── workbench-store-provider.tsx       # SSR-safe provider + useWorkbenchStore / useWorkbenchStoreApi
+└── lib/
+    ├── chat/{types,hydrate}.ts            # CloudForgeUIMessage (`data-repo-context` etc.) & checkpoint hydration
+    ├── server/{session-cache,cached-queries,workbench-data}.ts  # Cached checkpoint hydration incl. RepoContextSummary
+    ├── unified-agent/graph.ts             # Single StateGraph (12 nodes incl. run_subagents) + repoContext state
+    ├── code-agent/{tools,github,ui-stream}.ts
+    ├── trigger/server.ts
+    ├── shared/session-types.ts            # Neutral DTO types shared between server and Zustand store
+    ├── sandbox/{env-snapshot,restore}.ts  # App-specific env snapshots & diff restore (core lives in @cloudforge/sandbox)
+    ├── github-app/client.ts
+    └── auth/{crypto,session,user-token}.ts
 ```
 
 ---
@@ -246,7 +234,9 @@ Node responsibilities (11 nodes, single graph, single `thread_id`):
 - Step budgets count **agent rounds**, not tool calls: `DEFAULT_MAX_CODE_STEPS = 500`, `DEFAULT_MAX_PLAN_STEPS = 500`, `DEFAULT_RESUME_EXTRA_STEPS = 500`; override via `AGENT_MAX_CODE_STEPS` / `AGENT_MAX_PLAN_STEPS` (clamped 10–2000 / 8–2000). `resolveGraphRecursionLimit()` = `max(1100, maxSteps * 2 + 100)` — always pass it to `graph.stream()`.
 - `sanitizeAgentMessages()` removes orphan `tool_calls` / unmatched `tool_call_id`s and strips DSML leftovers before every LLM call; `buildToolFreeHistory()` flattens history when tools are not bound (final turns / plan synthesis) so DeepSeek message validation never breaks.
 
-### 3. Tools (`src/lib/code-agent/tools.ts`)
+### 3. Tools (`apps/web/src/lib/code-agent/tools.ts`)
+
+`createAgentTools()` always returns all **12 tools in fixed order** so prompt KV cache prefixes remain byte-identical across mode switches; actual permissions are enforced by `getModeToolGuardError()` / `getSubagentRoleModeGuardError()`.
 
 | Tool | Modes | Notes |
 | :--- | :--- | :--- |
@@ -260,6 +250,13 @@ Node responsibilities (11 nodes, single graph, single `thread_id`):
 | `update_plan` | agent | live checklist card (`data-plan`, reconciled in place) |
 | `submit_plan` | plan | full `implement.md` (`title`/`summary`/`content`, ≥120 chars) → triggers `plan_review` |
 | `ask_user_question` | both | 1–4 questions × 2–5 options (A/B/C…), optional `allowMultiple`, custom text |
+| `delegate_subagent` | both | spawn isolated subagents (`explore`/`reviewer` in `/plan`; all roles in `agent`, maxDepth = 1) |
+| `load_skill` | both | One of 12 tools in fixed order; read-only across `/plan`, `agent`, and **all subagent roles**. Loads Level-2 `SKILL.md` or Level-3 `reference` files from discovered repo skills |
+
+**Repository Context & Skills (`@cloudforge/repo-context`)**:
+- Discovers root/nested `CLAUDE.md` / `AGENTS.md` (with `@import` expansion), `.claude/rules` (path-scoped globs), and Skills under `.agents/`, `.claude/`, `.codex/`, `.cursor/`.
+- Compact `RepoContextIndex` is persisted in LangGraph state (`repoContext`, `loadedSkillNames`, `injectedInstructionPaths`), converted via `buildRepoContextSummary()` into client-safe `RepoContextSummary`.
+- Streamed transiently as `data-repo-context`, hydrated on session load via `cached-queries.ts` → `workbench-data.ts` → `repoContextByThread` (Zustand), and rendered in `SessionWorkspaceCard` with click-to-insert `$<skill-name>` chips.
 
 All sandbox outputs are truncated to `MAX_TOOL_OUTPUT_CHARS = 12_000` (60% head / 40% tail); Unified Diffs to `MAX_GIT_DIFF_CHARS = 400_000` (truncated on file boundaries so patches stay valid).
 
@@ -295,7 +292,7 @@ All sandbox outputs are truncated to `MAX_TOOL_OUTPUT_CHARS = 12_000` (60% head 
 - E2B may release the VM after 30 min idle; `ensureLiveSandbox()` then recreates it, re-clones, and replays `state.diff` (`git apply --whitespace=nowarn`). If the replay fails, `publish_pr` refuses to open a PR instead of silently pushing an empty branch.
 - `DELETE /api/agent/stream?threadId=` cancels the Run, destroys the sandbox and marks the session `stopped`; `DELETE /api/agent/sessions/[id]` additionally deletes the row and calls `checkpointer.deleteThread()`.
 
-### 7. Database Schema & Migrations (`src/lib/db/`)
+### 7. Database Schema & Migrations (`packages/db/`)
 
 Tables (all timestamps are `bigint` epoch ms):
 - `users`: GitHub profile + AES-256-GCM encrypted OAuth `access_token_enc` / `refresh_token_enc`, `token_expires_at`
@@ -305,7 +302,7 @@ Tables (all timestamps are `bigint` epoch ms):
 - `agent_tasks`: session/run history (`id` = `thread_id`, `repo_full_name`, `base_branch`, `work_branch`, `sandbox_id`, `status`, `active_run_id`, `active_run_base_msg_count`, `active_run_user_prompt`, `task_prompt`, `pr_url`, `pr_number`)
 - LangGraph checkpoint tables: auto-created by `PostgresSaver.setup()`
 
-> **DB Migration Workflow**: `src/lib/db/schema.ts` + `./drizzle/` are the **single source of truth** for business tables (no runtime auto-DDL). Whenever you change `src/lib/db/schema.ts`, run `bun run db:generate` and apply with `bun run db:migrate` (or `bun run db:push` while prototyping).
+> **DB Migration Workflow**: `packages/db/src/schema.ts` + `packages/db/drizzle/` are the **single source of truth** for business tables (no runtime auto-DDL). Whenever you change `packages/db/src/schema.ts`, run `bun run db:generate` and apply with `bun run db:migrate` (or `bun run db:push` while prototyping). Root scripts route `bun run db:*` to `packages/db`.
 
 `DATABASE_URL` is the only DB config. When it is unset, LangGraph falls back to `MemorySaver` and DB helpers no-op / return empty lists so local UI debugging still works (Trigger.dev itself still requires `TRIGGER_SECRET_KEY`).
 
