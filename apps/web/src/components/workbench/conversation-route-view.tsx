@@ -332,6 +332,7 @@ export function ConversationRouteView() {
           fallbackBranchDiffText={data?.branchDiff}
           fallbackUnpushedCommitCount={data?.unpushedCommitCount}
           fallbackRepoContext={data?.repoContext ?? null}
+          fallbackContextStatus={data?.contextStatus ?? null}
           sessionUsage={sessionUsage}
         />
         {timelineSlot}

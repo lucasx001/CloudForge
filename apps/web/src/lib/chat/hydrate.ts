@@ -8,6 +8,7 @@ import {
 import type { SerializedMessageAttachment } from "@/lib/attachments/types";
 import {
   type CloudForgeUIMessage,
+  type CompactionCardData,
   DEFAULT_MODEL_LABEL,
   type PlanCardData,
   type SubagentCardData,
@@ -44,6 +45,12 @@ function parseLeadingSlashPrefix(text: string): {
   }
   if (text.startsWith("/subagent ")) {
     return { slashCommand: "subagent", displayText: text.slice(10).trim() };
+  }
+  if (text === "/compact") {
+    return { slashCommand: "compact", displayText: "" };
+  }
+  if (text.startsWith("/compact ")) {
+    return { slashCommand: "compact", displayText: text.slice(9).trim() };
   }
   return { displayText: text };
 }
@@ -352,6 +359,20 @@ export function hydrateCheckpointMessages(
 
     if (AIMessage.isInstance(msg)) {
       const target = ensureAssistant(msg.id || `assistant-${threadId}-${i}`);
+      const compactionMeta = (
+        msg.additional_kwargs as
+          | { cloudforge_compaction?: CompactionCardData }
+          | undefined
+      )?.cloudforge_compaction;
+      if (compactionMeta && typeof compactionMeta === "object") {
+        target.parts.push({
+          type: "data-compaction",
+          id: `compaction-${threadId}-${i}`,
+          data: compactionMeta,
+        });
+        continue;
+      }
+
       const rawModelName = (
         msg.response_metadata as { model_name?: unknown } | undefined
       )?.model_name;

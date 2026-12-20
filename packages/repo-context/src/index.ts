@@ -53,12 +53,16 @@ export type { LoadSkillOptions } from "./skill-loader";
 export {
   buildRepoContextSummary,
   formatInitialRepoContextMessage,
+  formatRehydratedRepoContextMessage,
   formatSubagentRepoContextBrief,
   REPO_CONTEXT_REMINDER_CLOSE,
   REPO_CONTEXT_REMINDER_OPEN,
   stripRepoContextReminders,
   wrapRepoContextReminder,
 } from "./prompt-formatter";
-export type { SubagentBriefParams } from "./prompt-formatter";
+export type {
+  RehydratedRepoContextParams,
+  SubagentBriefParams,
+} from "./prompt-formatter";
 
 export { applyFileToolRepoContext } from "./runtime-hook";

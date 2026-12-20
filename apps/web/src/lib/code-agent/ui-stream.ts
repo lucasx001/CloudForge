@@ -29,6 +29,7 @@ const TRANSIENT_STATUS_PHASES = new Set([
   "thinking",
   "planning",
   "coding",
+  "compacting",
   "collecting_diff",
 ]);
 
@@ -50,7 +51,7 @@ export interface CreateUnifiedAgentUiStreamParams {
   input:
     | {
         turnInput: string;
-        slashCommand: "none" | "plan" | "subagent";
+        slashCommand: "none" | "plan" | "subagent" | "compact";
         repoUrl?: string;
         baseBranch?: string;
         turnAttachmentIds?: string[];
@@ -319,6 +320,36 @@ export function createUnifiedAgentUiStream({
                 type: "data-repo-context",
                 data: customEvent.summary,
                 transient: true,
+              });
+              continue;
+            }
+
+            if (customEvent.type === "context_status") {
+              writer.write({
+                type: "data-context-status",
+                data: customEvent.data,
+                transient: true,
+              });
+              continue;
+            }
+
+            if (customEvent.type === "context_compacted") {
+              closeActiveSegments();
+              writer.write({
+                type: "data-compaction",
+                id: `compaction-${crypto.randomUUID()}`,
+                data: {
+                  ...customEvent.data,
+                  summary: redactSecrets(customEvent.data.summary, secrets),
+                  ...(customEvent.data.focusInstruction
+                    ? {
+                        focusInstruction: redactSecrets(
+                          customEvent.data.focusInstruction,
+                          secrets
+                        ),
+                      }
+                    : {}),
+                },
               });
               continue;
             }

@@ -34,7 +34,7 @@ import {
   formatSubagentDuration,
   getSubagentRoleMeta,
 } from "@/components/workbench/subagent-card";
-import type { SubagentCardData } from "@/lib/chat/types";
+import type { ContextStatusData, SubagentCardData } from "@/lib/chat/types";
 import type { ChangedFileEntry } from "@cloudforge/sandbox/types";
 import { cn } from "@/lib/utils";
 import {
@@ -106,6 +106,7 @@ export interface SessionWorkspaceCardProps {
   fallbackBranchDiffText?: string;
   fallbackUnpushedCommitCount?: number;
   fallbackRepoContext?: RepoContextSummary | null;
+  fallbackContextStatus?: ContextStatusData | null;
   sessionUsage?: SessionUsageSummary | null;
 }
 
@@ -120,6 +121,7 @@ export const SessionWorkspaceCard = React.memo(function SessionWorkspaceCard({
   fallbackBranchDiffText,
   fallbackUnpushedCommitCount,
   fallbackRepoContext = null,
+  fallbackContextStatus = null,
   sessionUsage = null,
 }: SessionWorkspaceCardProps) {
   const storeApi = useWorkbenchStoreApi();
@@ -155,6 +157,7 @@ export const SessionWorkspaceCard = React.memo(function SessionWorkspaceCard({
     storeBranchDiffText,
     storeUnpushedCommitCount,
     storeRepoContext,
+    storeContextStatus,
     subagentsMap,
     inspectedSubagentId,
     sessionInitStatus,
@@ -173,6 +176,7 @@ export const SessionWorkspaceCard = React.memo(function SessionWorkspaceCard({
       storeBranchDiffText: s.branchDiffText,
       storeUnpushedCommitCount: s.unpushedCommitCount,
       storeRepoContext: s.repoContextByThread[threadId] ?? null,
+      storeContextStatus: s.contextStatusByThread[threadId] ?? null,
       subagentsMap: s.subagentsByThread[threadId] ?? EMPTY_SUBAGENTS_MAP,
       inspectedSubagentId: s.inspectedSubagentIdByThread[threadId] ?? null,
       sessionInitStatus: s.sessionInitStatus,
@@ -346,6 +350,16 @@ export const SessionWorkspaceCard = React.memo(function SessionWorkspaceCard({
   );
 
   const repoContext = storeRepoContext ?? fallbackRepoContext ?? null;
+  const contextStatus = storeContextStatus ?? fallbackContextStatus ?? null;
+  const contextPercent =
+    contextStatus && contextStatus.contextWindow > 0
+      ? Math.min(
+          100,
+          Math.round(
+            (contextStatus.contextTokens / contextStatus.contextWindow) * 100
+          )
+        )
+      : null;
   const hasRepoContext = Boolean(
     repoContext &&
       (repoContext.rootInstructions.length > 0 ||
@@ -672,6 +686,52 @@ export const SessionWorkspaceCard = React.memo(function SessionWorkspaceCard({
 
                 {metricsExpanded ? (
                   <div className="mt-1.5 space-y-3 px-3.5 pb-1.5 text-[13px]">
+                    {contextStatus && contextPercent !== null ? (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between font-mono text-[13px] tabular-nums">
+                          <span className="text-muted-foreground">
+                            上下文窗口
+                            {contextStatus.compactionCount > 0
+                              ? ` · 已压 ${contextStatus.compactionCount} 次`
+                              : ""}
+                          </span>
+                          <span
+                            className={cn(
+                              "font-semibold",
+                              contextPercent >= 80
+                                ? "text-rose-600 dark:text-rose-400"
+                                : contextPercent >= 65
+                                  ? "text-amber-600 dark:text-amber-400"
+                                  : "text-foreground"
+                            )}
+                          >
+                            {contextPercent}%
+                          </span>
+                        </div>
+                        <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+                          <div
+                            className={cn(
+                              "h-full rounded-full transition-[width] duration-300",
+                              contextPercent >= 80
+                                ? "bg-rose-500"
+                                : contextPercent >= 65
+                                  ? "bg-amber-500"
+                                  : "bg-sky-500"
+                            )}
+                            style={{ width: `${contextPercent}%` }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between font-mono text-xs text-muted-foreground tabular-nums">
+                          <span>
+                            当前 {formatCompactTokens(contextStatus.contextTokens)}
+                          </span>
+                          <span>
+                            上限 {formatCompactTokens(contextStatus.contextWindow)}
+                          </span>
+                        </div>
+                      </div>
+                    ) : null}
+
                     {sessionCachePercent !== null ? (
                       <div className="space-y-1.5">
                         <div className="flex items-center justify-between font-mono text-[13px] tabular-nums">

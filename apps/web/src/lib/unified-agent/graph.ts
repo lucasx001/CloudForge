@@ -48,6 +48,14 @@ import {
   getSubagentRoleModeGuardError,
 } from "@/lib/code-agent/tools";
 import { getLangGraphCheckpointer } from "@cloudforge/db/checkpointer";
+import { listReadyThreadAttachments } from "@cloudforge/db";
+import {
+  DEFAULT_BASE_OVERHEAD_TOKENS,
+  estimateMessagesTokens,
+  isContextOverflowError,
+  resolveCompactionThresholds,
+  resolveEffectiveContextWindow,
+} from "@cloudforge/llm/context-budget";
 import { extractMessageText } from "@cloudforge/llm/message-utils";
 import {
   cleanTextAcrossProviders,
@@ -71,6 +79,21 @@ import {
   isVirtualAttachmentPath,
   truncateOutput,
 } from "@cloudforge/sandbox/types";
+import { VIRTUAL_ATTACHMENTS_PREFIX } from "@/lib/attachments/types";
+import type { CompactionCardData, ContextStatusData } from "@/lib/chat/types";
+import {
+  CompactionStateSchema,
+  type CompactionState,
+  type CompactionTrigger,
+  buildCompactionCardData,
+  buildRehydratedPrefix,
+  estimateEffectiveContextStatus,
+  extractDeterministicFileLists,
+  findCompactionCutPoint,
+  generateCompactionSummary,
+  projectMessagesForLlm,
+  shouldTriggerAutoCompaction,
+} from "@/lib/unified-agent/compaction";
 import {
   MAX_SUBAGENTS_PER_BATCH,
   type PendingSubagentCall,
@@ -82,7 +105,7 @@ import {
   runSubagentBatch,
 } from "@/lib/unified-agent/subagent-graph";
 
-export type SlashCommand = "plan" | "subagent";
+export type SlashCommand = "plan" | "subagent" | "compact";
 export type AgentTurnMode = "agent" | "plan";
 
 // 按「Agent 执行轮次」计步（同一轮并行调用多个工具仅计 1 轮），可通过环境变量覆盖
@@ -272,12 +295,21 @@ export type UnifiedAgentCustomEvent =
         | "thinking"
         | "planning"
         | "coding"
+        | "compacting"
         | "collecting_diff"
         | "awaiting_clarification"
         | "awaiting_plan_review"
         | "awaiting_approval"
         | "publishing";
       message: string;
+    }
+  | {
+      type: "context_compacted";
+      data: CompactionCardData;
+    }
+  | {
+      type: "context_status";
+      data: ContextStatusData;
     }
   | {
       type: "repo_context_ready";
@@ -384,9 +416,18 @@ const UnifiedAgentState = new StateSchema({
   // 本轮请求控制
   turnInput: z.string().default(""),
   turnAttachmentIds: z.array(z.string()).default(() => []),
-  slashCommand: z.enum(["none", "plan", "subagent"]).default("none"),
+  slashCommand: z.enum(["none", "plan", "subagent", "compact"]).default("none"),
   turnMode: z.enum(["agent", "plan"]).default("agent"),
   subagentCommandActive: z.boolean().default(false),
+  activeModel: z.string().default(""),
+
+  // 非破坏性上下文压缩单指针状态
+  compaction: CompactionStateSchema.nullable().default(null),
+  workspaceTreePreview: z.string().default(""),
+  pendingCompactTrigger: z
+    .enum(["none", "manual", "auto", "overflow"])
+    .default("none"),
+  overflowCompactionRetried: z.boolean().default(false),
 
   // /plan 模式产物（implement.md）
   planTitle: z.string().default(""),
@@ -932,14 +973,36 @@ function formatClarificationAnswersForModel(
 }
 
 // ============================================================
-// 1. 回合初始化节点（处理普通输入或内置 /plan 命令）
+// 1. 回合初始化节点（处理普通输入或内置 /plan /subagent /compact 命令）
 // ============================================================
 async function prepareTurnNode(
   state: typeof UnifiedAgentState.State,
   config?: LangGraphRunnableConfig
 ) {
   const threadId = getThreadId(config);
+  const configurable = (config?.configurable ?? {}) as UnifiedAgentConfigurable;
+  const activeModel = resolveLlmModel(configurable.model);
   const input = state.turnInput.trim();
+
+  // 手动 `/compact [可选保留重点]`：免启动 E2B 沙箱，不重置正在进行中的任务/Diff 状态，直接路由至 compact_context
+  if (state.slashCommand === "compact") {
+    const commandDisplay = input ? `/compact ${input}` : "/compact";
+    return {
+      turnAttachmentIds: [],
+      activeModel,
+      pendingCompactTrigger: "manual" as const,
+      overflowCompactionRetried: false,
+      messages: [
+        new HumanMessage({
+          content: commandDisplay,
+          additional_kwargs: {
+            cloudforge_compact_command: true,
+          },
+        }),
+      ],
+    };
+  }
+
   const attachmentIds = Array.isArray(state.turnAttachmentIds)
     ? state.turnAttachmentIds.filter((id) => Boolean(id?.trim()))
     : [];
@@ -1028,6 +1091,9 @@ async function prepareTurnNode(
 
   return {
     turnAttachmentIds: [],
+    activeModel,
+    pendingCompactTrigger: "none" as const,
+    overflowCompactionRetried: false,
     turnMode: nextTurnMode,
     subagentCommandActive: isSubagentCommand,
     pendingSubagentCalls: [],
@@ -1050,6 +1116,13 @@ async function prepareTurnNode(
       : {}),
     ...(appendedMessages.length > 0 ? { messages: appendedMessages } : {}),
   };
+}
+
+function routeAfterPrepareTurn(state: typeof UnifiedAgentState.State): string {
+  if (state.slashCommand === "compact") {
+    return "compact_context";
+  }
+  return "ensure_workspace";
 }
 
 const RESTORE_PATCH_FILENAME = ".cloudforge-restore.patch";
@@ -1309,12 +1382,14 @@ async function ensureWorkspaceNode(
 
   if (needsInitialDiscovery) {
     const appendedMessages: BaseMessage[] = [];
+    let nextTreePreview = state.workspaceTreePreview;
     if (isInitialNote) {
       const initialFiles = await live.session.listFiles(".", 2);
       const treePreview =
         initialFiles.length > 0
           ? initialFiles.slice(0, 80).join("\n")
           : "（仓库为空）";
+      nextTreePreview = treePreview;
 
       appendedMessages.push(
         new HumanMessage(
@@ -1379,6 +1454,7 @@ async function ensureWorkspaceNode(
 
     return {
       ...baseUpdate,
+      workspaceTreePreview: nextTreePreview,
       repoContext: nextIndex,
       repoContextDigest: nextDigest,
       repoContextStale: false,
@@ -1455,6 +1531,259 @@ async function ensureWorkspaceNode(
       : {}),
     ...(appendedMessages.length > 0 ? { messages: appendedMessages } : {}),
   };
+}
+
+function routeAfterEnsureWorkspace(
+  state: typeof UnifiedAgentState.State
+): string {
+  const { shouldCompact } = shouldTriggerAutoCompaction({
+    messages: state.messages,
+    compaction: state.compaction,
+    modelId: state.activeModel || undefined,
+  });
+  return shouldCompact ? "compact_context" : "agent";
+}
+
+// ============================================================
+// 2.5 非破坏性上下文压缩节点（手动 /compact + 自动高水位 + 溢出急救）
+// ============================================================
+async function compactContextNode(
+  state: typeof UnifiedAgentState.State,
+  config?: LangGraphRunnableConfig
+) {
+  const threadId = getThreadId(config);
+  const configurable = (config?.configurable ?? {}) as UnifiedAgentConfigurable;
+  const { provider, modelId } = resolveLlmTarget(
+    configurable.model || state.activeModel || undefined
+  );
+
+  const trigger: CompactionTrigger =
+    state.slashCommand === "compact"
+      ? "manual"
+      : state.pendingCompactTrigger !== "none"
+        ? state.pendingCompactTrigger
+        : "auto";
+  const focusInstruction =
+    trigger === "manual" ? state.turnInput.trim() || undefined : undefined;
+
+  const contextWindow = resolveEffectiveContextWindow(modelId);
+  const thresholds = resolveCompactionThresholds(contextWindow);
+  const beforeStatus = estimateEffectiveContextStatus({
+    messages: state.messages,
+    compaction: state.compaction,
+    modelId,
+  });
+
+  const keepRecentTokens =
+    trigger === "manual"
+      ? thresholds.manualKeepRecentTokens
+      : trigger === "overflow"
+        ? Math.max(1_024, Math.floor(thresholds.manualKeepRecentTokens * 0.5))
+        : thresholds.autoKeepRecentTokens;
+
+  const cut = findCompactionCutPoint({
+    messages: state.messages,
+    compaction: state.compaction,
+    keepRecentTokens,
+    trigger,
+  });
+
+  if (!cut.canCompact) {
+    config?.writer?.({
+      type: "context_status",
+      data: beforeStatus,
+    } satisfies UnifiedAgentCustomEvent);
+
+    if (trigger === "manual") {
+      const skippedCard = buildCompactionCardData({
+        trigger: "manual",
+        skipped: true,
+        skipReason: cut.skipReason || "当前上下文占用较低，暂无需压缩。",
+        tokensBefore: beforeStatus.contextTokens,
+        tokensAfter: beforeStatus.contextTokens,
+        contextWindow,
+        compactedMessageCount: 0,
+        keptMessageCount: cut.keptMessages.length,
+        summary: "",
+        focusInstruction,
+        readFiles: state.compaction?.readFiles ?? [],
+        modifiedFiles: state.compaction?.modifiedFiles ?? [],
+        compactionCount: state.compaction?.compactionCount ?? 0,
+        compactedAt: Date.now(),
+      });
+
+      config?.writer?.({
+        type: "context_compacted",
+        data: skippedCard,
+      } satisfies UnifiedAgentCustomEvent);
+
+      return {
+        pendingCompactTrigger: "none" as const,
+        messages: [
+          new AIMessage({
+            content: "",
+            additional_kwargs: {
+              cloudforge_compaction: skippedCard,
+            },
+          }),
+        ],
+      };
+    }
+
+    return {
+      pendingCompactTrigger: "none" as const,
+    };
+  }
+
+  const pct = Math.min(999, Math.round(beforeStatus.usageRatio * 100));
+  config?.writer?.({
+    type: "status",
+    phase: "compacting",
+    message:
+      trigger === "manual"
+        ? `正在压缩历史上下文（当前约 ${Math.round(beforeStatus.contextTokens / 1000)}k / ${Math.round(contextWindow / 1000)}k tokens）...`
+        : trigger === "overflow"
+          ? "检测到上下文窗口溢出，正在自动紧急压缩历史后重试..."
+          : `上下文占用已达 ${pct}%（${Math.round(beforeStatus.contextTokens / 1000)}k / ${Math.round(contextWindow / 1000)}k），正在自动压缩历史上下文...`,
+  } satisfies UnifiedAgentCustomEvent);
+
+  const { readFiles, modifiedFiles } = extractDeterministicFileLists(
+    cut.messagesToSummarize,
+    state.compaction?.readFiles ?? [],
+    state.compaction?.modifiedFiles ?? []
+  );
+
+  const readyAttachmentRows = await listReadyThreadAttachments(threadId).catch(
+    () => []
+  );
+  const attachmentManifest = readyAttachmentRows.map((row) => ({
+    filename: row.filename,
+    sandboxPath: `${VIRTUAL_ATTACHMENTS_PREFIX}/${row.sandbox_rel_path}`,
+    category: row.category,
+    ...(row.meta_label ? { metaLabel: row.meta_label } : {}),
+  }));
+
+  const summary = await generateCompactionSummary({
+    provider,
+    modelId,
+    messagesToSummarize: cut.messagesToSummarize,
+    prevSummary: state.compaction?.summary,
+    focusInstruction,
+    isSplitTurn: cut.isSplitTurn,
+    readFiles,
+    modifiedFiles,
+    summarizerInputBudgetTokens: thresholds.summarizerInputBudgetTokens,
+    cacheKey: state.repoFullName || threadId,
+    config,
+  });
+
+  const nextCompactionCount = (state.compaction?.compactionCount ?? 0) + 1;
+  const compactedAt = Date.now();
+  const rehydratedPrefix = buildRehydratedPrefix({
+    summary,
+    trigger,
+    compactionCount: nextCompactionCount,
+    focusInstruction,
+    readFiles,
+    modifiedFiles,
+    repoFullName: state.repoFullName,
+    baseBranch: state.baseBranch,
+    workBranch: state.workBranch,
+    workspaceTreePreview: state.workspaceTreePreview,
+    repoContext: state.repoContext,
+    repoContextDigest: state.repoContextDigest,
+    loadedSkillNames: state.loadedSkillNames,
+    currentPlan: state.currentPlan,
+    planDoc: state.planDoc,
+    attachments: attachmentManifest,
+  });
+
+  const prefixMessage = new HumanMessage({
+    content: rehydratedPrefix,
+    additional_kwargs: {
+      cloudforge_internal: true,
+      cloudforge_compacted_prefix: true,
+    },
+  });
+  const tokensAfter =
+    DEFAULT_BASE_OVERHEAD_TOKENS +
+    estimateMessagesTokens([prefixMessage, ...cut.keptMessages]);
+
+  const nextCompaction: CompactionState = {
+    summary,
+    firstKeptMessageId: cut.firstKeptMessageId,
+    firstKeptMessageIndex: cut.firstKeptMessageIndex,
+    rehydratedPrefix,
+    tokensBefore: beforeStatus.contextTokens,
+    tokensAfter,
+    trigger,
+    compactionCount: nextCompactionCount,
+    readFiles,
+    modifiedFiles,
+    compactedAt,
+    ...(focusInstruction ? { focusInstruction } : {}),
+  };
+
+  const cardData = buildCompactionCardData({
+    trigger,
+    tokensBefore: beforeStatus.contextTokens,
+    tokensAfter,
+    contextWindow,
+    compactedMessageCount: cut.messagesToSummarize.length,
+    keptMessageCount: cut.keptMessages.length,
+    summary,
+    focusInstruction,
+    readFiles,
+    modifiedFiles,
+    compactionCount: nextCompactionCount,
+    compactedAt,
+  });
+
+  const markerMessage = new AIMessage({
+    content: "",
+    additional_kwargs: {
+      cloudforge_compaction: cardData,
+    },
+  });
+
+  config?.writer?.({
+    type: "context_compacted",
+    data: cardData,
+  } satisfies UnifiedAgentCustomEvent);
+
+  const afterStatus: ContextStatusData = {
+    contextTokens: tokensAfter,
+    contextWindow,
+    usageRatio:
+      contextWindow > 0
+        ? Math.round((tokensAfter / contextWindow) * 10_000) / 10_000
+        : 0,
+    compactionCount: nextCompactionCount,
+    lastCompactedAt: compactedAt,
+    source: "estimated",
+  };
+
+  config?.writer?.({
+    type: "context_status",
+    data: afterStatus,
+  } satisfies UnifiedAgentCustomEvent);
+
+  return {
+    compaction: nextCompaction,
+    // 重置路径注入记录：压缩后若重新读写子目录文件，自动重新注入匹配的子目录规范与 .claude/rules
+    injectedInstructionPaths: [],
+    pendingCompactTrigger: "none" as const,
+    messages: [markerMessage],
+  };
+}
+
+function routeAfterCompactContext(
+  state: typeof UnifiedAgentState.State
+): string {
+  if (state.slashCommand === "compact") {
+    return END;
+  }
+  return "agent";
 }
 
 // ============================================================
@@ -1553,7 +1882,11 @@ async function agentNode(
   const baseSystemPrompt =
     configurable.systemPrompt?.trim() || UNIFIED_SYSTEM_PROMPT;
 
-  const cleanHistory = sanitizeAgentMessages(state.messages);
+  const projectedHistory = projectMessagesForLlm({
+    messages: state.messages,
+    compaction: state.compaction,
+  });
+  const cleanHistory = sanitizeAgentMessages(projectedHistory);
   const effectiveHistory = tailReminder
     ? appendTailReminder(cleanHistory, tailReminder)
     : cleanHistory;
@@ -1563,15 +1896,57 @@ async function agentNode(
   });
 
   // 通过统一的 LlmProvider 抽象层调用底层 AI，agentNode 零感知具体厂商协议细节
-  const finalMessage = await provider.invoke({
-    model: modelId,
-    systemPrompt: baseSystemPrompt,
-    messages: multimodalHistory,
-    tools,
-    toolChoice: disableToolCalls ? "none" : "auto",
-    cacheKey: state.repoFullName || threadId,
-    config,
+  let finalMessage: AIMessage;
+  try {
+    finalMessage = await provider.invoke({
+      model: modelId,
+      systemPrompt: baseSystemPrompt,
+      messages: multimodalHistory,
+      tools,
+      toolChoice: disableToolCalls ? "none" : "auto",
+      cacheKey: state.repoFullName || threadId,
+      config,
+    });
+  } catch (err) {
+    // 溢出急救：若底层 Provider 返回上下文超限且本步尚未重试，自动路由至 compact_context 紧急压缩后重试
+    if (isContextOverflowError(err) && !state.overflowCompactionRetried) {
+      const thresholds = resolveCompactionThresholds(
+        resolveEffectiveContextWindow(modelId)
+      );
+      const emergencyCut = findCompactionCutPoint({
+        messages: state.messages,
+        compaction: state.compaction,
+        keepRecentTokens: Math.max(
+          1_024,
+          Math.floor(thresholds.manualKeepRecentTokens * 0.5)
+        ),
+        trigger: "overflow",
+      });
+      if (emergencyCut.canCompact) {
+        return {
+          pendingCompactTrigger: "overflow" as const,
+          overflowCompactionRetried: true,
+          ...(recoveredSandboxId
+            ? {
+                sandboxId: recoveredSandboxId,
+                workspaceNotedSandboxId: recoveredSandboxId,
+              }
+            : {}),
+        };
+      }
+    }
+    throw err;
+  }
+
+  const nextContextStatus = estimateEffectiveContextStatus({
+    messages: [...state.messages, finalMessage],
+    compaction: state.compaction,
+    modelId,
   });
+  config?.writer?.({
+    type: "context_status",
+    data: nextContextStatus,
+  } satisfies UnifiedAgentCustomEvent);
 
   const responseText = extractMessageText(finalMessage.content).trim();
   const hasToolCalls =
@@ -1580,6 +1955,8 @@ async function agentNode(
 
   return {
     messages: [finalMessage],
+    activeModel: modelId,
+    overflowCompactionRetried: false,
     ...(recoveredSandboxId
       ? {
           sandboxId: recoveredSandboxId,
@@ -1592,6 +1969,10 @@ async function agentNode(
 }
 
 function routeAfterAgent(state: typeof UnifiedAgentState.State): string {
+  if (state.pendingCompactTrigger === "overflow") {
+    return "compact_context";
+  }
+
   const lastMessage = state.messages[state.messages.length - 1];
   if (
     lastMessage &&
@@ -2192,9 +2573,19 @@ function routeAfterTools(state: typeof UnifiedAgentState.State): string {
   }
   if (state.stepCount >= state.maxSteps) {
     if (state.turnMode === "plan") return "finalize_plan";
-    return "agent";
+    const { shouldCompact } = shouldTriggerAutoCompaction({
+      messages: state.messages,
+      compaction: state.compaction,
+      modelId: state.activeModel || undefined,
+    });
+    return shouldCompact ? "compact_context" : "agent";
   }
-  return "agent";
+  const { shouldCompact } = shouldTriggerAutoCompaction({
+    messages: state.messages,
+    compaction: state.compaction,
+    modelId: state.activeModel || undefined,
+  });
+  return shouldCompact ? "compact_context" : "agent";
 }
 
 // ============================================================
@@ -2472,7 +2863,12 @@ function routeAfterSubagents(state: typeof UnifiedAgentState.State): string {
   if (state.stepCount >= state.maxSteps && state.turnMode === "plan") {
     return "finalize_plan";
   }
-  return "agent";
+  const { shouldCompact } = shouldTriggerAutoCompaction({
+    messages: state.messages,
+    compaction: state.compaction,
+    modelId: state.activeModel || undefined,
+  });
+  return shouldCompact ? "compact_context" : "agent";
 }
 
 // ============================================================
@@ -2775,7 +3171,11 @@ async function finalizePlanNode(
   const { provider, modelId } = resolveLlmTarget(configurable.model);
   const baseSystemPrompt =
     configurable.systemPrompt?.trim() || UNIFIED_SYSTEM_PROMPT;
-  const cleanHistory = sanitizeAgentMessages(state.messages);
+  const projectedHistory = projectMessagesForLlm({
+    messages: state.messages,
+    compaction: state.compaction,
+  });
+  const cleanHistory = sanitizeAgentMessages(projectedHistory);
   const synthesisMessages = await enrichMessagesWithAttachmentImages({
     threadId: getThreadId(config),
     messages: appendTailReminder(cleanHistory, PLAN_SYNTHESIS_TAIL_REMINDER),
@@ -3356,6 +3756,7 @@ async function publishPrNode(
 const unifiedWorkflow = new StateGraph(UnifiedAgentState)
   .addNode("prepare_turn", prepareTurnNode)
   .addNode("ensure_workspace", ensureWorkspaceNode)
+  .addNode("compact_context", compactContextNode)
   .addNode("agent", agentNode)
   .addNode("tools", toolsNode)
   .addNode("run_subagents", runSubagentsNode)
@@ -3366,9 +3767,20 @@ const unifiedWorkflow = new StateGraph(UnifiedAgentState)
   .addNode("publish_approval", publishApprovalNode)
   .addNode("publish_pr", publishPrNode)
   .addEdge(START, "prepare_turn")
-  .addEdge("prepare_turn", "ensure_workspace")
-  .addEdge("ensure_workspace", "agent")
+  .addConditionalEdges("prepare_turn", routeAfterPrepareTurn, {
+    compact_context: "compact_context",
+    ensure_workspace: "ensure_workspace",
+  })
+  .addConditionalEdges("ensure_workspace", routeAfterEnsureWorkspace, {
+    compact_context: "compact_context",
+    agent: "agent",
+  })
+  .addConditionalEdges("compact_context", routeAfterCompactContext, {
+    agent: "agent",
+    [END]: END,
+  })
   .addConditionalEdges("agent", routeAfterAgent, {
+    compact_context: "compact_context",
     tools: "tools",
     finalize_plan: "finalize_plan",
     plan_review: "plan_review",
@@ -3380,12 +3792,14 @@ const unifiedWorkflow = new StateGraph(UnifiedAgentState)
     ask_user: "ask_user",
     finalize_plan: "finalize_plan",
     plan_review: "plan_review",
+    compact_context: "compact_context",
     agent: "agent",
   })
   .addConditionalEdges("run_subagents", routeAfterSubagents, {
     ask_user: "ask_user",
     finalize_plan: "finalize_plan",
     plan_review: "plan_review",
+    compact_context: "compact_context",
     agent: "agent",
   })
   .addEdge("ask_user", "ensure_workspace")

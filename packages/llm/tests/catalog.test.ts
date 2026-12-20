@@ -78,6 +78,7 @@ describe("catalog", () => {
       label: "deepseek-experimental",
       providerId: "deepseek",
       description: "当前环境配置",
+      contextWindow: 128_000,
     });
 
     // Original catalog must remain untouched

@@ -1,5 +1,8 @@
 import type { RepoContextSummary } from "@cloudforge/repo-context";
-import type { CloudForgeUIMessage } from "@/lib/chat/types";
+import type {
+  CloudForgeUIMessage,
+  ContextStatusData,
+} from "@/lib/chat/types";
 import type { GitHubPullRequestState } from "@/lib/code-agent/github";
 import type { ChangedFileEntry } from "@cloudforge/sandbox/types";
 import type { AgentInterruptPayload } from "@/lib/unified-agent/graph";
@@ -32,6 +35,7 @@ export interface SessionDetailSnapshot {
   activeRun: ServerActiveRunHandle | null;
   prState: GitHubPullRequestState | null;
   repoContext?: RepoContextSummary | null;
+  contextStatus?: ContextStatusData | null;
 }
 
 /**

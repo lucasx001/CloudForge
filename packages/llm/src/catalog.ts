@@ -5,6 +5,10 @@ export interface ModelOption {
   label: string;
   providerId: ModelProviderId;
   description?: string;
+  /** 模型最大上下文窗口（Token 数），客户端与服务端共享 */
+  contextWindow: number;
+  /** 单次输出最大 Token 数（可选） */
+  maxOutputTokens?: number;
 }
 
 export interface ModelProviderSpec {
@@ -16,6 +20,7 @@ export interface ModelProviderSpec {
 }
 
 export const DEFAULT_LLM_MODEL = "deepseek-flash";
+export const DEFAULT_CONTEXT_WINDOW_TOKENS = 128_000;
 
 export const MODEL_PROVIDERS: readonly ModelProviderSpec[] = [
   {
@@ -27,12 +32,16 @@ export const MODEL_PROVIDERS: readonly ModelProviderSpec[] = [
         label: DEFAULT_LLM_MODEL,
         providerId: "deepseek",
         description: "默认 · 快速响应与编码",
+        contextWindow: 128_000,
+        maxOutputTokens: 8_192,
       },
       {
         id: "deepseek-v4-pro",
         label: "deepseek-v4-pro",
         providerId: "deepseek",
         description: "深度推理 · 复杂任务",
+        contextWindow: 128_000,
+        maxOutputTokens: 16_384,
       },
     ],
   },
@@ -60,10 +69,52 @@ export const MODEL_PROVIDERS: readonly ModelProviderSpec[] = [
 ] as const;
 
 const MODEL_TO_PROVIDER_MAP = new Map<string, ModelProviderId>();
+const MODEL_CONTEXT_WINDOW_MAP = new Map<string, number>();
 for (const provider of MODEL_PROVIDERS) {
   for (const model of provider.models) {
-    MODEL_TO_PROVIDER_MAP.set(model.id.toLowerCase(), provider.id);
+    const key = model.id.toLowerCase();
+    MODEL_TO_PROVIDER_MAP.set(key, provider.id);
+    MODEL_CONTEXT_WINDOW_MAP.set(key, model.contextWindow);
   }
+}
+
+/**
+ * 解析模型的上下文窗口大小（客户端安全，无环境变量依赖）：
+ * 1. 优先匹配内置目录 `MODEL_PROVIDERS`（兼容 `provider/model` 写法）；
+ * 2. 按常见模型族前缀推断常见窗口大小；
+ * 3. 回退到 `DEFAULT_CONTEXT_WINDOW_TOKENS` (128,000)。
+ */
+export function getModelContextWindow(rawModelId?: string): number {
+  const trimmed = rawModelId?.trim().toLowerCase() ?? "";
+  if (!trimmed) return DEFAULT_CONTEXT_WINDOW_TOKENS;
+
+  const exact = MODEL_CONTEXT_WINDOW_MAP.get(trimmed);
+  if (exact) return exact;
+
+  const slashIdx = trimmed.indexOf("/");
+  if (slashIdx > 0) {
+    const withoutPrefix = trimmed.slice(slashIdx + 1);
+    const byBare = MODEL_CONTEXT_WINDOW_MAP.get(withoutPrefix);
+    if (byBare) return byBare;
+  }
+
+  if (trimmed.includes("gemini-2.5") || trimmed.includes("gemini-1.5")) {
+    return 1_000_000;
+  }
+  if (trimmed.includes("claude-")) {
+    return 200_000;
+  }
+  if (trimmed.includes("gpt-5") || trimmed.includes("gpt-4.1")) {
+    return 400_000;
+  }
+  if (trimmed.includes("gpt-4o") || /^o[134](?:-|$)/.test(trimmed)) {
+    return 128_000;
+  }
+  if (trimmed.includes("deepseek")) {
+    return 128_000;
+  }
+
+  return DEFAULT_CONTEXT_WINDOW_TOKENS;
 }
 
 /**
@@ -128,6 +179,7 @@ export function getEnabledProviders(activeModel?: string): ModelProviderSpec[] {
         label: trimmed,
         providerId: targetProvider.id,
         description: "当前环境配置",
+        contextWindow: getModelContextWindow(trimmed),
       });
     }
   }

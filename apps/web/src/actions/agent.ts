@@ -37,7 +37,7 @@ import type {
 const dispatchTurnInputSchema = z
   .object({
     message: z.string().optional().default(""),
-    slashCommand: z.enum(["plan", "subagent"]).nullable().optional(),
+    slashCommand: z.enum(["plan", "subagent", "compact"]).nullable().optional(),
     repoUrl: z.string().optional(),
     baseBranch: z.string().optional(),
     model: z.string().optional(),
@@ -49,7 +49,9 @@ const dispatchTurnInputSchema = z
   })
   .refine(
     (val) =>
-      val.message.trim().length > 0 || (val.attachmentIds?.length ?? 0) > 0,
+      val.slashCommand === "compact" ||
+      val.message.trim().length > 0 ||
+      (val.attachmentIds?.length ?? 0) > 0,
     {
       message: "请输入消息或至少上传一个附件",
     }
@@ -168,19 +170,23 @@ export async function dispatchAgentTurnAction(
   const requestedAttachmentIds = Array.from(
     new Set((body.attachmentIds ?? []).map((id) => id.trim()).filter(Boolean))
   );
-  const slashCommand: "none" | "plan" | "subagent" =
+  const slashCommand: "none" | "plan" | "subagent" | "compact" =
     body.slashCommand === "plan"
       ? "plan"
       : body.slashCommand === "subagent"
         ? "subagent"
-        : "none";
+        : body.slashCommand === "compact"
+          ? "compact"
+          : "none";
   const turnInput =
-    rawMessage ||
-    (slashCommand === "plan"
-      ? "请结合我上传的附件内容，分析当前仓库现状并输出详细的 implement.md 实施方案。"
-      : slashCommand === "subagent"
-        ? "请结合我上传的附件内容，拆解并委派子代理完成调研与处理。"
-        : "请解析并分析我上传的附件内容。");
+    slashCommand === "compact"
+      ? rawMessage
+      : rawMessage ||
+        (slashCommand === "plan"
+          ? "请结合我上传的附件内容，分析当前仓库现状并输出详细的 implement.md 实施方案。"
+          : slashCommand === "subagent"
+            ? "请结合我上传的附件内容，拆解并委派子代理完成调研与处理。"
+            : "请解析并分析我上传的附件内容。");
 
   let resolvedModel: string;
   try {
@@ -317,7 +323,11 @@ export async function dispatchAgentTurnAction(
       ? `/plan ${turnInput}`
       : slashCommand === "subagent"
         ? `/subagent ${turnInput}`
-        : turnInput;
+        : slashCommand === "compact"
+          ? turnInput
+            ? `/compact ${turnInput}`
+            : "/compact"
+          : turnInput;
 
   const baseMsgCount = await countHydratedMessagesForThread(threadId);
   updateTag(conversationCacheTag(threadId));

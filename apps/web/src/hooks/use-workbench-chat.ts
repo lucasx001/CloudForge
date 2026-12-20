@@ -9,7 +9,11 @@ import { cancelAgentRunAction } from "@/actions/agent";
 import { deleteSessionAction, reopenClosedPrAction } from "@/actions/sessions";
 import { preloadTimelineRow } from "@/components/workbench/conversation-timeline";
 import type { SerializedMessageAttachment } from "@/lib/attachments/types";
-import type { CloudForgeUIMessage, SubagentCardData } from "@/lib/chat/types";
+import type {
+  CloudForgeUIMessage,
+  ContextStatusData,
+  SubagentCardData,
+} from "@/lib/chat/types";
 import type { AuthorizedRepository } from "@/lib/github-app/client";
 import type { SessionDetailSnapshot } from "@/lib/server/session-cache";
 import type {
@@ -173,6 +177,13 @@ function isSameMessagePart(
   if (a.type === "data-status" && b.type === "data-status") {
     return a.data.phase === b.data.phase && a.data.message === b.data.message;
   }
+  if (a.type === "data-compaction" && b.type === "data-compaction") {
+    return (
+      a.id === b.id &&
+      a.data.compactedAt === b.data.compactedAt &&
+      a.data.tokensAfter === b.data.tokensAfter
+    );
+  }
   return true;
 }
 
@@ -298,6 +309,7 @@ export function useWorkbenchChat() {
         sandboxMeta?: SandboxMeta | null;
         prState?: SessionDetailSnapshot["prState"];
         repoContext?: RepoContextSummary | null;
+        contextStatus?: ContextStatusData | null;
       }
     ) => {
       const state = storeApi.getState();
@@ -389,6 +401,12 @@ export function useWorkbenchChat() {
           patch?.repoContext !== undefined
             ? patch.repoContext
             : (state.repoContextByThread[threadId] ?? existing?.repoContext ?? null),
+        contextStatus:
+          patch?.contextStatus !== undefined
+            ? patch.contextStatus
+            : (state.contextStatusByThread[threadId] ??
+              existing?.contextStatus ??
+              null),
       };
 
       lastWrittenSnapshotsRef.current.set(threadId, snapshot);
@@ -561,6 +579,14 @@ export function useWorkbenchChat() {
             store.setRepoContext(threadId, part.data);
             updateQueryCacheSnapshot(threadId, {
               repoContext: part.data,
+            });
+            return;
+          }
+
+          if (part.type === "data-context-status") {
+            store.setContextStatus(threadId, part.data);
+            updateQueryCacheSnapshot(threadId, {
+              contextStatus: part.data,
             });
             return;
           }
@@ -1032,6 +1058,7 @@ export function useWorkbenchChat() {
           suggestedCommitMessage: cached.suggestedCommitMessage ?? "",
           pendingInterrupt: cached.pendingInterrupt ?? null,
           repoContext: cached.repoContext ?? null,
+          contextStatus: cached.contextStatus ?? null,
         });
         if (cached.messages.length > 0) {
           store.syncSubagentCardsFromCards(
@@ -1116,6 +1143,7 @@ export function useWorkbenchChat() {
             suggestedCommitMessage: data.suggestedCommitMessage ?? "",
             pendingInterrupt: data.pendingInterrupt ?? null,
             repoContext: data.repoContext ?? null,
+            contextStatus: data.contextStatus ?? null,
           });
         }
         return;
@@ -1155,6 +1183,7 @@ export function useWorkbenchChat() {
         suggestedCommitMessage: data.suggestedCommitMessage ?? "",
         pendingInterrupt: data.pendingInterrupt ?? null,
         repoContext: data.repoContext ?? null,
+        contextStatus: data.contextStatus ?? null,
       });
 
       const resolvedPrState = data.prState ?? data.session.prState ?? null;
@@ -1586,6 +1615,7 @@ export function useWorkbenchChat() {
           suggestedCommitMessage: cached?.suggestedCommitMessage ?? "",
           pendingInterrupt: cached?.pendingInterrupt ?? null,
           repoContext: cached?.repoContext ?? null,
+          contextStatus: cached?.contextStatus ?? null,
         });
       }
     }
@@ -1675,6 +1705,7 @@ export function useWorkbenchChat() {
       const parsed = parseSlashCommand(raw);
       if (
         parsed.slashCommand &&
+        parsed.slashCommand !== "compact" &&
         !parsed.content &&
         validAttachments.length === 0
       ) {
@@ -1684,15 +1715,20 @@ export function useWorkbenchChat() {
         return false;
       }
 
-      const attachmentIds = validAttachments.map((a) => a.id);
+      const attachmentIds =
+        parsed.slashCommand === "compact"
+          ? []
+          : validAttachments.map((a) => a.id);
       const fallbackText =
-        validAttachments.length > 0
-          ? parsed.slashCommand === "plan"
-            ? "请结合我上传的附件内容，分析当前仓库现状并输出详细的 implement.md 实施方案。"
-            : parsed.slashCommand === "subagent"
-              ? "请结合我上传的附件内容，拆解并委派子代理完成调研与处理。"
-              : "请解析并分析我上传的附件内容。"
-          : "";
+        parsed.slashCommand === "compact"
+          ? ""
+          : validAttachments.length > 0
+            ? parsed.slashCommand === "plan"
+              ? "请结合我上传的附件内容，分析当前仓库现状并输出详细的 implement.md 实施方案。"
+              : parsed.slashCommand === "subagent"
+                ? "请结合我上传的附件内容，拆解并委派子代理完成调研与处理。"
+                : "请解析并分析我上传的附件内容。"
+            : "";
       const effectiveText = parsed.content || fallbackText;
 
       clearError();
@@ -1709,7 +1745,7 @@ export function useWorkbenchChat() {
             ...(parsed.slashCommand
               ? { slashCommand: parsed.slashCommand }
               : {}),
-            ...(validAttachments.length > 0
+            ...(attachmentIds.length > 0
               ? { attachments: validAttachments }
               : {}),
             model: store.activeModel,

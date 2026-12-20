@@ -54,6 +54,7 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
+import { CompactionCard } from "@/components/workbench/compaction-card";
 import { PlanDocCard } from "@/components/workbench/plan-doc-card";
 import {
   SubagentCard,
@@ -228,7 +229,9 @@ export const TimelineRow = React.memo(function TimelineRow({
               "rounded-md px-2 py-0.5 font-mono text-xs font-medium",
               slashCommand === "subagent"
                 ? "border-cyan-500/40 bg-cyan-500/12 text-cyan-700 dark:text-cyan-300"
-                : "border-border bg-secondary/60 text-foreground"
+                : slashCommand === "compact"
+                  ? "border-violet-500/40 bg-violet-500/12 text-violet-700 dark:text-violet-300"
+                  : "border-border bg-secondary/60 text-foreground"
             )}
           >
             /{slashCommand}
@@ -261,6 +264,7 @@ export const TimelineRow = React.memo(function TimelineRow({
       p.type === "reasoning" ||
       p.type === "dynamic-tool" ||
       p.type === "data-status" ||
+      p.type === "data-compaction" ||
       p.type === "data-plan" ||
       p.type === "data-plan-doc" ||
       p.type === "data-clarification" ||
@@ -487,6 +491,15 @@ export const TimelineRow = React.memo(function TimelineRow({
                 <Info className="size-4 shrink-0 text-foreground" />
                 <span>{part.data.message}</span>
               </div>
+            );
+          }
+
+          if (part.type === "data-compaction") {
+            return (
+              <CompactionCard
+                key={`compaction-${part.id ?? partIndex}`}
+                data={part.data}
+              />
             );
           }
 

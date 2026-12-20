@@ -50,6 +50,32 @@ export interface UsageInfo {
   subagentOutputTokens?: number;
 }
 
+export interface ContextStatusData {
+  contextTokens: number;
+  contextWindow: number;
+  usageRatio: number;
+  compactionCount: number;
+  lastCompactedAt?: number;
+  source: "usage_anchored" | "estimated";
+}
+
+export interface CompactionCardData {
+  trigger: "manual" | "auto" | "overflow";
+  skipped?: boolean;
+  skipReason?: string;
+  tokensBefore: number;
+  tokensAfter: number;
+  contextWindow: number;
+  compactedMessageCount: number;
+  keptMessageCount: number;
+  summary: string;
+  focusInstruction?: string;
+  readFiles: string[];
+  modifiedFiles: string[];
+  compactionCount: number;
+  compactedAt: number;
+}
+
 export interface PlanCardData {
   title: string;
   steps: AgentPlanStep[];
@@ -131,6 +157,7 @@ export type CloudForgeDataParts = {
     workBranch: string;
   };
   "repo-context": RepoContextSummary;
+  "context-status": ContextStatusData;
   diff: {
     changedFiles: ChangedFileEntry[];
     diff: string;
@@ -150,6 +177,7 @@ export type CloudForgeDataParts = {
 
   // Persistent message parts (with optional id for in-place reconciliation)
   status: { phase: string; message: string };
+  compaction: CompactionCardData;
   plan: PlanCardData;
   "plan-doc": PlanDocCardData;
   clarification: ClarificationCardData;

@@ -18,7 +18,7 @@ export interface QuickExample {
 }
 
 /**
- * 内置斜杠命令注册表（支持 `/plan` 与 `/subagent`，后续可按需扩展更多内置命令）
+ * 内置斜杠命令注册表（支持 `/plan`、`/subagent` 与 `/compact`）
  */
 const SLASH_COMMANDS: readonly SlashCommandOption[] = [
   {
@@ -38,6 +38,15 @@ const SLASH_COMMANDS: readonly SlashCommandOption[] = [
     badge: "Subagent",
     description:
       "由主 Agent 将任务拆解并委派给一个或多个隔离上下文的子代理并行调研、审查、编码或验证",
+  },
+  {
+    name: "compact",
+    command: "/compact",
+    aliases: ["compact", "压缩", "整理上下文"],
+    label: "/compact",
+    badge: "Compact",
+    description:
+      "非破坏性压缩当前会话的历史上下文以释放 Token 窗口（可直接发送，或附带需重点保留的内容）",
   },
 ] as const;
 
@@ -73,6 +82,10 @@ const SLASH_COMMAND_MATCHERS: ReadonlyArray<{
   {
     name: "subagent",
     pattern: /^\/(?:subagent|sub|子代理)(?:\s+([\s\S]*))?$/i,
+  },
+  {
+    name: "compact",
+    pattern: /^\/(?:compact|压缩)(?:\s+([\s\S]*))?$/i,
   },
 ];
 
@@ -153,5 +166,5 @@ export function getComposerPlaceholder(
   if (opts?.prState === "open" && opts.prNumber) {
     return `PR #${opts.prNumber} 开启中，可直接继续提出修改意见以更新该 PR...`;
   }
-  return "直接提问、排查问题或下达改代码指令（支持 /plan 规划、/subagent 子代理协作）...";
+  return "直接提问、排查问题或下达改代码指令（支持 /plan 规划、/subagent 子代理、/compact 压缩上下文）...";
 }
