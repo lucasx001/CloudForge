@@ -11,6 +11,7 @@ import {
   formatByteSize,
 } from "@/lib/attachments/types";
 import { getAuthenticatedUser } from "@/lib/auth/session";
+import { checkAgentTaskOwnership } from "@/lib/server/task-ownership";
 import { getAgentTaskById } from "@cloudforge/db";
 import { redactSecrets } from "@cloudforge/sandbox/types";
 
@@ -79,10 +80,15 @@ export async function POST(req: Request) {
     );
   }
 
-  if (task.user_id && task.user_id !== auth.user.id) {
+  // fail-closed：`agent_tasks.user_id` 可空，NULL 时绝不放行
+  const access = checkAgentTaskOwnership(task, auth.user.id, {
+    notFound: "当前会话不存在或尚未初始化完成",
+    forbidden: "无权向该会话上传附件",
+  });
+  if (!access.ok) {
     return NextResponse.json(
-      { ok: false, error: "无权向该会话上传附件" },
-      { status: 403 }
+      { ok: false, error: access.error },
+      { status: access.status }
     );
   }
 

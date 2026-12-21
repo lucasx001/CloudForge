@@ -20,6 +20,8 @@ import { mintRepoScopedTokenForUser } from "@/lib/github-app/client";
 import { resolveLlmModel, resolveLlmTarget } from "@cloudforge/llm/registry";
 import { getE2BApiKey } from "@cloudforge/sandbox/e2b-provider";
 import { getSandboxProvider } from "@cloudforge/sandbox/registry";
+import { toSafeErrorMessage } from "@/lib/server/error-response";
+import { checkAgentTaskOwnership } from "@/lib/server/task-ownership";
 import { conversationCacheTag } from "@/lib/server/session-cache";
 import {
   assertTriggerConfigured,
@@ -140,6 +142,19 @@ const LLM_RESUMING_ACTIONS = new Set<AgentResumePayload["action"]>([
 ]);
 
 /**
+ * 各「等待人工介入」状态下允许的 resume action 白名单。
+ * `graph.ts` 的 `planReviewNode` / `publishApprovalNode` 对未知 action 有兜底分支
+ * （分别落到 `cancel_plan` / `finish`），若在等待态误发其它 action，
+ * 会静默取消规划或静默丢弃待推送的 diff，因此必须在派发前拦截。
+ * 未列出的状态（状态不同步等）保守放行，避免把用户卡死。
+ */
+const ALLOWED_RESUME_ACTIONS: Record<string, readonly string[]> = {
+  awaiting_clarification: ["answer_clarification"],
+  awaiting_plan_review: ["approve_plan", "revise_plan", "cancel_plan"],
+  awaiting_approval: ["approve_pr", "revise", "finish"],
+};
+
+/**
  * 派发新一轮 CloudForge Agent 执行任务到 Trigger.dev，返回端到端强类型凭证。
  */
 export async function dispatchAgentTurnAction(
@@ -201,12 +216,15 @@ export async function dispatchAgentTurnAction(
 
   const threadId = body.threadId?.trim() || crypto.randomUUID();
   const existingTask = await getAgentTaskById(threadId);
-  if (
-    existingTask &&
-    existingTask.user_id &&
-    existingTask.user_id !== auth.user.id
-  ) {
-    return { ok: false, code: "ERROR", error: "无权访问该会话" };
+  if (existingTask) {
+    // fail-closed 归属校验：`agent_tasks.user_id` 可空（用户被删除后外键 set null），
+    // 因此 NULL 绝不能被当作「放行」。
+    const access = checkAgentTaskOwnership(existingTask, auth.user.id, {
+      forbidden: "无权访问该会话",
+    });
+    if (!access.ok) {
+      return { ok: false, code: "ERROR", error: access.error };
+    }
   }
 
   if (requestedAttachmentIds.length > 0) {
@@ -225,13 +243,20 @@ export async function dispatchAgentTurnAction(
   }
 
   if (existingTask?.active_run_id) {
+    // 只有确认 Run 已终结（terminal）才允许清账并派发新 Run：
+    // `lifecycle === "unknown"`（Trigger.dev 未配置 / 429 / 5xx）说明无法判定，
+    // 必须按「仍可能运行」保守处理，否则会清账并重复派发同一 turn
+    // （第二个 Run 被 concurrencyKey 排队后串行再跑一遍 → 重复改文件、重复开 PR）。
     const inspected = await inspectTriggerRun(existingTask.active_run_id);
-    if (inspected?.isActive) {
+    if (inspected.lifecycle !== "terminal") {
       return {
         ok: false,
         code: "CONFLICT",
         activeRunId: existingTask.active_run_id,
-        error: "当前会话已有后台任务正在运行，请等待完成或先点击「停止生成」",
+        error:
+          inspected.lifecycle === "active"
+            ? "当前会话已有后台任务正在运行，请等待完成或先点击「停止生成」"
+            : "当前会话的前一个后台任务状态未知（Trigger.dev 暂时不可用），请稍后重试或先点击「停止生成」",
       };
     }
     await clearAgentTaskActiveRun({
@@ -339,6 +364,7 @@ export async function dispatchAgentTurnAction(
     });
   }
 
+  let dispatchedRunId: string | null = null;
   try {
     const dispatched = await triggerAgentTurnRun({
       kind: "stream",
@@ -353,14 +379,26 @@ export async function dispatchAgentTurnAction(
         ? { attachmentIds: requestedAttachmentIds }
         : {}),
     });
+    dispatchedRunId = dispatched.runId;
 
-    await setAgentTaskActiveRun({
+    // CAS 抢占：仅当会话当前无活跃 Run 时写入成功，
+    // 失败说明另一个标签页 / 并发请求已经占用了该会话，需撤销本次派发。
+    const { acquired } = await setAgentTaskActiveRun({
       id: threadId,
       runId: dispatched.runId,
       baseMsgCount,
       userPrompt: displayPrompt,
       status: "running",
     });
+    if (!acquired) {
+      await cancelTriggerRunSafe(dispatched.runId).catch(() => {});
+      return {
+        ok: false,
+        code: "CONFLICT",
+        activeRunId: dispatched.runId,
+        error: "该会话已被另一个并发任务占用，本次派发已取消，请刷新后重试",
+      };
+    }
 
     return {
       ok: true,
@@ -370,18 +408,29 @@ export async function dispatchAgentTurnAction(
       apiUrl: dispatched.apiUrl,
     };
   } catch (err) {
-    await clearAgentTaskActiveRun({
-      id: threadId,
-      status: "failed",
-    }).catch(() => {});
+    // 失败兜底清账必须带 expectedRunId（CAS），
+    // 否则会无条件抹掉另一个标签页刚写入的 active_run_id。
+    if (dispatchedRunId) {
+      await clearAgentTaskActiveRun({
+        id: threadId,
+        expectedRunId: dispatchedRunId,
+        status: "failed",
+      }).catch(() => {});
+    } else {
+      await updateAgentTaskStatus({
+        id: threadId,
+        status: "failed",
+      }).catch(() => {});
+    }
 
     return {
       ok: false,
       code: "ERROR",
-      error:
-        err instanceof Error
-          ? `派发 Trigger.dev 任务失败：${err.message}`
-          : "派发 Trigger.dev 任务失败",
+      error: `派发 Trigger.dev 任务失败：${toSafeErrorMessage(
+        err,
+        "未知错误",
+        [minted.token]
+      )}`,
     };
   }
 }
@@ -410,8 +459,14 @@ export async function dispatchAgentResumeAction(
   const { threadId, action } = body;
 
   const task = await getAgentTaskById(threadId);
-  if (task && task.user_id && task.user_id !== auth.user.id) {
-    return { ok: false, code: "ERROR", error: "无权操作该会话" };
+  if (task) {
+    // fail-closed 归属校验（同 dispatchAgentTurnAction）：`user_id` 为 NULL 视为无权。
+    const access = checkAgentTaskOwnership(task, auth.user.id, {
+      forbidden: "无权操作该会话",
+    });
+    if (!access.ok) {
+      return { ok: false, code: "ERROR", error: access.error };
+    }
   }
 
   if (task?.pr_number) {
@@ -463,13 +518,17 @@ export async function dispatchAgentResumeAction(
   }
 
   if (task?.active_run_id) {
+    // 同 stream 派发：只有确认 Run 已终结才清账，`unknown` 一律按「仍可能运行」保守处理。
     const inspected = await inspectTriggerRun(task.active_run_id);
-    if (inspected?.isActive) {
+    if (inspected.lifecycle !== "terminal") {
       return {
         ok: false,
         code: "CONFLICT",
         activeRunId: task.active_run_id,
-        error: "当前会话已有后台任务正在运行，请等待完成或先点击「停止生成」",
+        error:
+          inspected.lifecycle === "active"
+            ? "当前会话已有后台任务正在运行，请等待完成或先点击「停止生成」"
+            : "当前会话的前一个后台任务状态未知（Trigger.dev 暂时不可用），请稍后重试或先点击「停止生成」",
       };
     }
     await clearAgentTaskActiveRun({
@@ -513,9 +572,22 @@ export async function dispatchAgentResumeAction(
     };
   }
 
-  const baseMsgCount = await countHydratedMessagesForThread(threadId);
   const model = resolvedModel;
   const previousStatus = task?.status;
+
+  // 白名单校验：阻止在等待态误发其它 action 导致 graph 兜底分支静默取消规划 / 丢弃 diff。
+  const allowedActions = previousStatus
+    ? ALLOWED_RESUME_ACTIONS[previousStatus]
+    : undefined;
+  if (allowedActions && !allowedActions.includes(action)) {
+    return {
+      ok: false,
+      code: "ERROR",
+      error: `当前会话处于「${previousStatus}」状态，不支持该操作；可选操作：${allowedActions.join("、")}`,
+    };
+  }
+
+  const baseMsgCount = await countHydratedMessagesForThread(threadId);
 
   updateTag(conversationCacheTag(threadId));
   await updateAgentTaskStatus({
@@ -523,6 +595,7 @@ export async function dispatchAgentResumeAction(
     status: "running",
   }).catch(() => {});
 
+  let dispatchedRunId: string | null = null;
   try {
     const dispatched = await triggerAgentTurnRun({
       kind: "resume",
@@ -531,14 +604,25 @@ export async function dispatchAgentResumeAction(
       model,
       resumePayload,
     });
+    dispatchedRunId = dispatched.runId;
 
-    await setAgentTaskActiveRun({
+    // CAS 抢占：并发恢复请求互相覆盖 active_run_id 会导致同一 turn 被重复执行。
+    const { acquired } = await setAgentTaskActiveRun({
       id: threadId,
       runId: dispatched.runId,
       baseMsgCount,
       userPrompt: body.displayText?.trim() || null,
       status: "running",
     });
+    if (!acquired) {
+      await cancelTriggerRunSafe(dispatched.runId).catch(() => {});
+      return {
+        ok: false,
+        code: "CONFLICT",
+        activeRunId: dispatched.runId,
+        error: "该会话已被另一个并发任务占用，本次派发已取消，请刷新后重试",
+      };
+    }
 
     return {
       ok: true,
@@ -555,18 +639,26 @@ export async function dispatchAgentResumeAction(
         previousStatus === "awaiting_approval")
         ? previousStatus
         : "failed";
-    await clearAgentTaskActiveRun({
-      id: threadId,
-      status: fallbackStatus,
-    }).catch(() => {});
+    if (dispatchedRunId) {
+      await clearAgentTaskActiveRun({
+        id: threadId,
+        expectedRunId: dispatchedRunId,
+        status: fallbackStatus,
+      }).catch(() => {});
+    } else {
+      await updateAgentTaskStatus({
+        id: threadId,
+        status: fallbackStatus,
+      }).catch(() => {});
+    }
 
     return {
       ok: false,
       code: "ERROR",
-      error:
-        err instanceof Error
-          ? `派发 Trigger.dev 恢复任务失败：${err.message}`
-          : "派发 Trigger.dev 恢复任务失败",
+      error: `派发 Trigger.dev 恢复任务失败：${toSafeErrorMessage(
+        err,
+        "未知错误"
+      )}`,
     };
   }
 }
@@ -603,21 +695,30 @@ export async function cancelAgentRunAction(input: {
   }
 
   const { runId, threadId: bodyThreadId } = parsed.data;
-  let task = await getAgentTaskByActiveRunId(runId);
-  if (!task && bodyThreadId) {
-    task = await getAgentTaskById(bodyThreadId);
-  }
+
+  // 取消必须按会话作用域处理：前端 `store.activeRunId` 是全局单值，
+  // 切换会话瞬间点击「停止生成」可能携带上一个会话的 runId，
+  // 若按 runId 反查会话就可能取消掉别人的 Run。
+  const task = bodyThreadId
+    ? await getAgentTaskById(bodyThreadId)
+    : await getAgentTaskByActiveRunId(runId);
 
   if (!task) {
     return { ok: false, error: "未找到关联的会话任务" };
   }
 
-  if (task.user_id && task.user_id !== auth.user.id) {
-    return { ok: false, error: "无权取消该任务" };
+  // fail-closed 归属校验：`user_id` 为 NULL 视为无权（禁止 `task.user_id && ...` 的松散判断）。
+  const access = checkAgentTaskOwnership(task, auth.user.id, {
+    forbidden: "无权取消该任务",
+  });
+  if (!access.ok) {
+    return { ok: false, error: access.error };
   }
 
-  if (task.active_run_id && task.active_run_id !== runId) {
-    return { ok: true, runId, alreadyFinished: true };
+  if (task.active_run_id !== runId) {
+    // 本次取消请求的 runId 与该会话当前 Run 不一致（含会话已无活跃 Run）：
+    // 视为「已结束」，绝不能去取消其它 Run。
+    return { ok: true, runId, threadId: task.id, alreadyFinished: true };
   }
 
   await cancelTriggerRunSafe(runId);

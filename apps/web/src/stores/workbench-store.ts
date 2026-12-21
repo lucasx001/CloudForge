@@ -49,6 +49,34 @@ function nextMonotonicTimestamp(list: SessionItem[], minTimestamp = 0): number {
   return Math.max(Date.now(), minTimestamp, maxExisting + 1);
 }
 
+// 尚未落库到服务端的本地乐观会话状态白名单（服务端列表里没有该 id 时仍需保留展示）
+const PENDING_LOCAL_SESSION_STATUSES = new Set<string>([
+  "initializing",
+  "cloning",
+  "running",
+]);
+
+/** 浅比较两个会话对象的内容是否完全一致（用于避免流式期间无意义的数组重排与新引用） */
+function isSameSessionShallow(a: SessionItem, b: SessionItem): boolean {
+  const keys = new Set<string>([...Object.keys(a), ...Object.keys(b)]);
+  for (const key of keys) {
+    const aValue = (a as unknown as Record<string, unknown>)[key];
+    const bValue = (b as unknown as Record<string, unknown>)[key];
+    if (!Object.is(aValue, bValue)) return false;
+  }
+  return true;
+}
+
+/** 清空指定会话分片上的活跃 Run ID；内容未变化时返回原对象，避免无意义的重渲染 */
+function clearActiveRunIdForThread(
+  map: Record<string, string | null>,
+  threadId: string | null
+): Record<string, string | null> {
+  if (!threadId) return map;
+  if (!map[threadId]) return map;
+  return { ...map, [threadId]: null };
+}
+
 function mergeServerSessions(
   localSessions: SessionItem[],
   serverSessions: SessionItem[]
@@ -58,12 +86,13 @@ function mergeServerSessions(
     (max, item) => (item.updatedAt > max ? item.updatedAt : max),
     0
   );
-  // 本地尚在创建中且未落库的会话始终置顶，避免客户端时钟落后于服务端时钟导致新建会话被挤下去
+  // 本地尚在创建中 / 首次发消息（running）且未落库的会话始终置顶：
+  // 既避免客户端时钟落后于服务端时钟导致新建会话被挤下去，
+  // 也避免新会话首发消息后 status 变为 running 时被服务端列表剔除（侧边栏闪现消失再出现）。
   const pendingLocal = localSessions
     .filter(
       (s) =>
-        !serverIds.has(s.id) &&
-        (s.status === "initializing" || s.status === "cloning")
+        !serverIds.has(s.id) && PENDING_LOCAL_SESSION_STATUSES.has(s.status)
     )
     .map((s) =>
       s.updatedAt <= maxServerUpdatedAt
@@ -107,7 +136,7 @@ const defaultWorkbenchState: WorkbenchState = {
 
   // 4. Active Session & Streaming Telemetry
   threadId: null,
-  activeRunId: null,
+  activeRunIdByThread: {},
   authMode: null,
   sandboxMeta: null,
   activePrUrl: null,
@@ -221,7 +250,7 @@ export function createWorkbenchStore(
         authorizedRepos: [],
         sessions: [],
         threadId: null,
-        activeRunId: null,
+        activeRunIdByThread: {},
         activeRepoFullName: null,
         activeBaseBranch: null,
         sandboxMeta: null,
@@ -540,6 +569,11 @@ export function createWorkbenchStore(
     // --- Session list & active session mutations ---
     upsertLocalSession: (session) =>
       set((state) => {
+        const existing = state.sessions.find((s) => s.id === session.id);
+        // 内容完全一致时返回原 state，避免流式/轮询期间不断换 sessions 引用触发整树重渲染
+        if (existing && isSameSessionShallow(existing, session)) {
+          return state;
+        }
         const filtered = state.sessions.filter((s) => s.id !== session.id);
         return {
           sessions: sortSessionsByUpdatedAt([session, ...filtered]),
@@ -547,11 +581,19 @@ export function createWorkbenchStore(
       }),
 
     patchLocalSession: (id, patch) =>
-      set((state) => ({
-        sessions: sortSessionsByUpdatedAt(
-          state.sessions.map((s) => (s.id === id ? { ...s, ...patch } : s))
-        ),
-      })),
+      set((state) => {
+        let changed = false;
+        const nextSessions = state.sessions.map((s) => {
+          if (s.id !== id) return s;
+          const merged = { ...s, ...patch };
+          if (isSameSessionShallow(s, merged)) return s;
+          changed = true;
+          return merged;
+        });
+        // patch 后会话内容全部一致时返回原 state，保持 sessions 引用稳定（侧边栏/整树不重渲染）
+        if (!changed) return state;
+        return { sessions: sortSessionsByUpdatedAt(nextSessions) };
+      }),
 
     removeLocalSession: (id) =>
       set((state) => {
@@ -590,7 +632,11 @@ export function createWorkbenchStore(
         return {
           sessions: sortSessionsByUpdatedAt([pinnedSession, ...filtered]),
           threadId: session.id,
-          activeRunId: null,
+          // 新会话从零开始，仅清空该会话自身的 Run 分片
+          activeRunIdByThread: {
+            ...state.activeRunIdByThread,
+            [session.id]: null,
+          },
           activeRepoFullName: session.repoFullName,
           activeBaseBranch: session.baseBranch,
           authMode: "github_app",
@@ -747,7 +793,11 @@ export function createWorkbenchStore(
 
         return {
           threadId: session.id,
-          activeRunId: session.activeRunId ?? null,
+          // 服务端 session.activeRunId（SessionItem 字段）写入该会话自己的 Run 分片
+          activeRunIdByThread: {
+            ...state.activeRunIdByThread,
+            [session.id]: session.activeRunId ?? null,
+          },
           activeRepoFullName: session.repoFullName,
           activeBaseBranch: session.baseBranch,
           authMode: "github_app",
@@ -794,9 +844,13 @@ export function createWorkbenchStore(
       }),
 
     clearActiveSession: () =>
-      set({
+      set((state) => ({
         threadId: null,
-        activeRunId: null,
+        // 仅清空刚离开的会话分片上的活跃 Run，后台其它会话不受影响
+        activeRunIdByThread: clearActiveRunIdForThread(
+          state.activeRunIdByThread,
+          state.threadId
+        ),
         activeRepoFullName: null,
         activeBaseBranch: null,
         authMode: null,
@@ -824,7 +878,7 @@ export function createWorkbenchStore(
         prTitle: "",
         prTitleDirty: false,
         reviseFeedback: "",
-      }),
+      })),
 
     // --- Composer actions ---
     setInputText: (inputText) => set({ inputText }),
@@ -934,7 +988,20 @@ export function createWorkbenchStore(
       }),
 
     setSandboxMeta: (sandboxMeta) => set({ sandboxMeta }),
-    setActiveRunId: (activeRunId) => set({ activeRunId }),
+    // 按 thread 分片写入活跃 Run：切换会话瞬间不会误取消其它会话的 Run
+    setActiveRunId: (threadId, runId) =>
+      set((state) => {
+        if (!threadId) return state;
+        if ((state.activeRunIdByThread[threadId] ?? null) === runId) {
+          return state;
+        }
+        return {
+          activeRunIdByThread: {
+            ...state.activeRunIdByThread,
+            [threadId]: runId,
+          },
+        };
+      }),
 
     applyDiff: ({
       changedFiles,
@@ -1058,7 +1125,10 @@ export function createWorkbenchStore(
       if (payload.kind === "clarification" || payload.kind === "plan_review") {
         set((state) => ({
           sessions: patchActiveSessionStatus(state),
-          activeRunId: null,
+          activeRunIdByThread: clearActiveRunIdForThread(
+            state.activeRunIdByThread,
+            state.threadId
+          ),
           hadInterruptInTurn: true,
           pendingInterrupt: payload,
         }));
@@ -1097,7 +1167,10 @@ export function createWorkbenchStore(
 
         return {
           sessions: patchActiveSessionStatus(state),
-          activeRunId: null,
+          activeRunIdByThread: clearActiveRunIdForThread(
+            state.activeRunIdByThread,
+            state.threadId
+          ),
           hadInterruptInTurn: true,
           pendingInterrupt: payload,
           changedFiles: nextChangedFiles,
@@ -1131,31 +1204,49 @@ export function createWorkbenchStore(
     finishTurn: ({ isAbort, isError }) => {
       const { hadInterruptInTurn, lastRequestType, lastResumeAction } = get();
 
+      // 只清空「当前会话」分片上的活跃 Run，避免影响其它仍在后台运行的会话
       if (isAbort || isError || hadInterruptInTurn) {
-        set({ activeRunId: null });
+        set((state) => ({
+          activeRunIdByThread: clearActiveRunIdForThread(
+            state.activeRunIdByThread,
+            state.threadId
+          ),
+        }));
         return;
       }
 
       if (lastRequestType === "resume" && lastResumeAction === "approve_pr") {
-        set({
-          activeRunId: null,
+        set((state) => ({
+          activeRunIdByThread: clearActiveRunIdForThread(
+            state.activeRunIdByThread,
+            state.threadId
+          ),
           pendingInterrupt: null,
           changedFiles: [],
           diffText: "",
           unpushedCommitCount: 0,
           prTitle: "",
           prTitleDirty: false,
-        });
+        }));
         return;
       }
 
-      set({
-        activeRunId: null,
+      set((state) => ({
+        activeRunIdByThread: clearActiveRunIdForThread(
+          state.activeRunIdByThread,
+          state.threadId
+        ),
         pendingInterrupt: null,
-      });
+      }));
     },
 
-    handleStopCleanup: () => set({ activeRunId: null }),
+    handleStopCleanup: () =>
+      set((state) => ({
+        activeRunIdByThread: clearActiveRunIdForThread(
+          state.activeRunIdByThread,
+          state.threadId
+        ),
+      })),
 
     // --- HITL form inputs ---
     setPrTitle: (prTitle) => set({ prTitle, prTitleDirty: true }),

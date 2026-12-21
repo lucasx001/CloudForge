@@ -365,6 +365,42 @@ function isAbortError(err: unknown): boolean {
   );
 }
 
+/**
+ * 用 `git status --porcelain` 交叉确认沙箱工作区是否真的存在文件变化。
+ * 用于 `run_command` 这类「可能写也可能只读」的工具（如 verifier 执行 npm install / 代码生成）：
+ * 仅凭工具名无法判断是否改动了工作区，非空即视为产生了改动，避免改动被漏出审阅流。
+ */
+async function hasWorkingTreeChanges(
+  session: SandboxSession | undefined
+): Promise<boolean> {
+  if (!session) return false;
+  try {
+    const res = await session.exec("git status --porcelain", {
+      cwd: session.repoDir,
+      timeoutMs: 15_000,
+    });
+    if (res.exitCode !== 0) return false;
+    return res.stdout.trim().length > 0;
+  } catch {
+    // 查询失败时保守返回 false，避免把错误当成本次工具调用产生的改动
+    return false;
+  }
+}
+
+/**
+ * 兜底脱敏模式：即使某个凭证未进入 secrets 列表（例如历史残留的 GIT_CONFIG_VALUE_0、
+ * 或子代理自己拼出的 basic auth 头 / GitHub token 字面量），也不允许原样进入 SSE trace。
+ */
+const BASIC_AUTH_HEADER_REGEX = /(AUTHORIZATION:\s*basic\s+)([A-Za-z0-9+/=]{16,})/gi;
+const GITHUB_TOKEN_LITERAL_REGEX =
+  /\b(gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})\b/g;
+
+function scrubSecretPatterns(text: string): string {
+  return text
+    .replace(BASIC_AUTH_HEADER_REGEX, "$1***REDACTED***")
+    .replace(GITHUB_TOKEN_LITERAL_REGEX, "***REDACTED***");
+}
+
 const SUBAGENT_PROMPTS: Record<SubagentRole, string> = {
   explore: [
     "你是 CloudForge 的只读代码探索子代理（role: explore），由主 Agent 派发，在隔离上下文中工作，不直接面向终端用户。",
@@ -825,16 +861,6 @@ async function subToolsNode(
       });
     }
 
-    if (
-      call.name === "edit_file" ||
-      call.name === "write_file" ||
-      call.name === "run_command"
-    ) {
-      if (state.role === "coder") {
-        mutated = true;
-      }
-    }
-
     config?.writer?.({
       type: "sub_tool_start",
       callId,
@@ -906,6 +932,25 @@ async function subToolsNode(
       durationMs,
       isError,
     } satisfies SubagentInternalEvent);
+
+    // 工具「成功返回」后才置位 mutated：工具失败或被守卫拒绝不应算作产生了改动。
+    // - 写工具（edit_file / write_file）仅 coder 角色可用；
+    // - run_command 可能是 verifier 执行的 npm install / 代码生成等真实写操作，
+    //   用 `git status --porcelain` 交叉确认工作区是否真的变化，避免改动漏出审阅流。
+    if (!isError) {
+      if (
+        (call.name === "edit_file" || call.name === "write_file") &&
+        state.role === "coder"
+      ) {
+        mutated = true;
+      } else if (
+        call.name === "run_command" &&
+        session &&
+        (await hasWorkingTreeChanges(session))
+      ) {
+        mutated = true;
+      }
+    }
 
     let toolMessageContent = safeOutput;
     if (
@@ -1119,7 +1164,34 @@ async function runSingleSubagent(params: {
   let recoveredSandboxId: string | undefined;
   let usage: SubagentUsageInfo | undefined;
 
-  const redact = (value: string) => redactSecrets(value, secrets);
+  const redact = (value: string) =>
+    scrubSecretPatterns(redactSecrets(value, secrets));
+
+  // 逐字段递归脱敏（不使用 JSON.stringify 往返：secret 里含引号时会被转义，导致字面量匹配失败）
+  const redactValue = (value: unknown): unknown => {
+    if (typeof value === "string") return redact(value);
+    if (Array.isArray(value)) return value.map(redactValue);
+    if (value && typeof value === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [key, nested] of Object.entries(
+        value as Record<string, unknown>
+      )) {
+        out[key] = redactValue(nested);
+      }
+      return out;
+    }
+    return value;
+  };
+
+  const redactArgs = (
+    args: Record<string, unknown>
+  ): Record<string, unknown> => {
+    const out: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(args ?? {})) {
+      out[key] = redactValue(value);
+    }
+    return out;
+  };
 
   const emitProgress = (currentAction: string) => {
     parentWriter?.({
@@ -1268,7 +1340,7 @@ async function runSingleSubagent(params: {
               kind: "tool_start",
               callId: ev.callId,
               name: ev.name,
-              args: ev.args,
+              args: redactArgs(ev.args),
               step: ev.step,
             },
           });

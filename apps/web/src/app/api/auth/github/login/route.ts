@@ -31,8 +31,19 @@ export async function GET(req: Request) {
     );
   }
 
-  const returnToRaw = url.searchParams.get("returnTo") ?? "/";
-  const returnTo = returnToRaw.startsWith("/") ? returnToRaw : "/";
+  const returnToRaw = url.searchParams.get("returnTo")?.trim() || "/";
+  let returnTo = "/";
+  if (returnToRaw.startsWith("/")) {
+    try {
+      const resolved = new URL(returnToRaw, config.appUrl);
+      // 必须与 APP_URL 同源，防止 "//evil.com" 这类协议相对 URL 跳出站点（开放重定向）
+      if (resolved.origin === new URL(config.appUrl).origin) {
+        returnTo = `${resolved.pathname}${resolved.search}`;
+      }
+    } catch {
+      returnTo = "/";
+    }
+  }
   const intent = url.searchParams.get("intent")?.trim();
 
   const state = randomTokenHex(24);

@@ -11,11 +11,38 @@ import {
 } from "@/lib/attachments/r2-client";
 import { MAX_SINGLE_ATTACHMENT_BYTES } from "@/lib/attachments/types";
 import { getAuthenticatedUser } from "@/lib/auth/session";
+import { toSafeErrorMessage } from "@/lib/server/error-response";
 import { getAgentAttachmentById } from "@cloudforge/db";
 import { redactSecrets } from "@cloudforge/sandbox/types";
 
 interface RouteContext {
   params: Promise<{ id: string }>;
+}
+
+/**
+ * quota.ts 抛出的业务错误目前是裸 Error，路由层按消息收敛状态码
+ * （不改 quota.ts 以免影响其它调用方）。
+ */
+function classifyAttachmentError(err: unknown): {
+  status: number;
+  error: string;
+} {
+  const msg = err instanceof Error ? err.message : "";
+  if (/无权|没有权限|不属于当前用户/.test(msg)) {
+    return { status: 403, error: msg || "无权操作该附件" };
+  }
+  if (/不存在|未找到/.test(msg)) {
+    return { status: 404, error: msg || "附件不存在" };
+  }
+  if (/超过|过大|不合法|无效|缺少|不能为空|尚未/.test(msg)) {
+    return { status: 400, error: msg || "附件请求不合法" };
+  }
+  return {
+    status: 500,
+    error: toSafeErrorMessage(err, "附件处理失败，请稍后重试", [
+      ...getR2SecretsForRedaction(),
+    ]),
+  };
 }
 
 export async function GET(req: Request, context: RouteContext) {
@@ -142,11 +169,11 @@ export async function PUT(req: Request, context: RouteContext) {
       );
     }
 
-    const safeMsg = redactSecrets(
-      err instanceof Error ? err.message : "上传并解析附件失败",
-      getR2SecretsForRedaction()
+    const classified = classifyAttachmentError(err);
+    return NextResponse.json(
+      { ok: false, error: classified.error },
+      { status: classified.status }
     );
-    return NextResponse.json({ ok: false, error: safeMsg }, { status: 400 });
   }
 }
 
@@ -175,10 +202,10 @@ export async function DELETE(_req: Request, context: RouteContext) {
     });
     return NextResponse.json({ ok: true, id: attachmentId });
   } catch (err) {
-    const safeMsg = redactSecrets(
-      err instanceof Error ? err.message : "删除附件失败",
-      getR2SecretsForRedaction()
+    const classified = classifyAttachmentError(err);
+    return NextResponse.json(
+      { ok: false, error: classified.error },
+      { status: classified.status }
     );
-    return NextResponse.json({ ok: false, error: safeMsg }, { status: 400 });
   }
 }

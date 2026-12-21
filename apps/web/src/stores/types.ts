@@ -109,7 +109,11 @@ export interface WorkbenchState {
 
   // 4. Active Session & Streaming Telemetry
   threadId: string | null;
-  activeRunId: string | null;
+  /**
+   * 按 thread 分片的活跃 Run ID 映射：
+   * 全局单值会在切换会话的瞬间仍指向上一个会话的 Run，导致「停止生成」误取消其它会话的 Run。
+   */
+  activeRunIdByThread: Record<string, string | null>;
   authMode: string | null;
   sandboxMeta: SandboxMeta | null;
   activePrUrl: string | null;
@@ -228,7 +232,7 @@ export interface WorkbenchActions {
     authMode: string;
   }) => void;
   setSandboxMeta: (meta: SandboxMeta | null) => void;
-  setActiveRunId: (runId: string | null) => void;
+  setActiveRunId: (threadId: string, runId: string | null) => void;
   applyDiff: (update: DiffSnapshotUpdate) => void;
   applyInterrupt: (payload: AgentInterruptPayload) => void;
   finishTurn: (opts: { isAbort?: boolean; isError?: boolean }) => void;
@@ -240,3 +244,14 @@ export interface WorkbenchActions {
 }
 
 export type WorkbenchStore = WorkbenchState & WorkbenchActions;
+
+/**
+ * selector 友好读取：获取指定会话当前活跃的 Run ID。
+ */
+export function selectActiveRunId(
+  state: Pick<WorkbenchState, "activeRunIdByThread">,
+  threadId: string | null | undefined
+): string | null {
+  if (!threadId) return null;
+  return state.activeRunIdByThread[threadId] ?? null;
+}

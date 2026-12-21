@@ -31,12 +31,15 @@ export async function GET(req: Request) {
     );
   }
 
-  const oauthError = url.searchParams.get("error");
+  const oauthError = url.searchParams.get("error")?.trim();
   if (oauthError) {
-    const desc =
-      url.searchParams.get("error_description") || oauthError;
+    // 不回显 GitHub 传入的 error_description（可能是任意外部字符串），仅映射为固定中文文案 + 白名单内的短错误码
+    const message =
+      oauthError === "access_denied"
+        ? "已取消 GitHub 授权（access_denied），请重新登录"
+        : "GitHub 授权未完成，请重新登录";
     return NextResponse.redirect(
-      new URL(`/?auth_error=${encodeURIComponent(desc)}`, url.origin)
+      new URL(`/?auth_error=${encodeURIComponent(message)}`, url.origin)
     );
   }
 
@@ -75,25 +78,37 @@ export async function GET(req: Request) {
   }
 
   let returnTo = "/";
-  // 标准登录回调必须校验 CSRF state；首次安装同时勾选 "Request user authorization (OAuth) during installation" 时 GitHub 可能不传 state
-  if (state) {
-    const consumed = await consumeOAuthState(state);
-    if (!consumed) {
-      return NextResponse.redirect(
-        new URL(
-          `/?auth_error=${encodeURIComponent("OAuth state 校验失败或已过期，请重新登录")}`,
-          config.appUrl
-        )
-      );
-    }
-    returnTo = consumed.returnTo;
-  } else if (!setupAction) {
+  // 任何换取 code 的路径都必须携带并成功消费 OAuth CSRF state。
+  // setup_action 只影响后续跳转目标（安装结果提示 vs 应用首页），不得豁免 state 校验，
+  // 否则攻击者可用 ?code=<攻击者 code>&setup_action=install 完成登录 CSRF。
+  const consumed = state ? await consumeOAuthState(state) : null;
+  if (!consumed) {
     return NextResponse.redirect(
       new URL(
-        `/?auth_error=${encodeURIComponent("缺少 OAuth CSRF state 参数")}`,
+        `/?auth_error=${encodeURIComponent(
+          state
+            ? "OAuth state 校验失败或已过期，请重新登录"
+            : "缺少 OAuth CSRF state 参数"
+        )}`,
         config.appUrl
       )
     );
+  }
+  returnTo = consumed.returnTo;
+
+  // 二次防御：returnTo 仅允许同源的站内相对路径，避免历史 state 中残留的 "//evil.com" 等协议相对 URL 造成开放重定向
+  if (returnTo.startsWith("/")) {
+    try {
+      const resolvedReturnTo = new URL(returnTo, config.appUrl);
+      returnTo =
+        resolvedReturnTo.origin === new URL(config.appUrl).origin
+          ? `${resolvedReturnTo.pathname}${resolvedReturnTo.search}`
+          : "/";
+    } catch {
+      returnTo = "/";
+    }
+  } else {
+    returnTo = "/";
   }
 
   try {

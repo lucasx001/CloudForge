@@ -29,6 +29,13 @@ const TRANSIENT_STATUS_PHASES = new Set([
   "planning",
   "coding",
   "collecting_diff",
+  // 以下三个 phase 在 LangGraph 节点的 interrupt() 之前发出：恢复执行时 LangGraph 会从节点开头重放，
+  // 若走持久化分支（写入 message.parts），每次 resume 都会在历史消息里多留一条重复状态气泡。
+  // 前端 store 的 awaiting_* 状态由 transient 的 data-interrupt 事件与数据库会话状态驱动，
+  // 不依赖这些持久化状态 part，因此统一按 transient 交由 useChat({ onData }) 处理。
+  "awaiting_clarification",
+  "awaiting_plan_review",
+  "awaiting_approval",
 ]);
 
 function isAbortError(err: unknown): boolean {
@@ -37,6 +44,40 @@ function isAbortError(err: unknown): boolean {
     err.name === "AbortError" ||
     err.message.toLowerCase().includes("aborted")
   );
+}
+
+/**
+ * 递归逐字段脱敏任意值（用于下发到 SSE 的工具入参）。
+ * 注意：不能用 `JSON.stringify` 往返，secret 中含引号/换行时会被转义，导致 `redactSecrets` 匹配失败。
+ */
+function redactValueDeep(
+  value: unknown,
+  secrets: Array<string | undefined | null>
+): unknown {
+  if (typeof value === "string") {
+    return redactSecrets(value, secrets);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactValueDeep(item, secrets));
+  }
+  if (value && typeof value === "object") {
+    const redacted: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(
+      value as Record<string, unknown>
+    )) {
+      redacted[key] = redactValueDeep(item, secrets);
+    }
+    return redacted;
+  }
+  return value;
+}
+
+/** 对工具入参对象逐 key 递归脱敏（保留原始结构，不做序列化往返） */
+function redactArgsDeep(
+  args: Record<string, unknown>,
+  secrets: Array<string | undefined | null>
+): Record<string, unknown> {
+  return redactValueDeep(args, secrets) as Record<string, unknown>;
 }
 
 export interface CreateUnifiedAgentUiStreamParams {
@@ -95,6 +136,32 @@ export function createUnifiedAgentUiStream({
       let createdPr = false;
       let turnMode: AgentTurnMode | undefined;
       let usage: UsageInfo | undefined;
+      // token 统计：过去是「覆盖」写法（只保留最后一个 chunk 的用量），多步回合会被严重低估。
+      // 这里按 message id 去重后累加：同一 message 的 usage_metadata 会随 chunk 反复上报且是累计值，
+      // 因此每个 message 只取最新一次上报，总用量 = 各 message 最新值之和。
+      const usageByMessageId = new Map<string, UsageInfo>();
+      let anonymousUsage: UsageInfo | undefined;
+      let anonymousUsageSignature = "";
+      let subagentUsage: UsageInfo | undefined;
+      const combineUsage = (
+        base: UsageInfo | undefined,
+        delta: UsageInfo
+      ): UsageInfo => ({
+        inputTokens: (base?.inputTokens ?? 0) + delta.inputTokens,
+        outputTokens: (base?.outputTokens ?? 0) + delta.outputTokens,
+        totalTokens: (base?.totalTokens ?? 0) + delta.totalTokens,
+      });
+      const recomputeUsage = (): UsageInfo | undefined => {
+        const items: UsageInfo[] = Array.from(usageByMessageId.values());
+        if (anonymousUsage) items.push(anonymousUsage);
+        if (subagentUsage) items.push(subagentUsage);
+        if (items.length === 0) return undefined;
+        return items.reduce<UsageInfo>((acc, item) => combineUsage(acc, item), {
+          inputTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0,
+        });
+      };
 
       // Track open text/reasoning blocks so tool calls & structured cards interleave in exact order
       let activeTextId: string | null = null;
@@ -314,9 +381,11 @@ export function createUnifiedAgentUiStream({
             if (customEvent.type === "tool_start") {
               closeActiveSegments();
               toolStepMap.set(customEvent.callId, customEvent.step);
+              // 入参必须先脱敏再下发：`run_command` 的命令串可能带有凭证 URL / token。
+              const safeArgs = redactArgsDeep(customEvent.args, secrets);
               const argSummary = summarizeToolArgs(
                 customEvent.name,
-                customEvent.args
+                safeArgs
               );
               const title = [
                 `#${customEvent.step} ${customEvent.name}`,
@@ -329,7 +398,7 @@ export function createUnifiedAgentUiStream({
                 type: "tool-input-available",
                 toolCallId: customEvent.callId,
                 toolName: customEvent.name,
-                input: customEvent.args,
+                input: safeArgs,
                 dynamic: true,
                 title,
               });
@@ -481,14 +550,9 @@ export function createUnifiedAgentUiStream({
                 });
               }
               if (customEvent.usage) {
-                usage = {
-                  inputTokens:
-                    (usage?.inputTokens ?? 0) + customEvent.usage.inputTokens,
-                  outputTokens:
-                    (usage?.outputTokens ?? 0) + customEvent.usage.outputTokens,
-                  totalTokens:
-                    (usage?.totalTokens ?? 0) + customEvent.usage.totalTokens,
-                };
+                // 子代理用量单独一个桶累计，避免与主流程的按 message id 去重互相污染
+                subagentUsage = combineUsage(subagentUsage, customEvent.usage);
+                usage = recomputeUsage();
               }
               continue;
             }
@@ -527,11 +591,28 @@ export function createUnifiedAgentUiStream({
 
             const stepUsage = provider.extractMessageUsage(chunk);
             if (stepUsage) {
-              usage = {
+              const normalizedUsage: UsageInfo = {
                 inputTokens: stepUsage.inputTokens,
                 outputTokens: stepUsage.outputTokens,
                 totalTokens: stepUsage.totalTokens,
               };
+              const chunkMessageId =
+                typeof chunk.id === "string" && chunk.id ? chunk.id : "";
+              if (chunkMessageId) {
+                // 同一 message 的 usage 是累计值：以最新一次上报为准（去重）
+                usageByMessageId.set(chunkMessageId, normalizedUsage);
+              } else {
+                // 无稳定 message id 时保守去重：与上一次上报完全相同则跳过（重放），否则累加
+                const signature = `${normalizedUsage.inputTokens}:${normalizedUsage.outputTokens}:${normalizedUsage.totalTokens}`;
+                if (signature !== anonymousUsageSignature) {
+                  anonymousUsageSignature = signature;
+                  anonymousUsage = combineUsage(
+                    anonymousUsage,
+                    normalizedUsage
+                  );
+                }
+              }
+              usage = recomputeUsage();
             }
 
             if (node === "agent") {
@@ -601,6 +682,18 @@ export function createUnifiedAgentUiStream({
             expectedRunId: runId,
             status: "stopped",
           }).catch(() => {});
+          // 取消路径同样必须写终态 chunk：否则前端依赖 finish 结束流式态，
+          // 消息会永久停在「生成中」，同时缺少 messageMetadata（turnMode / usage）。
+          writer.write({
+            type: "finish",
+            finishReason: "interrupted",
+            messageMetadata: {
+              model: modelId,
+              threadId,
+              ...(turnMode ? { turnMode } : {}),
+              ...(usage ? { usage } : {}),
+            },
+          });
           return;
         }
 
@@ -642,6 +735,17 @@ export function createUnifiedAgentUiStream({
             expectedRunId: runId,
             status: "stopped",
           }).catch(() => {});
+          // 同取消路径：补写终态 chunk，避免前端消息卡在「生成中」
+          writer.write({
+            type: "finish",
+            finishReason: "interrupted",
+            messageMetadata: {
+              model: modelId,
+              threadId,
+              ...(turnMode ? { turnMode } : {}),
+              ...(usage ? { usage } : {}),
+            },
+          });
           return;
         }
         closeActiveSegments();
