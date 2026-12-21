@@ -68,9 +68,15 @@ export async function inspectTriggerRun(
   try {
     const run = await runs.retrieve(runId);
     const status = String(run.status ?? "");
-    const isCompleted = Boolean(run.isCompleted);
-    const isFailed = Boolean(run.isFailed);
+    const isExpired = status === "EXPIRED";
+    const isCompleted = Boolean(run.isCompleted) && !isExpired;
     const isCancelled = Boolean(run.isCancelled);
+    const isFailed =
+      Boolean(run.isFailed) ||
+      isExpired ||
+      status === "CRASHED" ||
+      status === "SYSTEM_FAILURE" ||
+      status === "TIMED_OUT";
     // 黑名单判定：只有确认已结束的 Run 才算终态，
     // 避免 INTERRUPTED / WAITING_TO_RESUME 等可恢复状态被白名单漏判为已结束。
     const isTerminal =

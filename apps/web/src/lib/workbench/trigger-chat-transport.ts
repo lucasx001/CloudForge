@@ -442,17 +442,24 @@ export class TriggerChatTransport
             for await (const run of subscription) {
               if (closed || innerAbort.signal.aborted) break;
 
+              const status = String(run.status ?? "");
+              const isExpired = status === "EXPIRED";
               const isTerminal =
                 run.isCompleted ||
                 run.isFailed ||
                 run.isCancelled ||
+                isExpired ||
                 Boolean(run.finishedAt);
 
               if (isTerminal) {
                 isRunTerminal = true;
-                const errText = run.isFailed
-                  ? run.error?.message || "云端后台任务执行失败"
-                  : undefined;
+                const errText = isExpired
+                  ? "云端任务排队超时已过期（长时间未被 Worker 领取，请检查本地 trigger dev 或云端 Worker 连接状态）"
+                  : run.isFailed
+                    ? run.error?.message || "云端后台任务执行失败"
+                    : !run.isCompleted && !run.isCancelled
+                      ? `云端后台任务异常终止（状态：${status || "UNKNOWN"}）`
+                      : undefined;
 
                 if (sawTerminalChunk) {
                   finalize();

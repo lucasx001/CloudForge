@@ -3,6 +3,7 @@ import { Public_Sans, Roboto_Slab } from "next/font/google";
 import { QueryProvider } from "@/components/providers/query-provider";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
+import { THEME_INIT_SCRIPT } from "@/lib/workbench/theme";
 import "./globals.css";
 
 const publicSansHeading = Public_Sans({
@@ -36,6 +37,9 @@ export default function RootLayout({
         publicSansHeading.variable
       )}
     >
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
+      </head>
       <body
         suppressHydrationWarning
         className="h-screen w-screen overflow-hidden bg-background text-foreground antialiased"

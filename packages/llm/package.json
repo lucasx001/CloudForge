@@ -22,6 +22,10 @@
       "types": "./src/message-utils.ts",
       "default": "./src/message-utils.ts"
     },
+    "./context-budget": {
+      "types": "./src/context-budget.ts",
+      "default": "./src/context-budget.ts"
+    },
     "./registry": {
       "types": "./src/registry.ts",
       "default": "./src/registry.ts"

@@ -24,6 +24,56 @@ export interface UsageInfo {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  /** Prompt 前缀缓存命中 Token 数 */
+  cachedInputTokens?: number;
+  /** Prompt 前缀缓存未命中 Token 数 */
+  cacheMissInputTokens?: number;
+  /** Prompt 前缀缓存写入 Token 数（如适用） */
+  cacheCreationInputTokens?: number;
+  /** Prompt 缓存命中率（0 ~ 1 小数） */
+  cacheHitRate?: number;
+  /** 本条回复累计的 LLM 推理调用次数 */
+  llmCallCount?: number;
+  /** 累计纯解码耗时（毫秒，不含工具执行、排队与人工暂停） */
+  generationDurationMs?: number;
+  /** 累计 LLM 请求耗时（毫秒，含首字延迟，不含工具执行） */
+  llmTotalDurationMs?: number;
+  /** 首字延迟 TTFT（毫秒，多步调用时为平均值） */
+  ttftMs?: number;
+  /** Token 输出速率（tokens/s） */
+  outputTokensPerSec?: number;
+  /** 本回复派发的子代理累计输入 Token */
+  subagentInputTokens?: number;
+  /** 本回复派发的子代理累计缓存命中 Token */
+  subagentCachedInputTokens?: number;
+  /** 本回复派发的子代理累计输出 Token */
+  subagentOutputTokens?: number;
+}
+
+export interface ContextStatusData {
+  contextTokens: number;
+  contextWindow: number;
+  usageRatio: number;
+  compactionCount: number;
+  lastCompactedAt?: number;
+  source: "usage_anchored" | "estimated";
+}
+
+export interface CompactionCardData {
+  trigger: "manual" | "auto" | "overflow";
+  skipped?: boolean;
+  skipReason?: string;
+  tokensBefore: number;
+  tokensAfter: number;
+  contextWindow: number;
+  compactedMessageCount: number;
+  keptMessageCount: number;
+  summary: string;
+  focusInstruction?: string;
+  readFiles: string[];
+  modifiedFiles: string[];
+  compactionCount: number;
+  compactedAt: number;
 }
 
 export interface PlanCardData {
@@ -107,6 +157,7 @@ export type CloudForgeDataParts = {
     workBranch: string;
   };
   "repo-context": RepoContextSummary;
+  "context-status": ContextStatusData;
   diff: {
     changedFiles: ChangedFileEntry[];
     diff: string;
@@ -126,6 +177,7 @@ export type CloudForgeDataParts = {
 
   // Persistent message parts (with optional id for in-place reconciliation)
   status: { phase: string; message: string };
+  compaction: CompactionCardData;
   plan: PlanCardData;
   "plan-doc": PlanDocCardData;
   clarification: ClarificationCardData;

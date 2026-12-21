@@ -8,7 +8,9 @@ import {
 import type { SerializedMessageAttachment } from "@/lib/attachments/types";
 import {
   type CloudForgeUIMessage,
+  type CompactionCardData,
   DEFAULT_MODEL_LABEL,
+  type PlanCardData,
   type SubagentCardData,
   summarizeToolArgs,
 } from "@/lib/chat/types";
@@ -21,7 +23,15 @@ import {
   UpdatePlanArgsSchema,
 } from "@/lib/code-agent/tools";
 import type { AgentSubagentRow } from "@cloudforge/db/schema";
-import { extractMessageText } from "@cloudforge/llm/message-utils";
+import {
+  computeCacheHitRate,
+  computeOutputTokensPerSec,
+  createUsageAccumulator,
+  extractMessageText,
+  extractStandardMessageTiming,
+  extractStandardMessageUsage,
+  type UsageAccumulator,
+} from "@cloudforge/llm/message-utils";
 import { cleanTextAcrossProviders } from "@cloudforge/llm/registry";
 import type { SlashCommand } from "@/lib/unified-agent/graph";
 import type { SubagentStatus } from "@/lib/unified-agent/subagent-graph";
@@ -35,6 +45,12 @@ function parseLeadingSlashPrefix(text: string): {
   }
   if (text.startsWith("/subagent ")) {
     return { slashCommand: "subagent", displayText: text.slice(10).trim() };
+  }
+  if (text === "/compact") {
+    return { slashCommand: "compact", displayText: "" };
+  }
+  if (text.startsWith("/compact ")) {
+    return { slashCommand: "compact", displayText: text.slice(9).trim() };
   }
   return { displayText: text };
 }
@@ -71,7 +87,21 @@ function normalizeSubagentStatus(raw: unknown): SubagentStatus {
 }
 
 export function subagentRowToCardData(row: AgentSubagentRow): SubagentCardData {
-  const totalTokens = (row.input_tokens || 0) + (row.output_tokens || 0);
+  const inputTokens = Math.max(0, row.input_tokens || 0);
+  const cachedInputTokens = Math.min(
+    inputTokens,
+    Math.max(0, row.cached_input_tokens || 0)
+  );
+  const outputTokens = Math.max(0, row.output_tokens || 0);
+  const totalTokens = inputTokens + outputTokens;
+  const generationDurationMs = Math.max(0, row.generation_duration_ms || 0);
+  const ttftMs = Math.max(0, row.ttft_ms || 0);
+  const cacheHitRate = computeCacheHitRate(cachedInputTokens, inputTokens);
+  const outputTokensPerSec = computeOutputTokensPerSec(
+    outputTokens,
+    generationDurationMs
+  );
+
   return {
     subagentId: row.id,
     batchId: row.batch_id || row.id,
@@ -90,9 +120,15 @@ export function subagentRowToCardData(row: AgentSubagentRow): SubagentCardData {
     ...(totalTokens > 0
       ? {
           usage: {
-            inputTokens: row.input_tokens || 0,
-            outputTokens: row.output_tokens || 0,
+            inputTokens,
+            cachedInputTokens,
+            cacheMissInputTokens: Math.max(0, inputTokens - cachedInputTokens),
+            outputTokens,
             totalTokens,
+            ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
+            ...(generationDurationMs > 0 ? { generationDurationMs } : {}),
+            ...(ttftMs > 0 ? { ttftMs } : {}),
+            ...(outputTokensPerSec !== undefined ? { outputTokensPerSec } : {}),
           },
         }
       : {}),
@@ -111,6 +147,7 @@ export function hydrateCheckpointMessages(
   const result: CloudForgeUIMessage[] = [];
   const toolOutputs = new Map<string, string>();
   const toolSubagentMeta = new Map<string, SubagentCardData>();
+  const toolPlanSnapshots = new Map<string, PlanCardData>();
   const dbSubagentsById = new Map<string, SubagentCardData>();
 
   if (opts?.subagents) {
@@ -158,18 +195,86 @@ export function hydrateCheckpointMessages(
             ...(rawSub.usage ? { usage: rawSub.usage } : {}),
           });
         }
+        const rawPlanSnap = (
+          msg.additional_kwargs as
+            | { cloudforge_plan_snapshot?: unknown }
+            | undefined
+        )?.cloudforge_plan_snapshot;
+        if (rawPlanSnap && typeof rawPlanSnap === "object") {
+          const parsedSnap = UpdatePlanArgsSchema.safeParse(rawPlanSnap);
+          if (parsedSnap.success) {
+            toolPlanSnapshots.set(callId, {
+              title: parsedSnap.data.title?.trim() || "执行计划",
+              steps: parsedSnap.data.steps.map((s) => ({
+                title: s.title.trim(),
+                status: s.status,
+              })),
+            });
+          }
+        }
       }
     }
   }
 
   let currentAssistant: CloudForgeUIMessage | null = null;
+  let currentUsageAccumulator: UsageAccumulator = createUsageAccumulator();
+  let currentSubagentInputTokens = 0;
+  let currentSubagentCachedInputTokens = 0;
+  let currentSubagentOutputTokens = 0;
   let stepCounter = 0;
+
+  const upsertPlanPart = (
+    target: CloudForgeUIMessage,
+    idHint: string,
+    next: { title?: string; steps: PlanCardData["steps"] }
+  ) => {
+    const existingIdx = target.parts.findIndex((p) => p.type === "data-plan");
+    const existingPart = existingIdx >= 0 ? target.parts[existingIdx] : null;
+    const existingPlan =
+      existingPart && existingPart.type === "data-plan" ? existingPart : null;
+    const planPart = {
+      type: "data-plan" as const,
+      id: existingPlan?.id || idHint,
+      data: {
+        title: next.title?.trim() || existingPlan?.data.title || "执行计划",
+        steps: next.steps.map((s) => ({
+          title: s.title.trim(),
+          status: s.status,
+        })),
+      },
+    };
+    if (existingIdx >= 0) {
+      target.parts[existingIdx] = planPart;
+    } else {
+      target.parts.push(planPart);
+    }
+  };
 
   const flushAssistant = () => {
     if (currentAssistant && currentAssistant.parts.length > 0) {
+      const usageSnapshot = currentUsageAccumulator.snapshot();
+      if (usageSnapshot) {
+        const hasSubagentUsage =
+          currentSubagentInputTokens > 0 || currentSubagentOutputTokens > 0;
+        currentAssistant.metadata = {
+          ...currentAssistant.metadata,
+          usage: hasSubagentUsage
+            ? {
+                ...usageSnapshot,
+                subagentInputTokens: currentSubagentInputTokens,
+                subagentCachedInputTokens: currentSubagentCachedInputTokens,
+                subagentOutputTokens: currentSubagentOutputTokens,
+              }
+            : usageSnapshot,
+        };
+      }
       result.push(currentAssistant);
     }
     currentAssistant = null;
+    currentUsageAccumulator = createUsageAccumulator();
+    currentSubagentInputTokens = 0;
+    currentSubagentCachedInputTokens = 0;
+    currentSubagentOutputTokens = 0;
   };
 
   const ensureAssistant = (idHint: string): CloudForgeUIMessage => {
@@ -183,6 +288,10 @@ export function hydrateCheckpointMessages(
         },
         parts: [],
       };
+      currentUsageAccumulator = createUsageAccumulator();
+      currentSubagentInputTokens = 0;
+      currentSubagentCachedInputTokens = 0;
+      currentSubagentOutputTokens = 0;
     }
     return currentAssistant;
   };
@@ -290,6 +399,34 @@ export function hydrateCheckpointMessages(
         });
       }
 
+      const compactionMeta = (
+        msg.additional_kwargs as
+          | { cloudforge_compaction?: CompactionCardData }
+          | undefined
+      )?.cloudforge_compaction;
+      if (compactionMeta && typeof compactionMeta === "object") {
+        target.parts.push({
+          type: "data-compaction",
+          id: `compaction-${threadId}-${i}`,
+          data: compactionMeta,
+        });
+        continue;
+      }
+
+      const rawModelName = (
+        msg.response_metadata as { model_name?: unknown } | undefined
+      )?.model_name;
+      if (typeof rawModelName === "string" && rawModelName.trim()) {
+        target.metadata = {
+          ...target.metadata,
+          model: rawModelName.trim(),
+        };
+      }
+      const stepUsage = extractStandardMessageUsage(msg);
+      if (stepUsage) {
+        const stepTiming = extractStandardMessageTiming(msg);
+        currentUsageAccumulator.addStep(stepUsage, stepTiming);
+      }
       const text = cleanTextAcrossProviders(
         extractMessageText(msg.content)
       ).trim();
@@ -352,22 +489,10 @@ export function hydrateCheckpointMessages(
           }
           const parsed = UpdatePlanArgsSchema.safeParse(args);
           if (parsed.success) {
-            const existingIdx = target.parts.findIndex(
-              (p) => p.type === "data-plan"
-            );
-            const planPart = {
-              type: "data-plan" as const,
-              id: `plan-${threadId}-${i}`,
-              data: {
-                title: parsed.data.title?.trim() || "执行计划",
-                steps: parsed.data.steps,
-              },
-            };
-            if (existingIdx >= 0) {
-              target.parts[existingIdx] = planPart;
-            } else {
-              target.parts.push(planPart);
-            }
+            upsertPlanPart(target, `plan-${threadId}-${i}`, {
+              title: parsed.data.title,
+              steps: parsed.data.steps,
+            });
           }
           continue;
         }
@@ -421,13 +546,34 @@ export function hydrateCheckpointMessages(
           const fromDb = dbSubagentsById.get(callId);
           const merged = fromTool ?? fromDb;
           const toolOut = toolOutputs.get(callId);
+          const syncedPlan = toolPlanSnapshots.get(callId);
 
           if (merged) {
+            if (merged.usage) {
+              currentSubagentInputTokens += Math.max(
+                0,
+                Math.floor(merged.usage.inputTokens || 0)
+              );
+              currentSubagentCachedInputTokens += Math.max(
+                0,
+                Math.floor(merged.usage.cachedInputTokens || 0)
+              );
+              currentSubagentOutputTokens += Math.max(
+                0,
+                Math.floor(merged.usage.outputTokens || 0)
+              );
+              currentUsageAccumulator.addAggregated(merged.usage, {
+                includeTiming: false,
+              });
+            }
             target.parts.push({
               type: "data-subagent",
               id: `subagent-${callId}`,
               data: merged,
             });
+            if (syncedPlan) {
+              upsertPlanPart(target, `plan-${threadId}-${i}`, syncedPlan);
+            }
             continue;
           }
 
@@ -436,7 +582,8 @@ export function hydrateCheckpointMessages(
             const isGuardRejected =
               typeof toolOut === "string" &&
               (toolOut.startsWith("当前处于 ") ||
-                toolOut.startsWith("单批次最多"));
+                toolOut.startsWith("单批次最多") ||
+                toolOut.startsWith("本轮子代理派发已达上限"));
             target.parts.push({
               type: "data-subagent",
               id: `subagent-${callId}`,
@@ -462,6 +609,9 @@ export function hydrateCheckpointMessages(
                   : {}),
               },
             });
+            if (syncedPlan) {
+              upsertPlanPart(target, `plan-${threadId}-${i}`, syncedPlan);
+            }
             continue;
           }
         }

@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef } from "react";
 import { ClosedPrReopenDialog } from "@/components/workbench/closed-pr-reopen-dialog";
+import { DeleteSessionDialog } from "@/components/workbench/delete-session-dialog";
 import { NewSessionDialog } from "@/components/workbench/new-session-dialog";
 import { ResizeHandle } from "@/components/workbench/resize-handle";
 import { WorkbenchBanners } from "@/components/workbench/workbench-banners";
@@ -139,9 +140,18 @@ export function WorkbenchShell({ children }: WorkbenchShellProps) {
     [createSession]
   );
 
-  const handleDeleteSession = useCallback(
+  const handleRequestDeleteSession = useCallback(
     (sessionId: string) => {
-      void deleteSession(sessionId);
+      const store = storeApi.getState();
+      if (store.deletingSessionIds[sessionId]) return;
+      store.setDeleteConfirmSessionId(sessionId);
+    },
+    [storeApi]
+  );
+
+  const handleConfirmDeleteSession = useCallback(
+    async (sessionId: string) => {
+      await deleteSession(sessionId);
     },
     [deleteSession]
   );
@@ -201,7 +211,7 @@ export function WorkbenchShell({ children }: WorkbenchShellProps) {
       onSubmit: handleSubmit,
       onStop: handleStop,
       onQuickSubmit: handleSubmit,
-      onDeleteSession: handleDeleteSession,
+      onDeleteSession: handleRequestDeleteSession,
       onResumePublish: handleResumePublish,
       onResumeClarification: handleResumeClarification,
       onResumePlanReview: handleResumePlanReview,
@@ -209,7 +219,7 @@ export function WorkbenchShell({ children }: WorkbenchShellProps) {
     [
       activateHomeRoute,
       error,
-      handleDeleteSession,
+      handleRequestDeleteSession,
       handleResumeClarification,
       handleResumePlanReview,
       handleResumePublish,
@@ -238,7 +248,7 @@ export function WorkbenchShell({ children }: WorkbenchShellProps) {
           hasError={Boolean(error)}
           onPrefetchSession={prefetchConversation}
           onPrepareSessionSwitch={prepareSessionSwitch}
-          onDeleteSession={handleDeleteSession}
+          onDeleteSession={handleRequestDeleteSession}
           onLogout={handleLogout}
         />
 
@@ -265,6 +275,7 @@ export function WorkbenchShell({ children }: WorkbenchShellProps) {
 
         <NewSessionDialog onCreateSession={handleCreateSession} />
         <ClosedPrReopenDialog onReopenPr={handleReopenPr} />
+        <DeleteSessionDialog onConfirmDelete={handleConfirmDeleteSession} />
         <WorkbenchToaster />
       </main>
     </WorkbenchChatProvider>

@@ -9,7 +9,11 @@ import { cancelAgentRunAction } from "@/actions/agent";
 import { deleteSessionAction, reopenClosedPrAction } from "@/actions/sessions";
 import { preloadTimelineRow } from "@/components/workbench/conversation-timeline";
 import type { SerializedMessageAttachment } from "@/lib/attachments/types";
-import type { CloudForgeUIMessage, SubagentCardData } from "@/lib/chat/types";
+import type {
+  CloudForgeUIMessage,
+  ContextStatusData,
+  SubagentCardData,
+} from "@/lib/chat/types";
 import type { AuthorizedRepository } from "@/lib/github-app/client";
 import type { SessionDetailSnapshot } from "@/lib/server/session-cache";
 import type {
@@ -145,26 +149,81 @@ function isSameShallowValue(a: unknown, b: unknown, depth: number): boolean {
   return false;
 }
 
-/**
- * 逐 part 浅比较：`parts.length` 相同但内容变化时（`data-subagent` 的 status 由 running→completed、
- * `data-plan-doc` 的 content 更新、`data-pr` 新增字段等）必须判定为「不同」，
- * 否则水合阶段会被短路跳过，UI 停留在旧卡片。
- */
 function isSameMessagePart(
   a: CloudForgeMessagePart,
   b: CloudForgeMessagePart
 ): boolean {
   if (a === b) return true;
-  const aRecord = a as unknown as Record<string, unknown>;
-  const bRecord = b as unknown as Record<string, unknown>;
-  const keys = new Set<string>([
-    ...Object.keys(aRecord),
-    ...Object.keys(bRecord),
-  ]);
-  for (const key of keys) {
-    if (!isSameShallowValue(aRecord[key], bRecord[key], 4)) return false;
+  if (a.type !== b.type) return false;
+
+  if (a.type === "text" && b.type === "text") {
+    return a.text === b.text && a.state === b.state;
   }
-  return true;
+  if (a.type === "reasoning" && b.type === "reasoning") {
+    return a.text === b.text && a.state === b.state;
+  }
+  if (a.type === "dynamic-tool" && b.type === "dynamic-tool") {
+    return (
+      a.toolCallId === b.toolCallId &&
+      a.state === b.state &&
+      a.toolName === b.toolName
+    );
+  }
+  if (a.type === "data-plan" && b.type === "data-plan") {
+    if (a.id !== b.id || a.data.title !== b.data.title) return false;
+    const stepsA = a.data.steps ?? [];
+    const stepsB = b.data.steps ?? [];
+    if (stepsA.length !== stepsB.length) return false;
+    for (let i = 0; i < stepsA.length; i += 1) {
+      if (
+        stepsA[i].title !== stepsB[i].title ||
+        stepsA[i].status !== stepsB[i].status
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (a.type === "data-subagent" && b.type === "data-subagent") {
+    return (
+      a.data.subagentId === b.data.subagentId &&
+      a.data.status === b.data.status &&
+      a.data.stepCount === b.data.stepCount &&
+      a.data.toolCallCount === b.data.toolCallCount &&
+      a.data.summary === b.data.summary &&
+      a.data.errorText === b.data.errorText
+    );
+  }
+  if (a.type === "data-plan-doc" && b.type === "data-plan-doc") {
+    return (
+      a.id === b.id &&
+      a.data.title === b.data.title &&
+      a.data.content === b.data.content
+    );
+  }
+  if (a.type === "data-clarification" && b.type === "data-clarification") {
+    return a.id === b.id && a.data.responseSummary === b.data.responseSummary;
+  }
+  if (a.type === "data-pr" && b.type === "data-pr") {
+    return (
+      a.data.prNumber === b.data.prNumber &&
+      a.data.prUrl === b.data.prUrl &&
+      a.data.updated === b.data.updated
+    );
+  }
+  if (a.type === "data-status" && b.type === "data-status") {
+    return a.data.phase === b.data.phase && a.data.message === b.data.message;
+  }
+  if (a.type === "data-compaction" && b.type === "data-compaction") {
+    return (
+      a.id === b.id &&
+      a.data.compactedAt === b.data.compactedAt &&
+      a.data.tokensAfter === b.data.tokensAfter
+    );
+  }
+  // 未逐一列举的 part（data-diff / data-sandbox / data-meta / custom 等）：
+  // 退回逐 key 浅比较，避免内容变化被误判为「相同」而短路水合。
+  return isSameShallowValue(a, b, 4);
 }
 
 function isSameMessageList(
@@ -291,6 +350,7 @@ export function useWorkbenchChat() {
         sandboxMeta?: SandboxMeta | null;
         prState?: SessionDetailSnapshot["prState"];
         repoContext?: RepoContextSummary | null;
+        contextStatus?: ContextStatusData | null;
       }
     ) => {
       const state = storeApi.getState();
@@ -382,6 +442,12 @@ export function useWorkbenchChat() {
           patch?.repoContext !== undefined
             ? patch.repoContext
             : (state.repoContextByThread[threadId] ?? existing?.repoContext ?? null),
+        contextStatus:
+          patch?.contextStatus !== undefined
+            ? patch.contextStatus
+            : (state.contextStatusByThread[threadId] ??
+              existing?.contextStatus ??
+              null),
       };
 
       lastWrittenSnapshotsRef.current.set(threadId, snapshot);
@@ -580,6 +646,14 @@ export function useWorkbenchChat() {
             store.setRepoContext(threadId, part.data);
             updateQueryCacheSnapshot(threadId, {
               repoContext: part.data,
+            });
+            return;
+          }
+
+          if (part.type === "data-context-status") {
+            store.setContextStatus(threadId, part.data);
+            updateQueryCacheSnapshot(threadId, {
+              contextStatus: part.data,
             });
             return;
           }
@@ -1068,6 +1142,7 @@ export function useWorkbenchChat() {
           suggestedCommitMessage: cached.suggestedCommitMessage ?? "",
           pendingInterrupt: cached.pendingInterrupt ?? null,
           repoContext: cached.repoContext ?? null,
+          contextStatus: cached.contextStatus ?? null,
         });
         if (cached.messages.length > 0) {
           store.syncSubagentCardsFromCards(
@@ -1152,6 +1227,7 @@ export function useWorkbenchChat() {
             suggestedCommitMessage: data.suggestedCommitMessage ?? "",
             pendingInterrupt: data.pendingInterrupt ?? null,
             repoContext: data.repoContext ?? null,
+            contextStatus: data.contextStatus ?? null,
           });
         }
         return;
@@ -1191,6 +1267,7 @@ export function useWorkbenchChat() {
         suggestedCommitMessage: data.suggestedCommitMessage ?? "",
         pendingInterrupt: data.pendingInterrupt ?? null,
         repoContext: data.repoContext ?? null,
+        contextStatus: data.contextStatus ?? null,
       });
 
       const resolvedPrState = data.prState ?? data.session.prState ?? null;
@@ -1622,6 +1699,7 @@ export function useWorkbenchChat() {
           suggestedCommitMessage: cached?.suggestedCommitMessage ?? "",
           pendingInterrupt: cached?.pendingInterrupt ?? null,
           repoContext: cached?.repoContext ?? null,
+          contextStatus: cached?.contextStatus ?? null,
         });
       }
     }
@@ -1711,6 +1789,7 @@ export function useWorkbenchChat() {
       const parsed = parseSlashCommand(raw);
       if (
         parsed.slashCommand &&
+        parsed.slashCommand !== "compact" &&
         !parsed.content &&
         validAttachments.length === 0
       ) {
@@ -1720,15 +1799,20 @@ export function useWorkbenchChat() {
         return false;
       }
 
-      const attachmentIds = validAttachments.map((a) => a.id);
+      const attachmentIds =
+        parsed.slashCommand === "compact"
+          ? []
+          : validAttachments.map((a) => a.id);
       const fallbackText =
-        validAttachments.length > 0
-          ? parsed.slashCommand === "plan"
-            ? "请结合我上传的附件内容，分析当前仓库现状并输出详细的 implement.md 实施方案。"
-            : parsed.slashCommand === "subagent"
-              ? "请结合我上传的附件内容，拆解并委派子代理完成调研与处理。"
-              : "请解析并分析我上传的附件内容。"
-          : "";
+        parsed.slashCommand === "compact"
+          ? ""
+          : validAttachments.length > 0
+            ? parsed.slashCommand === "plan"
+              ? "请结合我上传的附件内容，分析当前仓库现状并输出详细的 implement.md 实施方案。"
+              : parsed.slashCommand === "subagent"
+                ? "请结合我上传的附件内容，拆解并委派子代理完成调研与处理。"
+                : "请解析并分析我上传的附件内容。"
+            : "";
       const effectiveText = parsed.content || fallbackText;
 
       clearError();
@@ -1745,7 +1829,7 @@ export function useWorkbenchChat() {
             ...(parsed.slashCommand
               ? { slashCommand: parsed.slashCommand }
               : {}),
-            ...(validAttachments.length > 0
+            ...(attachmentIds.length > 0
               ? { attachments: validAttachments }
               : {}),
             model: store.activeModel,

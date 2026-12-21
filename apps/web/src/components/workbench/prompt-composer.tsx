@@ -11,6 +11,7 @@ import {
   GitMerge,
   ImageIcon,
   Loader2,
+  Minimize2,
   Paperclip,
   RotateCcw,
   Slash,
@@ -37,6 +38,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { preloadTimelineRow } from "@/components/workbench/conversation-timeline";
+import { ContextUsageIndicator } from "@/components/workbench/context-usage-indicator";
 import { ModelSelector } from "@/components/workbench/model-selector";
 import { SlashCommandMenu } from "@/components/workbench/slash-command-menu";
 import {
@@ -436,6 +438,18 @@ export const PromptComposer = React.memo(function PromptComposer({
     textareaRef.current?.focus();
   }, [storeApi]);
 
+  const handleRequestCompact = useCallback(() => {
+    if (inputDisabled) return;
+    const store = storeApi.getState();
+    const current = store.inputText.trim();
+    if (!current.toLowerCase().startsWith("/compact")) {
+      store.setInputText(current ? `/compact ${current}` : "/compact ");
+    }
+    setSlashDismissed(true);
+    setSelectedSlashIndex(0);
+    textareaRef.current?.focus();
+  }, [inputDisabled, storeApi]);
+
   const handlePromptSubmit = useCallback(
     async ({ text }: { text: string }) => {
       if (showSlashMenu) {
@@ -604,7 +618,7 @@ export const PromptComposer = React.memo(function PromptComposer({
               </PromptInputButton>
 
               <PromptInputButton
-                tooltip="唤出内置斜杠命令（/plan、/subagent）"
+                tooltip="唤出内置斜杠命令（/plan、/subagent、/compact）"
                 disabled={inputDisabled}
                 onClick={handleTriggerSlash}
                 className="h-8 gap-1 border border-border bg-transparent px-2.5 text-[13px] text-muted-foreground hover:bg-muted hover:text-foreground"
@@ -628,6 +642,14 @@ export const PromptComposer = React.memo(function PromptComposer({
                 >
                   <Bot className="size-3.5" />
                   <span>Subagent 委派 · 拆解任务并派发子代理执行</span>
+                </Badge>
+              ) : activeSlashCommand === "compact" ? (
+                <Badge
+                  variant="outline"
+                  className="h-8 gap-1.5 rounded-md border-violet-500/40 bg-violet-500/12 px-2.5 font-mono text-xs font-normal text-violet-700 dark:text-violet-300"
+                >
+                  <Minimize2 className="size-3.5" />
+                  <span>Compact · 压缩历史上下文（可直接回车或补充重点）</span>
                 </Badge>
               ) : null}
 
@@ -662,6 +684,12 @@ export const PromptComposer = React.memo(function PromptComposer({
             </PromptInputTools>
 
             <div className="flex shrink-0 items-center gap-1.5">
+              <ContextUsageIndicator
+                threadId={activeThreadId}
+                disabled={inputDisabled}
+                onRequestCompact={handleRequestCompact}
+              />
+
               <ModelSelector disabled={running} />
 
               <PromptInputSubmit

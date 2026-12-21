@@ -34,6 +34,7 @@ import {
   formatSubagentDuration,
   getSubagentRoleMeta,
 } from "@/components/workbench/subagent-card";
+import { UsageMetricsInline } from "@/components/workbench/usage-metrics-badge";
 import {
   type CloudForgeUIMessage,
   type SubagentCardData,
@@ -326,9 +327,11 @@ export const SubagentDetailSheet = React.memo(function SubagentDetailSheet({
                 </span>
               ) : null}
               {displayMeta.usage ? (
-                <span className="font-mono text-[11px] text-muted-foreground">
-                  {displayMeta.usage.totalTokens} tok
-                </span>
+                <UsageMetricsInline
+                  usage={displayMeta.usage}
+                  compact
+                  className="text-xs"
+                />
               ) : null}
             </div>
           </div>

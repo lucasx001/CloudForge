@@ -1,5 +1,6 @@
 import type { RepoContextSummary } from "@cloudforge/repo-context";
 import type {
+  ContextStatusData,
   PlanDocCardData,
   SubagentCardData,
   SubagentTraceStreamEvent,
@@ -86,6 +87,7 @@ export interface WorkbenchState {
   sessions: SessionItem[];
   loadingSessions: boolean;
   deletingSessionIds: Record<string, boolean>;
+  deleteConfirmSessionId: string | null;
   newSessionDialogOpen: boolean;
   rightPanelTabByThread: Record<string, RightPanelTab | null>;
   sidebarOpen: boolean;
@@ -98,6 +100,7 @@ export interface WorkbenchState {
     Record<string, SubagentLiveTraceState>
   >;
   repoContextByThread: Record<string, RepoContextSummary | null>;
+  contextStatusByThread: Record<string, ContextStatusData | null>;
 
   // 3. Composer & Active Session Config
   activeRepoFullName: string | null;
@@ -154,6 +157,7 @@ export interface WorkbenchActions {
 
   // Shell & Dialog controls
   setNewSessionDialogOpen: (open: boolean) => void;
+  setDeleteConfirmSessionId: (sessionId: string | null) => void;
   setClosedPrDialogOpen: (open: boolean) => void;
   setReopeningPr: (reopening: boolean) => void;
   setActivePrInfo: (info: {
@@ -187,6 +191,10 @@ export interface WorkbenchActions {
     threadId: string,
     summary: RepoContextSummary | null
   ) => void;
+  setContextStatus: (
+    threadId: string,
+    status: ContextStatusData | null
+  ) => void;
   setDeletingSession: (id: string, deleting: boolean) => void;
 
   // Session list & active session mutations
@@ -206,6 +214,7 @@ export interface WorkbenchActions {
     suggestedCommitMessage?: string;
     pendingInterrupt: AgentInterruptPayload | null;
     repoContext?: RepoContextSummary | null;
+    contextStatus?: ContextStatusData | null;
   }) => void;
   setSessionInitState: (status: SessionInitStatus, message: string) => void;
   clearActiveSession: () => void;

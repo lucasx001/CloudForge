@@ -275,16 +275,22 @@ export async function loadSessionDetailSnapshot(
         if (pendingPrompt) {
           const isPlanCmd = pendingPrompt.startsWith("/plan ");
           const isSubagentCmd = pendingPrompt.startsWith("/subagent ");
+          const isCompactCmd =
+            pendingPrompt === "/compact" || pendingPrompt.startsWith("/compact ");
           const slashCommand = isPlanCmd
             ? ("plan" as const)
             : isSubagentCmd
               ? ("subagent" as const)
-              : undefined;
+              : isCompactCmd
+                ? ("compact" as const)
+                : undefined;
           const displayText = isPlanCmd
             ? pendingPrompt.slice(6).trim()
             : isSubagentCmd
               ? pendingPrompt.slice(10).trim()
-              : pendingPrompt;
+              : isCompactCmd
+                ? pendingPrompt.slice(8).trim()
+                : pendingPrompt;
           baseMessages.push({
             id: `pending-user-${activeRunIdToInspect}`,
             role: "user",
@@ -292,12 +298,7 @@ export async function loadSessionDetailSnapshot(
               threadId,
               ...(slashCommand ? { slashCommand } : {}),
             },
-            parts: [
-              {
-                type: "text",
-                text: displayText,
-              },
-            ],
+            parts: displayText ? [{ type: "text", text: displayText }] : [],
           });
         }
         messages = baseMessages;
@@ -420,6 +421,7 @@ export async function loadSessionDetailSnapshot(
       activeRun,
       prState: prSync.prState,
       repoContext: checkpointState.repoContext ?? null,
+      contextStatus: checkpointState.contextStatus ?? null,
     },
   };
 }

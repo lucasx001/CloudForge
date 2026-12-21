@@ -14,6 +14,7 @@ import {
   getAgentTaskById,
   updateAgentTaskStatus,
 } from "@cloudforge/db";
+import { createUsageAccumulator } from "@cloudforge/llm/message-utils";
 import { getAllLlmSecrets, resolveLlmTarget } from "@cloudforge/llm/registry";
 import { redactSecrets } from "@cloudforge/sandbox/types";
 import {
@@ -28,6 +29,7 @@ const TRANSIENT_STATUS_PHASES = new Set([
   "thinking",
   "planning",
   "coding",
+  "compacting",
   "collecting_diff",
   // 以下三个 phase 在 LangGraph 节点的 interrupt() 之前发出：恢复执行时 LangGraph 会从节点开头重放，
   // 若走持久化分支（写入 message.parts），每次 resume 都会在历史消息里多留一条重复状态气泡。
@@ -90,7 +92,7 @@ export interface CreateUnifiedAgentUiStreamParams {
   input:
     | {
         turnInput: string;
-        slashCommand: "none" | "plan" | "subagent";
+        slashCommand: "none" | "plan" | "subagent" | "compact";
         repoUrl?: string;
         baseBranch?: string;
         turnAttachmentIds?: string[];
@@ -135,31 +137,45 @@ export function createUnifiedAgentUiStream({
       let interrupted = false;
       let createdPr = false;
       let turnMode: AgentTurnMode | undefined;
-      let usage: UsageInfo | undefined;
-      // token 统计：过去是「覆盖」写法（只保留最后一个 chunk 的用量），多步回合会被严重低估。
-      // 这里按 message id 去重后累加：同一 message 的 usage_metadata 会随 chunk 反复上报且是累计值，
-      // 因此每个 message 只取最新一次上报，总用量 = 各 message 最新值之和。
-      const usageByMessageId = new Map<string, UsageInfo>();
-      let anonymousUsage: UsageInfo | undefined;
-      let anonymousUsageSignature = "";
-      let subagentUsage: UsageInfo | undefined;
-      const combineUsage = (
-        base: UsageInfo | undefined,
-        delta: UsageInfo
-      ): UsageInfo => ({
-        inputTokens: (base?.inputTokens ?? 0) + delta.inputTokens,
-        outputTokens: (base?.outputTokens ?? 0) + delta.outputTokens,
-        totalTokens: (base?.totalTokens ?? 0) + delta.totalTokens,
-      });
-      const recomputeUsage = (): UsageInfo | undefined => {
-        const items: UsageInfo[] = Array.from(usageByMessageId.values());
-        if (anonymousUsage) items.push(anonymousUsage);
-        if (subagentUsage) items.push(subagentUsage);
-        if (items.length === 0) return undefined;
-        return items.reduce<UsageInfo>((acc, item) => combineUsage(acc, item), {
-          inputTokens: 0,
-          outputTokens: 0,
-          totalTokens: 0,
+      const usageAccumulator = createUsageAccumulator();
+      // 按 message id 记录上一次上报的用量签名，用于识别重复上报（见下方 stepUsage 处）
+      const lastUsageSignatureByMessageId = new Map<string, string>();
+      let subagentInputTokens = 0;
+      let subagentCachedInputTokens = 0;
+      let subagentOutputTokens = 0;
+
+      const buildUsageSnapshot = (): UsageInfo | undefined => {
+        const base = usageAccumulator.snapshot();
+        if (!base) return undefined;
+        const hasSubagentUsage =
+          subagentInputTokens > 0 || subagentOutputTokens > 0;
+        return hasSubagentUsage
+          ? {
+              ...base,
+              subagentInputTokens,
+              subagentCachedInputTokens,
+              subagentOutputTokens,
+            }
+          : base;
+      };
+
+      /** 终态 chunk 里附带当前累计用量（无数据时不写该字段） */
+      const usageMetadataField = (): { usage?: UsageInfo } => {
+        const snapshot = buildUsageSnapshot();
+        return snapshot ? { usage: snapshot } : {};
+      };
+
+      const emitUsageMetadata = () => {
+        const snapshot = buildUsageSnapshot();
+        if (!snapshot) return;
+        writer.write({
+          type: "message-metadata",
+          messageMetadata: {
+            model: modelId,
+            threadId,
+            ...(turnMode ? { turnMode } : {}),
+            usage: snapshot,
+          },
         });
       };
 
@@ -357,6 +373,36 @@ export function createUnifiedAgentUiStream({
               continue;
             }
 
+            if (customEvent.type === "context_status") {
+              writer.write({
+                type: "data-context-status",
+                data: customEvent.data,
+                transient: true,
+              });
+              continue;
+            }
+
+            if (customEvent.type === "context_compacted") {
+              closeActiveSegments();
+              writer.write({
+                type: "data-compaction",
+                id: `compaction-${crypto.randomUUID()}`,
+                data: {
+                  ...customEvent.data,
+                  summary: redactSecrets(customEvent.data.summary, secrets),
+                  ...(customEvent.data.focusInstruction
+                    ? {
+                        focusInstruction: redactSecrets(
+                          customEvent.data.focusInstruction,
+                          secrets
+                        ),
+                      }
+                    : {}),
+                },
+              });
+              continue;
+            }
+
             if (customEvent.type === "sandbox_ready") {
               await updateAgentTaskStatus({
                 id: threadId,
@@ -550,9 +596,23 @@ export function createUnifiedAgentUiStream({
                 });
               }
               if (customEvent.usage) {
-                // 子代理用量单独一个桶累计，避免与主流程的按 message id 去重互相污染
-                subagentUsage = combineUsage(subagentUsage, customEvent.usage);
-                usage = recomputeUsage();
+                subagentInputTokens += Math.max(
+                  0,
+                  Math.floor(customEvent.usage.inputTokens || 0)
+                );
+                subagentCachedInputTokens += Math.max(
+                  0,
+                  Math.floor(customEvent.usage.cachedInputTokens || 0)
+                );
+                subagentOutputTokens += Math.max(
+                  0,
+                  Math.floor(customEvent.usage.outputTokens || 0)
+                );
+                // 并行子代理仅合并 Token 与缓存命中统计，不混入主 Agent 的解码耗时，保持主链路 tok/s 口径纯净
+                usageAccumulator.addAggregated(customEvent.usage, {
+                  includeTiming: false,
+                });
+                emitUsageMetadata();
               }
               continue;
             }
@@ -591,28 +651,23 @@ export function createUnifiedAgentUiStream({
 
             const stepUsage = provider.extractMessageUsage(chunk);
             if (stepUsage) {
-              const normalizedUsage: UsageInfo = {
-                inputTokens: stepUsage.inputTokens,
-                outputTokens: stepUsage.outputTokens,
-                totalTokens: stepUsage.totalTokens,
-              };
-              const chunkMessageId =
+              const stepTiming = provider.extractMessageTiming(chunk);
+              // 同一条 message 的 usage 可能被重复上报（chunk 重放 / resume 回放）：
+              // 值与上一次完全相同则跳过，避免同一份用量被累加两次。
+              const chunkId =
                 typeof chunk.id === "string" && chunk.id ? chunk.id : "";
-              if (chunkMessageId) {
-                // 同一 message 的 usage 是累计值：以最新一次上报为准（去重）
-                usageByMessageId.set(chunkMessageId, normalizedUsage);
-              } else {
-                // 无稳定 message id 时保守去重：与上一次上报完全相同则跳过（重放），否则累加
-                const signature = `${normalizedUsage.inputTokens}:${normalizedUsage.outputTokens}:${normalizedUsage.totalTokens}`;
-                if (signature !== anonymousUsageSignature) {
-                  anonymousUsageSignature = signature;
-                  anonymousUsage = combineUsage(
-                    anonymousUsage,
-                    normalizedUsage
-                  );
+              const usageSignature = `${stepUsage.inputTokens}:${stepUsage.outputTokens}:${stepUsage.totalTokens}:${stepUsage.cachedInputTokens}`;
+              const isReplay =
+                Boolean(chunkId) &&
+                lastUsageSignatureByMessageId.get(chunkId) === usageSignature;
+              if (!isReplay) {
+                if (chunkId) {
+                  lastUsageSignatureByMessageId.set(chunkId, usageSignature);
+                }
+                if (usageAccumulator.addStep(stepUsage, stepTiming)) {
+                  emitUsageMetadata();
                 }
               }
-              usage = recomputeUsage();
             }
 
             if (node === "agent") {
@@ -691,7 +746,7 @@ export function createUnifiedAgentUiStream({
               model: modelId,
               threadId,
               ...(turnMode ? { turnMode } : {}),
-              ...(usage ? { usage } : {}),
+              ...usageMetadataField(),
             },
           });
           return;
@@ -718,6 +773,7 @@ export function createUnifiedAgentUiStream({
           });
         }
 
+        const finalUsage = buildUsageSnapshot();
         writer.write({
           type: "finish",
           finishReason: "stop",
@@ -725,7 +781,7 @@ export function createUnifiedAgentUiStream({
             model: modelId,
             threadId,
             ...(turnMode ? { turnMode } : {}),
-            ...(usage ? { usage } : {}),
+            ...(finalUsage ? { usage: finalUsage } : {}),
           },
         });
       } catch (err) {
@@ -743,7 +799,7 @@ export function createUnifiedAgentUiStream({
               model: modelId,
               threadId,
               ...(turnMode ? { turnMode } : {}),
-              ...(usage ? { usage } : {}),
+              ...usageMetadataField(),
             },
           });
           return;

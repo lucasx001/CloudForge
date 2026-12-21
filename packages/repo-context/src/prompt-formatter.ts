@@ -115,6 +115,72 @@ export function formatSubagentRepoContextBrief(
   return wrapRepoContextReminder(sections.join("\n\n"));
 }
 
+export interface RehydratedRepoContextParams {
+  index: RepoContextIndex | null;
+  rootDigest?: string;
+  loadedSkills?: Iterable<string>;
+  maxRootChars?: number;
+}
+
+/**
+ * Build a compact, deterministic repo-context reminder block for rehydration
+ * right after context compaction. Preserves root conventions, available skills,
+ * and previously loaded skill names without re-injecting bulky historical turns.
+ */
+export function formatRehydratedRepoContextMessage(
+  params: RehydratedRepoContextParams,
+): string {
+  const { index, rootDigest, loadedSkills, maxRootChars = 12_000 } = params;
+  if (!index && !rootDigest?.trim()) return "";
+
+  const sections: string[] = [];
+
+  if (rootDigest && rootDigest.trim()) {
+    const trimmed = rootDigest.trim();
+    const capped =
+      trimmed.length > maxRootChars
+        ? `${trimmed.slice(0, maxRootChars)}\n\n...（已截断，完整规范请用 read_file 读取对应根文档）`
+        : trimmed;
+    sections.push(`## 仓库根级规范（压缩后重注水）\n${capped}`);
+  } else if (index && index.rootInstructions.length > 0) {
+    const paths = index.rootInstructions.map((d) => `- \`${d.path}\``).join("\n");
+    sections.push(
+      `## 仓库根级规范文件\n如需核对详细约定，请用 \`read_file\` 查阅：\n${paths}`,
+    );
+  }
+
+  const loadedList = loadedSkills
+    ? Array.from(new Set(Array.from(loadedSkills).filter(Boolean)))
+    : [];
+  if (loadedList.length > 0) {
+    sections.push(
+      `## 此前已加载的 Skills\n以下 Skill 在压缩前曾加载过，若当前任务仍依赖其细分规则，请再次调用 \`load_skill\` 查阅：\n${loadedList.map((s) => `- \`${s}\``).join("\n")}`,
+    );
+  }
+
+  if (index && index.skills.length > 0) {
+    const skillLines = index.skills.map((skill) => {
+      const desc = skill.description?.trim()
+        ? ` — ${skill.description.trim().slice(0, 120)}`
+        : "";
+      return `- \`${skill.name}\`${desc}`;
+    });
+    sections.push(`## 可用仓库 Skills 目录\n${skillLines.join("\n")}`);
+  }
+
+  if (
+    index &&
+    (index.nestedInstructions.length > 0 || index.pathScopedRules.length > 0)
+  ) {
+    sections.push(
+      "## 子目录规范与路径级规则\n压缩已重置路径注入状态；后续调用 `read_file` / `edit_file` / `write_file` 访问对应目录时，系统会自动重新注入匹配的子目录规范与 `.claude/rules`。",
+    );
+  }
+
+  if (sections.length === 0) return "";
+  return wrapRepoContextReminder(sections.join("\n\n"));
+}
+
 /**
  * Convert a `RepoContextIndex` plus runtime loaded/applied sets into a
  * compact frontend-safe summary for streaming and workbench UI display.

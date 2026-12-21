@@ -48,6 +48,14 @@ import {
   getSubagentRoleModeGuardError,
 } from "@/lib/code-agent/tools";
 import { getLangGraphCheckpointer } from "@cloudforge/db/checkpointer";
+import { listReadyThreadAttachments } from "@cloudforge/db";
+import {
+  DEFAULT_BASE_OVERHEAD_TOKENS,
+  estimateMessagesTokens,
+  isContextOverflowError,
+  resolveCompactionThresholds,
+  resolveEffectiveContextWindow,
+} from "@cloudforge/llm/context-budget";
 import { extractMessageText } from "@cloudforge/llm/message-utils";
 import {
   cleanTextAcrossProviders,
@@ -71,16 +79,33 @@ import {
   isVirtualAttachmentPath,
   truncateOutput,
 } from "@cloudforge/sandbox/types";
+import { VIRTUAL_ATTACHMENTS_PREFIX } from "@/lib/attachments/types";
+import type { CompactionCardData, ContextStatusData } from "@/lib/chat/types";
+import {
+  CompactionStateSchema,
+  type CompactionState,
+  type CompactionTrigger,
+  buildCompactionCardData,
+  buildRehydratedPrefix,
+  estimateEffectiveContextStatus,
+  extractDeterministicFileLists,
+  findCompactionCutPoint,
+  generateCompactionSummary,
+  projectMessagesForLlm,
+  shouldTriggerAutoCompaction,
+} from "@/lib/unified-agent/compaction";
 import {
   MAX_SUBAGENTS_PER_BATCH,
   type PendingSubagentCall,
   RepoContextIndexSchema,
+  type SubagentLifecycleEvent,
   type SubagentParentCustomEvent,
   formatLoadedSkillOutput,
+  resolveMaxSubagentsPerTurn,
   runSubagentBatch,
 } from "@/lib/unified-agent/subagent-graph";
 
-export type SlashCommand = "plan" | "subagent";
+export type SlashCommand = "plan" | "subagent" | "compact";
 export type AgentTurnMode = "agent" | "plan";
 
 // 按「Agent 执行轮次」计步（同一轮并行调用多个工具仅计 1 轮），可通过环境变量覆盖
@@ -280,6 +305,7 @@ export type UnifiedAgentCustomEvent =
         | "thinking"
         | "planning"
         | "coding"
+        | "compacting"
         | "collecting_diff"
         | "warning"
         | "awaiting_clarification"
@@ -287,6 +313,14 @@ export type UnifiedAgentCustomEvent =
         | "awaiting_approval"
         | "publishing";
       message: string;
+    }
+  | {
+      type: "context_compacted";
+      data: CompactionCardData;
+    }
+  | {
+      type: "context_status";
+      data: ContextStatusData;
     }
   | {
       type: "repo_context_ready";
@@ -343,11 +377,22 @@ const PendingSubagentCallSchema = z.object({
   scopePaths: z.array(z.string()).default(() => []),
   modelTier: SubagentModelTierSchema.optional(),
   skills: z.array(z.string()).default(() => []),
+  planStepIndex: z.number().int().min(1).max(12).optional(),
 });
 
 const ChangedFileSchema = z.object({
   status: z.string(),
   path: z.string(),
+});
+
+const CurrentPlanStateSchema = z.object({
+  title: z.string(),
+  steps: z.array(
+    z.object({
+      title: z.string(),
+      status: z.enum(["pending", "in_progress", "completed"]),
+    })
+  ),
 });
 
 const PendingQuestionStateSchema = z.object({
@@ -382,9 +427,18 @@ const UnifiedAgentState = new StateSchema({
   // 本轮请求控制
   turnInput: z.string().default(""),
   turnAttachmentIds: z.array(z.string()).default(() => []),
-  slashCommand: z.enum(["none", "plan", "subagent"]).default("none"),
+  slashCommand: z.enum(["none", "plan", "subagent", "compact"]).default("none"),
   turnMode: z.enum(["agent", "plan"]).default("agent"),
   subagentCommandActive: z.boolean().default(false),
+  activeModel: z.string().default(""),
+
+  // 非破坏性上下文压缩单指针状态
+  compaction: CompactionStateSchema.nullable().default(null),
+  workspaceTreePreview: z.string().default(""),
+  pendingCompactTrigger: z
+    .enum(["none", "manual", "auto", "overflow"])
+    .default("none"),
+  overflowCompactionRetried: z.boolean().default(false),
 
   // /plan 模式产物（implement.md）
   planTitle: z.string().default(""),
@@ -393,13 +447,18 @@ const UnifiedAgentState = new StateSchema({
   planSubmitted: z.boolean().default(false),
   planNudgeCount: z.number().default(0),
 
+  // Agent 编码模式实时执行计划（update_plan 持久化，跨中断恢复保留，新回合重置）
+  currentPlan: CurrentPlanStateSchema.nullable().default(null),
+  planLastUpdatedStep: z.number().default(0),
+
   // 主动提问挂起态（tools -> ask_user 节点交接）
   pendingQuestion: PendingQuestionStateSchema.nullable().default(null),
 
-  // 子代理委派队列（tools -> run_subagents 节点交接）
+  // 子代理委派队列（tools -> run_subagents 节点交接）与本轮累计派发计数
   pendingSubagentCalls: z
     .array(PendingSubagentCallSchema)
     .default(() => []),
+  subagentCountInTurn: z.number().default(0),
 
   // 云端工作区状态
   repoUrl: z.string().default(""),
@@ -473,7 +532,7 @@ const UNIFIED_SYSTEM_PROMPT = [
   "3. 明确的小 Bug 修复、文案补充或局部代码改动：先阅读相关代码确认上下文，再使用 `edit_file` / `write_file` 精准最小改动，必要时通过 `run_command` 验证，最后汇总结果。",
   "4. 较复杂的需求、多文件重构或新功能开发：",
   "   - 如果需求存在不明确之处、关键边界条件缺失或存在多种合理的技术/交互方案，**先调用 `ask_user_question` 主动向用户提问，并给出清晰的 A、B、C 等候选选项**，待用户反馈后再继续。",
-  "   - 在动手改代码前，先调用 `update_plan` 制定简洁的分步执行计划（3~6 步），并在执行过程中随进度更新各步骤状态（`pending` → `in_progress` → `completed`）。",
+  "   - 在动手改代码前，先调用 `update_plan` 制定简洁的分步执行计划（通常 3~8 步，最多 12 步），并将当前立即要执行的步骤标为 `in_progress`（普通单线编码时同一时刻保持最多 1 个 `in_progress`）。`update_plan` 不消耗步数预算，可与 `read_file` / `edit_file` / `run_command` 在同一轮并行调用：每完成并核验一步立即更新为 `completed` 并推进下一步，输出最终总结前务必将全部已完成步骤更新为 `completed`。",
   "   - 逐步实施代码改动，完成后运行可用的 typecheck / lint / test 验证并自检 `git_diff`。",
   "5. Agent 编码模式约束：",
   "   - 修改任何现有文件前务必先用 `read_file` 核对内容；优先用 `edit_file` 局部修改，保持原有风格。",
@@ -504,6 +563,11 @@ const UNIFIED_SYSTEM_PROMPT = [
   "  1. **用户明确要求（最高优先级）**：当用户使用 `/subagent` 命令，或在自然语言中明确说「使用 subagent / 子代理 / 并行分派」来完成任务时，你**必须**响应用户意图，先最多用 1~2 步快速确认目录边界（如已明确可直接派发），随后将核心调研/审查/编码/验证任务拆解并调用 `delegate_subagent` 委派执行。",
   "  2. **自主判断（中优先级）**：即使用户未显式提及，当任务涉及同时调研 2~4 个独立模块、隔离大范围代码搜索以免撑爆主上下文、或需要“实现 + 独立验证”分离时，可自主使用 `delegate_subagent`（在 `/plan` 模式下也鼓励并行派发多个 `explore` / `reviewer` 子代理）。",
   "  3. **轻量任务直接执行**：仅读取 1~2 个文件、简单问答或局部小修改，且用户未要求使用子代理时，直接调用常规工具完成，避免额外开销。",
+  "- 拆解与预算规范（关键）：",
+  "  1. **控制粒度与总量**：优先按子系统/职责合并为 **2~4 个粗粒度、边界互不重叠的子任务**（单批最多 4 个，单轮总计有严格数量上限，严禁按单个文件或细碎问题派发 8~10 个子代理）。",
+  "  2. **任务边界清晰可收敛**：每个子代理拥有有限工具轮次，务必通过 `scopePaths` 与明确的验收问题限定范围，不要把「全仓通读」或「端到端全部改造」笼统丢给单个子代理。",
+  "  3. **避免接力重试雪崩**：若某子代理因触碰轮次上限只返回了部分结果，优先复用其已有结论，对少量遗留缺口由主 Agent 直接读取或补齐，不要盲目重复派发新一轮多个子代理。",
+  "  4. **与 `update_plan` 实时联动**：在 Agent 编码模式下使用子代理协作完成复杂任务时，先调用 `update_plan` 列出有序步骤，并在每次调用 `delegate_subagent` 时填写对应的 `planStepIndex`（从 1 开始）；系统会在子代理实际启动时自动将对应步骤置为 `in_progress`、顺利完成时自动置为 `completed` 并实时更新前端卡片。由主 Agent 亲自执行的整合、收尾或未绑定步骤仍需调用 `update_plan` 及时同步。",
   "",
   "### 仓库规范与 Agent Skills 遵循机制",
   "- 严格遵守工作区就绪时注入的根级规范（`AGENTS.md` / `CLAUDE.md` 等），以及读取或编辑文件时工具返回的 `<system-reminder source=\"cloudforge-repo-context\">` 子目录规范与路径级规则。",
@@ -521,8 +585,9 @@ const SUBAGENT_COMMAND_ENTRY_REMINDER = [
   "[系统提示：用户通过 /subagent 命令显式启用了子代理协作模式]",
   "本轮你必须作为协调者（Orchestrator）工作：",
   "1. 如需摸清目录或文件边界，最多先用 1~2 步只读工具快速定位；若范围已经清晰，可直接派发；",
-  "2. 将核心调研、评审、编码或验证工作拆解为 1~4 个职责清晰、自包含的子任务，调用 `delegate_subagent` 委派执行（相互独立的 `explore` / `reviewer` 任务请在同一步并发发出多个调用）；",
-  "3. 不要跳过子代理亲自包揽全部代码扫描或修改；待所有子代理返回结构化报告后，由你负责整合汇总、补充衔接处理并向用户输出最终答复。",
+  "2. 若任务包含多个阶段，先（或同轮）调用 `update_plan` 列出有序执行步骤，随后将核心调研、评审、编码或验证工作按子系统/职责合并拆解为 **2~4 个职责清晰、互不重叠、自包含的子任务**，调用 `delegate_subagent` 委派执行并**传入对应的 `planStepIndex`（从 1 开始）**以便实时自动更新计划进度（相互独立的 `explore` / `reviewer` 任务请在同一步并发发出；严禁过度切分或无休止分波派发超过本轮预算）；",
+  "3. 每个子代理都必须给出精准的 `scopePaths` 与可收敛的目标清单，避免其在大范围扫描中触碰轮次上限；",
+  "4. 不要跳过子代理亲自包揽全部代码扫描或修改；待子代理返回结构化报告后，由你负责整合汇总、补齐少量遗留细节并同步更新剩余 `update_plan` 步骤后向用户输出最终答复。",
 ].join("\n");
 
 const PLAN_SYNTHESIS_TAIL_REMINDER = [
@@ -717,6 +782,73 @@ function appendTailReminder(
   ];
 }
 
+function formatUpdatePlanToolReply(steps: AgentPlanStep[]): string {
+  const total = steps.length;
+  const completed = steps.filter((s) => s.status === "completed").length;
+  if (total > 0 && completed === total) {
+    return `已更新任务执行计划（已完成 ${completed}/${total} 步，全部步骤已完成）。`;
+  }
+  const activeLabels = steps
+    .map((s, idx) =>
+      s.status === "in_progress" ? `${idx + 1}. ${s.title}` : null
+    )
+    .filter((label): label is string => Boolean(label));
+  if (activeLabels.length > 0) {
+    return `已更新任务执行计划（已完成 ${completed}/${total} 步；当前进行中：${activeLabels.join("、")}）。`;
+  }
+  return `已更新任务执行计划（已完成 ${completed}/${total} 步）。`;
+}
+
+function formatCurrentPlanReminder(plan: {
+  title: string;
+  steps: AgentPlanStep[];
+}): string {
+  const total = plan.steps.length;
+  if (total === 0) return "";
+  const completed = plan.steps.filter((s) => s.status === "completed").length;
+  if (completed === total) return "";
+
+  const lines = [
+    `[计划进度同步提醒] 当前执行计划「${plan.title || "执行计划"}」（已完成 ${completed}/${total} 步）：`,
+    ...plan.steps.map((s, idx) => `${idx + 1}. [${s.status}] ${s.title}`),
+    "若当前步骤已完成或已切换到下一步，请在本轮工具调用中顺带调用 `update_plan` 同步进度（可与读写/命令工具同轮并行调用，不消耗步数预算）；所有改动与验证完成后请务必将全部已完成步骤更新为 `completed` 再输出最终总结。",
+  ];
+  return lines.join("\n");
+}
+
+function formatSubagentPlanSyncNotice(
+  plan: { title: string; steps: AgentPlanStep[] },
+  autoSynced: boolean
+): string {
+  const total = plan.steps.length;
+  if (total === 0) return "";
+  const completed = plan.steps.filter((s) => s.status === "completed").length;
+  if (completed === total) {
+    return autoSynced
+      ? `\n\n[计划进度已自动同步] 当前执行计划「${plan.title || "执行计划"}」全部 ${total}/${total} 步已自动更新为 completed。`
+      : "";
+  }
+
+  const stepLines = plan.steps.map(
+    (s, idx) => `${idx + 1}. [${s.status}] ${s.title}`
+  );
+  if (autoSynced) {
+    return [
+      "",
+      `[计划进度已自动同步] 当前执行计划「${plan.title || "执行计划"}」（已完成 ${completed}/${total} 步）：`,
+      ...stepLines,
+      "后续派发子代理时请继续填写对应的 `planStepIndex`；由主 Agent 亲自执行的整合/验证或因上限未自动勾选的步骤，请调用 `update_plan` 及时更新。",
+    ].join("\n");
+  }
+
+  return [
+    "",
+    `[计划进度同步提醒] 当前执行计划「${plan.title || "执行计划"}」（已完成 ${completed}/${total} 步）：`,
+    ...stepLines,
+    "本批次子代理未触发计划自动勾选（未填写 `planStepIndex` 或有子代理失败/触碰轮次上限）。请根据以上报告调用 `update_plan` 更新步骤进度，后续派发子代理时请填写对应的 `planStepIndex`（从 1 开始）。",
+  ].join("\n");
+}
+
 function normalizeQuestionList(
   rawArgs: Record<string, unknown>,
   fallbackPrefix: string
@@ -856,14 +988,36 @@ function formatClarificationAnswersForModel(
 }
 
 // ============================================================
-// 1. 回合初始化节点（处理普通输入或内置 /plan 命令）
+// 1. 回合初始化节点（处理普通输入或内置 /plan /subagent /compact 命令）
 // ============================================================
 async function prepareTurnNode(
   state: typeof UnifiedAgentState.State,
   config?: LangGraphRunnableConfig
 ) {
   const threadId = getThreadId(config);
+  const configurable = (config?.configurable ?? {}) as UnifiedAgentConfigurable;
+  const activeModel = resolveLlmModel(configurable.model);
   const input = state.turnInput.trim();
+
+  // 手动 `/compact [可选保留重点]`：免启动 E2B 沙箱，不重置正在进行中的任务/Diff 状态，直接路由至 compact_context
+  if (state.slashCommand === "compact") {
+    const commandDisplay = input ? `/compact ${input}` : "/compact";
+    return {
+      turnAttachmentIds: [],
+      activeModel,
+      pendingCompactTrigger: "manual" as const,
+      overflowCompactionRetried: false,
+      messages: [
+        new HumanMessage({
+          content: commandDisplay,
+          additional_kwargs: {
+            cloudforge_compact_command: true,
+          },
+        }),
+      ],
+    };
+  }
+
   const attachmentIds = Array.isArray(state.turnAttachmentIds)
     ? state.turnAttachmentIds.filter((id) => Boolean(id?.trim()))
     : [];
@@ -952,9 +1106,13 @@ async function prepareTurnNode(
 
   return {
     turnAttachmentIds: [],
+    activeModel,
+    pendingCompactTrigger: "none" as const,
+    overflowCompactionRetried: false,
     turnMode: nextTurnMode,
     subagentCommandActive: isSubagentCommand,
     pendingSubagentCalls: [],
+    subagentCountInTurn: 0,
     hintedSkillNamesInTurn: [],
     stepCount: 0,
     toolCallCount: 0,
@@ -963,6 +1121,8 @@ async function prepareTurnNode(
     mutatedInTurn: false,
     planSubmitted: false,
     planNudgeCount: 0,
+    currentPlan: null,
+    planLastUpdatedStep: 0,
     pendingQuestion: null,
     decision: "pending" as const,
     lastSummary: "",
@@ -997,6 +1157,13 @@ function didMutatingToolSucceed(toolName: string, output: string): boolean {
  * 中显示，避免沙箱重建期间被并发的子代理 / diff 收集当作未跟踪文件计入 changedFiles。
  */
 const RESTORE_PATCH_PATH = ".git/.cloudforge-restore.patch";
+
+function routeAfterPrepareTurn(state: typeof UnifiedAgentState.State): string {
+  if (state.slashCommand === "compact") {
+    return "compact_context";
+  }
+  return "ensure_workspace";
+}
 
 /**
  * 当原云端沙箱因超时被 E2B 释放并自动重建后，尝试将检查点中保存的 Unified Diff 恢复到新沙箱中。
@@ -1286,12 +1453,14 @@ async function ensureWorkspaceNode(
 
   if (needsInitialDiscovery) {
     const appendedMessages: BaseMessage[] = [];
+    let nextTreePreview = state.workspaceTreePreview;
     if (isInitialNote) {
       const initialFiles = await live.session.listFiles(".", 2);
       const treePreview =
         initialFiles.length > 0
           ? initialFiles.slice(0, 80).join("\n")
           : "（仓库为空）";
+      nextTreePreview = treePreview;
 
       appendedMessages.push(
         new HumanMessage(
@@ -1356,6 +1525,7 @@ async function ensureWorkspaceNode(
 
     return {
       ...baseUpdate,
+      workspaceTreePreview: nextTreePreview,
       repoContext: nextIndex,
       repoContextDigest: nextDigest,
       repoContextStale: false,
@@ -1434,6 +1604,259 @@ async function ensureWorkspaceNode(
   };
 }
 
+function routeAfterEnsureWorkspace(
+  state: typeof UnifiedAgentState.State
+): string {
+  const { shouldCompact } = shouldTriggerAutoCompaction({
+    messages: state.messages,
+    compaction: state.compaction,
+    modelId: state.activeModel || undefined,
+  });
+  return shouldCompact ? "compact_context" : "agent";
+}
+
+// ============================================================
+// 2.5 非破坏性上下文压缩节点（手动 /compact + 自动高水位 + 溢出急救）
+// ============================================================
+async function compactContextNode(
+  state: typeof UnifiedAgentState.State,
+  config?: LangGraphRunnableConfig
+) {
+  const threadId = getThreadId(config);
+  const configurable = (config?.configurable ?? {}) as UnifiedAgentConfigurable;
+  const { provider, modelId } = resolveLlmTarget(
+    configurable.model || state.activeModel || undefined
+  );
+
+  const trigger: CompactionTrigger =
+    state.slashCommand === "compact"
+      ? "manual"
+      : state.pendingCompactTrigger !== "none"
+        ? state.pendingCompactTrigger
+        : "auto";
+  const focusInstruction =
+    trigger === "manual" ? state.turnInput.trim() || undefined : undefined;
+
+  const contextWindow = resolveEffectiveContextWindow(modelId);
+  const thresholds = resolveCompactionThresholds(contextWindow);
+  const beforeStatus = estimateEffectiveContextStatus({
+    messages: state.messages,
+    compaction: state.compaction,
+    modelId,
+  });
+
+  const keepRecentTokens =
+    trigger === "manual"
+      ? thresholds.manualKeepRecentTokens
+      : trigger === "overflow"
+        ? Math.max(1_024, Math.floor(thresholds.manualKeepRecentTokens * 0.5))
+        : thresholds.autoKeepRecentTokens;
+
+  const cut = findCompactionCutPoint({
+    messages: state.messages,
+    compaction: state.compaction,
+    keepRecentTokens,
+    trigger,
+  });
+
+  if (!cut.canCompact) {
+    config?.writer?.({
+      type: "context_status",
+      data: beforeStatus,
+    } satisfies UnifiedAgentCustomEvent);
+
+    if (trigger === "manual") {
+      const skippedCard = buildCompactionCardData({
+        trigger: "manual",
+        skipped: true,
+        skipReason: cut.skipReason || "当前上下文占用较低，暂无需压缩。",
+        tokensBefore: beforeStatus.contextTokens,
+        tokensAfter: beforeStatus.contextTokens,
+        contextWindow,
+        compactedMessageCount: 0,
+        keptMessageCount: cut.keptMessages.length,
+        summary: "",
+        focusInstruction,
+        readFiles: state.compaction?.readFiles ?? [],
+        modifiedFiles: state.compaction?.modifiedFiles ?? [],
+        compactionCount: state.compaction?.compactionCount ?? 0,
+        compactedAt: Date.now(),
+      });
+
+      config?.writer?.({
+        type: "context_compacted",
+        data: skippedCard,
+      } satisfies UnifiedAgentCustomEvent);
+
+      return {
+        pendingCompactTrigger: "none" as const,
+        messages: [
+          new AIMessage({
+            content: "",
+            additional_kwargs: {
+              cloudforge_compaction: skippedCard,
+            },
+          }),
+        ],
+      };
+    }
+
+    return {
+      pendingCompactTrigger: "none" as const,
+    };
+  }
+
+  const pct = Math.min(999, Math.round(beforeStatus.usageRatio * 100));
+  config?.writer?.({
+    type: "status",
+    phase: "compacting",
+    message:
+      trigger === "manual"
+        ? `正在压缩历史上下文（当前约 ${Math.round(beforeStatus.contextTokens / 1000)}k / ${Math.round(contextWindow / 1000)}k tokens）...`
+        : trigger === "overflow"
+          ? "检测到上下文窗口溢出，正在自动紧急压缩历史后重试..."
+          : `上下文占用已达 ${pct}%（${Math.round(beforeStatus.contextTokens / 1000)}k / ${Math.round(contextWindow / 1000)}k），正在自动压缩历史上下文...`,
+  } satisfies UnifiedAgentCustomEvent);
+
+  const { readFiles, modifiedFiles } = extractDeterministicFileLists(
+    cut.messagesToSummarize,
+    state.compaction?.readFiles ?? [],
+    state.compaction?.modifiedFiles ?? []
+  );
+
+  const readyAttachmentRows = await listReadyThreadAttachments(threadId).catch(
+    () => []
+  );
+  const attachmentManifest = readyAttachmentRows.map((row) => ({
+    filename: row.filename,
+    sandboxPath: `${VIRTUAL_ATTACHMENTS_PREFIX}/${row.sandbox_rel_path}`,
+    category: row.category,
+    ...(row.meta_label ? { metaLabel: row.meta_label } : {}),
+  }));
+
+  const summary = await generateCompactionSummary({
+    provider,
+    modelId,
+    messagesToSummarize: cut.messagesToSummarize,
+    prevSummary: state.compaction?.summary,
+    focusInstruction,
+    isSplitTurn: cut.isSplitTurn,
+    readFiles,
+    modifiedFiles,
+    summarizerInputBudgetTokens: thresholds.summarizerInputBudgetTokens,
+    cacheKey: state.repoFullName || threadId,
+    config,
+  });
+
+  const nextCompactionCount = (state.compaction?.compactionCount ?? 0) + 1;
+  const compactedAt = Date.now();
+  const rehydratedPrefix = buildRehydratedPrefix({
+    summary,
+    trigger,
+    compactionCount: nextCompactionCount,
+    focusInstruction,
+    readFiles,
+    modifiedFiles,
+    repoFullName: state.repoFullName,
+    baseBranch: state.baseBranch,
+    workBranch: state.workBranch,
+    workspaceTreePreview: state.workspaceTreePreview,
+    repoContext: state.repoContext,
+    repoContextDigest: state.repoContextDigest,
+    loadedSkillNames: state.loadedSkillNames,
+    currentPlan: state.currentPlan,
+    planDoc: state.planDoc,
+    attachments: attachmentManifest,
+  });
+
+  const prefixMessage = new HumanMessage({
+    content: rehydratedPrefix,
+    additional_kwargs: {
+      cloudforge_internal: true,
+      cloudforge_compacted_prefix: true,
+    },
+  });
+  const tokensAfter =
+    DEFAULT_BASE_OVERHEAD_TOKENS +
+    estimateMessagesTokens([prefixMessage, ...cut.keptMessages]);
+
+  const nextCompaction: CompactionState = {
+    summary,
+    firstKeptMessageId: cut.firstKeptMessageId,
+    firstKeptMessageIndex: cut.firstKeptMessageIndex,
+    rehydratedPrefix,
+    tokensBefore: beforeStatus.contextTokens,
+    tokensAfter,
+    trigger,
+    compactionCount: nextCompactionCount,
+    readFiles,
+    modifiedFiles,
+    compactedAt,
+    ...(focusInstruction ? { focusInstruction } : {}),
+  };
+
+  const cardData = buildCompactionCardData({
+    trigger,
+    tokensBefore: beforeStatus.contextTokens,
+    tokensAfter,
+    contextWindow,
+    compactedMessageCount: cut.messagesToSummarize.length,
+    keptMessageCount: cut.keptMessages.length,
+    summary,
+    focusInstruction,
+    readFiles,
+    modifiedFiles,
+    compactionCount: nextCompactionCount,
+    compactedAt,
+  });
+
+  const markerMessage = new AIMessage({
+    content: "",
+    additional_kwargs: {
+      cloudforge_compaction: cardData,
+    },
+  });
+
+  config?.writer?.({
+    type: "context_compacted",
+    data: cardData,
+  } satisfies UnifiedAgentCustomEvent);
+
+  const afterStatus: ContextStatusData = {
+    contextTokens: tokensAfter,
+    contextWindow,
+    usageRatio:
+      contextWindow > 0
+        ? Math.round((tokensAfter / contextWindow) * 10_000) / 10_000
+        : 0,
+    compactionCount: nextCompactionCount,
+    lastCompactedAt: compactedAt,
+    source: "estimated",
+  };
+
+  config?.writer?.({
+    type: "context_status",
+    data: afterStatus,
+  } satisfies UnifiedAgentCustomEvent);
+
+  return {
+    compaction: nextCompaction,
+    // 重置路径注入记录：压缩后若重新读写子目录文件，自动重新注入匹配的子目录规范与 .claude/rules
+    injectedInstructionPaths: [],
+    pendingCompactTrigger: "none" as const,
+    messages: [markerMessage],
+  };
+}
+
+function routeAfterCompactContext(
+  state: typeof UnifiedAgentState.State
+): string {
+  if (state.slashCommand === "compact") {
+    return END;
+  }
+  return "agent";
+}
+
 // ============================================================
 // 3. 统一自主 Agent 思考与决策节点
 // ============================================================
@@ -1485,25 +1908,55 @@ async function agentNode(
   const { provider, modelId } = resolveLlmTarget(configurable.model);
 
   // 动态轮次提醒仅在关键里程碑 / 边界触发，并注入消息尾部（绝不污染 SystemMessage）
-  const tailReminder = isPlanMode
-    ? forcePlanSubmission
-      ? "[探索轮次已达上限] 你已完成充分的代码调研，现在请立即调用 `submit_plan` 工具提交完整的 Markdown `implement.md` 规划文档（与用户提问语言一致，涵盖背景目标、现有代码分析、详细实施方案、涉及文件清单、验证与测试计划、风险与注意事项），不要再调用其他只读探测工具。"
-      : remainingSteps === 3
-        ? `[轮次提醒] 当前已执行 ${state.stepCount}/${state.maxSteps} 轮探索（剩余 ${remainingSteps} 轮）。请尽快收尾调研，直接调用 \`submit_plan\` 提交完整的 Markdown \`implement.md\` 文档（与用户提问语言一致）。`
-        : ""
-    : remainingSteps === 0
-      ? "[工具轮次已达上限] 当前已达到本轮工具调用上限，请不再调用任何工具，直接基于前面已读取的真实代码与执行结果，使用与用户提问一致的语言输出清晰简洁的 Markdown 最终总结。"
-      : state.subagentCommandActive &&
-          state.stepCount >= 1 &&
-          state.stepCount <= 2
-        ? "[/subagent 委派提醒] 你已完成了初步目录定位，现在请立即调用 `delegate_subagent` 将核心任务拆解派发给子代理执行，而不是继续亲自逐个读取或修改文件。"
-        : remainingSteps === 5 && state.stepCount > 0
-          ? `[轮次提醒] 当前已执行 ${state.stepCount}/${state.maxSteps} 轮工具调用（剩余 ${remainingSteps} 轮）。请优先收尾核心改动、运行必要的 typecheck / test 验证并检查 git_diff，避免在上限前遗留未完成修改。`
-          : "";
+  const tailReminders: string[] = [];
+  if (isPlanMode) {
+    if (forcePlanSubmission) {
+      tailReminders.push(
+        "[探索轮次已达上限] 你已完成充分的代码调研，现在请立即调用 `submit_plan` 工具提交完整的 Markdown `implement.md` 规划文档（与用户提问语言一致，涵盖背景目标、现有代码分析、详细实施方案、涉及文件清单、验证与测试计划、风险与注意事项），不要再调用其他只读探测工具。"
+      );
+    } else if (remainingSteps === 3) {
+      tailReminders.push(
+        `[轮次提醒] 当前已执行 ${state.stepCount}/${state.maxSteps} 轮探索（剩余 ${remainingSteps} 轮）。请尽快收尾调研，直接调用 \`submit_plan\` 提交完整的 Markdown \`implement.md\` 文档（与用户提问语言一致）。`
+      );
+    }
+  } else if (remainingSteps === 0) {
+    tailReminders.push(
+      "[工具轮次已达上限] 当前已达到本轮工具调用上限，请不再调用任何工具，直接基于前面已读取的真实代码与执行结果，使用与用户提问一致的语言输出清晰简洁的 Markdown 最终总结。"
+    );
+  } else {
+    if (
+      state.subagentCommandActive &&
+      state.stepCount >= 1 &&
+      state.stepCount <= 2
+    ) {
+      tailReminders.push(
+        "[/subagent 委派提醒] 你已完成了初步目录定位，现在请立即调用 `delegate_subagent` 将核心任务拆解派发给子代理执行，而不是继续亲自逐个读取或修改文件。"
+      );
+    }
+    if (remainingSteps === 5 && state.stepCount > 0) {
+      tailReminders.push(
+        `[轮次提醒] 当前已执行 ${state.stepCount}/${state.maxSteps} 轮工具调用（剩余 ${remainingSteps} 轮）。请优先收尾核心改动、运行必要的 typecheck / test 验证并检查 git_diff，避免在上限前遗留未完成修改。`
+      );
+    }
+    if (
+      state.currentPlan &&
+      state.stepCount - state.planLastUpdatedStep >= 2
+    ) {
+      const planReminder = formatCurrentPlanReminder(state.currentPlan);
+      if (planReminder) {
+        tailReminders.push(planReminder);
+      }
+    }
+  }
+  const tailReminder = tailReminders.join("\n\n");
 
   const baseSystemPrompt =
     configurable.systemPrompt?.trim() || UNIFIED_SYSTEM_PROMPT;
 
+  const projectedHistory = projectMessagesForLlm({
+    messages: state.messages,
+    compaction: state.compaction,
+  });
   // 沙箱重建后 Diff 回放失败：在尾部提醒里明确告知，避免模型假设之前的修改仍然存在。
   // 与其它 tailReminder 一样只在必要时注入，空串不注入以保护 KV Cache 前缀。
   const restoreFailedReminder = state.diffRestoreFailed
@@ -1512,8 +1965,7 @@ async function agentNode(
   const effectiveTailReminder = [tailReminder, restoreFailedReminder]
     .filter(Boolean)
     .join("\n\n");
-
-  const cleanHistory = sanitizeAgentMessages(state.messages);
+  const cleanHistory = sanitizeAgentMessages(projectedHistory);
   const effectiveHistory = effectiveTailReminder
     ? appendTailReminder(cleanHistory, effectiveTailReminder)
     : cleanHistory;
@@ -1523,15 +1975,57 @@ async function agentNode(
   });
 
   // 通过统一的 LlmProvider 抽象层调用底层 AI，agentNode 零感知具体厂商协议细节
-  const finalMessage = await provider.invoke({
-    model: modelId,
-    systemPrompt: baseSystemPrompt,
-    messages: multimodalHistory,
-    tools,
-    toolChoice: disableToolCalls ? "none" : "auto",
-    cacheKey: state.repoFullName || threadId,
-    config,
+  let finalMessage: AIMessage;
+  try {
+    finalMessage = await provider.invoke({
+      model: modelId,
+      systemPrompt: baseSystemPrompt,
+      messages: multimodalHistory,
+      tools,
+      toolChoice: disableToolCalls ? "none" : "auto",
+      cacheKey: state.repoFullName || threadId,
+      config,
+    });
+  } catch (err) {
+    // 溢出急救：若底层 Provider 返回上下文超限且本步尚未重试，自动路由至 compact_context 紧急压缩后重试
+    if (isContextOverflowError(err) && !state.overflowCompactionRetried) {
+      const thresholds = resolveCompactionThresholds(
+        resolveEffectiveContextWindow(modelId)
+      );
+      const emergencyCut = findCompactionCutPoint({
+        messages: state.messages,
+        compaction: state.compaction,
+        keepRecentTokens: Math.max(
+          1_024,
+          Math.floor(thresholds.manualKeepRecentTokens * 0.5)
+        ),
+        trigger: "overflow",
+      });
+      if (emergencyCut.canCompact) {
+        return {
+          pendingCompactTrigger: "overflow" as const,
+          overflowCompactionRetried: true,
+          ...(recoveredSandboxId
+            ? {
+                sandboxId: recoveredSandboxId,
+                workspaceNotedSandboxId: recoveredSandboxId,
+              }
+            : {}),
+        };
+      }
+    }
+    throw err;
+  }
+
+  const nextContextStatus = estimateEffectiveContextStatus({
+    messages: [...state.messages, finalMessage],
+    compaction: state.compaction,
+    modelId,
   });
+  config?.writer?.({
+    type: "context_status",
+    data: nextContextStatus,
+  } satisfies UnifiedAgentCustomEvent);
 
   const responseText = extractMessageText(finalMessage.content).trim();
   const hasToolCalls =
@@ -1540,6 +2034,8 @@ async function agentNode(
 
   return {
     messages: [finalMessage],
+    activeModel: modelId,
+    overflowCompactionRetried: false,
     ...(recoveredSandboxId
       ? {
           sandboxId: recoveredSandboxId,
@@ -1552,6 +2048,10 @@ async function agentNode(
 }
 
 function routeAfterAgent(state: typeof UnifiedAgentState.State): string {
+  if (state.pendingCompactTrigger === "overflow") {
+    return "compact_context";
+  }
+
   const lastMessage = state.messages[state.messages.length - 1];
   if (
     lastMessage &&
@@ -1624,6 +2124,9 @@ async function toolsNode(
   let planSummary = state.planSummary;
   let planDoc = state.planDoc;
   let planSubmitted = state.planSubmitted;
+  let currentPlan = state.currentPlan;
+  let planLastUpdatedStep = state.planLastUpdatedStep;
+  let updatedPlanInRound = false;
 
   const queuedAskCallIds: string[] = [];
   const queuedQuestions: ClarificationQuestion[] = [];
@@ -1732,22 +2235,27 @@ async function toolsNode(
 
       const title =
         parsed.data.title?.trim() ||
+        currentPlan?.title ||
         state.turnInput.slice(0, 50) ||
         "执行计划";
+      const steps: AgentPlanStep[] = parsed.data.steps.map((s) => ({
+        title: s.title.trim(),
+        status: s.status,
+      }));
+      currentPlan = { title, steps };
+      updatedPlanInRound = true;
+
       config?.writer?.({
         type: "plan_updated",
         title,
-        steps: parsed.data.steps,
+        steps,
       } satisfies UnifiedAgentCustomEvent);
 
-      const completed = parsed.data.steps.filter(
-        (s) => s.status === "completed"
-      ).length;
       toolMessages.push(
         new ToolMessage({
           tool_call_id: callId,
           name: call.name,
-          content: `已更新任务执行计划（已完成 ${completed}/${parsed.data.steps.length} 步）。`,
+          content: formatUpdatePlanToolReply(steps),
         })
       );
       continue;
@@ -1833,12 +2341,26 @@ async function toolsNode(
         continue;
       }
 
+      const maxSubagentsPerTurn = resolveMaxSubagentsPerTurn();
+      const usedInTurn =
+        state.subagentCountInTurn + queuedSubagentCalls.length;
+      if (usedInTurn >= maxSubagentsPerTurn) {
+        toolMessages.push(
+          new ToolMessage({
+            tool_call_id: callId,
+            name: call.name,
+            content: `本轮子代理派发已达上限（共 ${maxSubagentsPerTurn} 个）。请不再派发新的子代理，直接整合已有子代理报告并在主上下文中完成剩余核验或改动。`,
+          })
+        );
+        continue;
+      }
+
       if (queuedSubagentCalls.length >= MAX_SUBAGENTS_PER_BATCH) {
         toolMessages.push(
           new ToolMessage({
             tool_call_id: callId,
             name: call.name,
-            content: `单批次最多同时派发 ${MAX_SUBAGENTS_PER_BATCH} 个子代理，请先等待当前批次完成后再派发其余任务。`,
+            content: `单批次最多同时派发 ${MAX_SUBAGENTS_PER_BATCH} 个子代理（本轮总上限 ${maxSubagentsPerTurn} 个，当前已排队/已派发 ${usedInTurn} 个）。请先整合本批次结果，仅在确实必要时合并剩余任务后再派发，避免过度拆分。`,
           })
         );
         continue;
@@ -1859,6 +2381,9 @@ async function toolsNode(
                 .map((s) => s.trim())
                 .filter(Boolean),
             }
+          : {}),
+        ...(typeof parsed.data.planStepIndex === "number"
+          ? { planStepIndex: parsed.data.planStepIndex }
           : {}),
       });
       continue;
@@ -2092,6 +2617,9 @@ async function toolsNode(
   ) {
     nextStepCount += 1;
   }
+  if (updatedPlanInRound) {
+    planLastUpdatedStep = nextStepCount;
+  }
 
   return {
     messages: toolMessages,
@@ -2108,6 +2636,8 @@ async function toolsNode(
     planSummary,
     planDoc,
     planSubmitted,
+    currentPlan,
+    planLastUpdatedStep,
     pendingQuestion,
     pendingSubagentCalls: queuedSubagentCalls,
     loadedSkillNames: Array.from(loadedSkillSet),
@@ -2129,9 +2659,19 @@ function routeAfterTools(state: typeof UnifiedAgentState.State): string {
   }
   if (state.stepCount >= state.maxSteps) {
     if (state.turnMode === "plan") return "finalize_plan";
-    return "agent";
+    const { shouldCompact } = shouldTriggerAutoCompaction({
+      messages: state.messages,
+      compaction: state.compaction,
+      modelId: state.activeModel || undefined,
+    });
+    return shouldCompact ? "compact_context" : "agent";
   }
-  return "agent";
+  const { shouldCompact } = shouldTriggerAutoCompaction({
+    messages: state.messages,
+    compaction: state.compaction,
+    modelId: state.activeModel || undefined,
+  });
+  return shouldCompact ? "compact_context" : "agent";
 }
 
 // ============================================================
@@ -2205,6 +2745,84 @@ async function runSubagentsNode(
     ...getAllLlmSecrets(),
   ];
 
+  // 若存在当前执行计划（Agent 模式），在子代理实际启动/完成时实时同步对应计划步骤并推送前端
+  const workingPlan: { title: string; steps: AgentPlanStep[] } | null =
+    state.turnMode === "agent" && state.currentPlan
+      ? {
+          title: state.currentPlan.title,
+          steps: state.currentPlan.steps.map((s) => ({ ...s })),
+        }
+      : null;
+
+  let planMutatedBySubagents = false;
+  const boundStepTrackers = new Map<
+    number,
+    { total: number; completedCleanly: number }
+  >();
+  if (workingPlan) {
+    for (const call of calls) {
+      if (typeof call.planStepIndex !== "number") continue;
+      const stepIdx = call.planStepIndex - 1;
+      if (stepIdx < 0 || stepIdx >= workingPlan.steps.length) continue;
+      const prev = boundStepTrackers.get(stepIdx);
+      if (prev) {
+        prev.total += 1;
+      } else {
+        boundStepTrackers.set(stepIdx, { total: 1, completedCleanly: 0 });
+      }
+    }
+  }
+
+  const emitWorkingPlanUpdate = () => {
+    if (!workingPlan) return;
+    config?.writer?.({
+      type: "plan_updated",
+      title: workingPlan.title,
+      steps: workingPlan.steps.map((s) => ({ ...s })),
+    } satisfies UnifiedAgentCustomEvent);
+  };
+
+  const handleSubagentStateChange =
+    workingPlan && boundStepTrackers.size > 0
+      ? (event: SubagentLifecycleEvent) => {
+          if (typeof event.call.planStepIndex !== "number") return;
+          const stepIdx = event.call.planStepIndex - 1;
+          if (stepIdx < 0 || stepIdx >= workingPlan.steps.length) return;
+
+          if (event.kind === "started") {
+            if (workingPlan.steps[stepIdx].status === "pending") {
+              workingPlan.steps[stepIdx] = {
+                ...workingPlan.steps[stepIdx],
+                status: "in_progress",
+              };
+              planMutatedBySubagents = true;
+              emitWorkingPlanUpdate();
+            }
+            return;
+          }
+
+          const tracker = boundStepTrackers.get(stepIdx);
+          if (
+            tracker &&
+            event.result.status === "completed" &&
+            !event.result.hitStepLimit
+          ) {
+            tracker.completedCleanly += 1;
+            if (
+              tracker.completedCleanly >= tracker.total &&
+              workingPlan.steps[stepIdx].status !== "completed"
+            ) {
+              workingPlan.steps[stepIdx] = {
+                ...workingPlan.steps[stepIdx],
+                status: "completed",
+              };
+              planMutatedBySubagents = true;
+              emitWorkingPlanUpdate();
+            }
+          }
+        }
+      : undefined;
+
   const batchResult = await runSubagentBatch({
     calls,
     parentThreadId: threadId,
@@ -2222,42 +2840,78 @@ async function runSubagentsNode(
     parentWriter: config?.writer
       ? (ev) => config.writer?.(ev satisfies UnifiedAgentCustomEvent)
       : undefined,
+    onSubagentStateChange: handleSubagentStateChange,
     signal: config?.signal,
     secrets,
   });
 
-  const toolMessages = batchResult.results.map(
-    (res) =>
-      new ToolMessage({
-        tool_call_id: res.callId,
-        name: "delegate_subagent",
-        content: [
-          `[Subagent 报告 · role=${res.role} · model=${res.model} · status=${res.status}]`,
-          `标题：${res.title}`,
-          "",
-          res.report,
-        ].join("\n"),
-        additional_kwargs: {
-          cloudforge_subagent: {
-            subagentId: res.callId,
-            batchId: res.batchId,
-            role: res.role,
-            title: res.title,
-            prompt: res.prompt,
-            scopePaths: res.scopePaths,
-            model: res.model,
-            status: res.status,
-            stepCount: res.stepCount,
-            toolCallCount: res.toolCallCount,
-            durationMs: res.durationMs,
-            mutated: res.mutated,
-            summary: res.summary,
-            ...(res.errorText ? { errorText: res.errorText } : {}),
-            ...(res.usage ? { usage: res.usage } : {}),
-          },
-        },
-      })
+  const nextSubagentCountInTurn =
+    state.subagentCountInTurn + batchResult.results.length;
+  const maxSubagentsPerTurn = resolveMaxSubagentsPerTurn();
+  const remainingSubagentQuota = Math.max(
+    0,
+    maxSubagentsPerTurn - nextSubagentCountInTurn
   );
+
+  const planSyncNotice = workingPlan
+    ? formatSubagentPlanSyncNotice(workingPlan, planMutatedBySubagents)
+    : "";
+
+  const toolMessages = batchResult.results.map((res, idx) => {
+    const budgetTag = res.hitStepLimit
+      ? ` · ⚠️ 触碰轮次上限(${res.stepCount}/${res.maxSteps})`
+      : ` · rounds=${res.stepCount}/${res.maxSteps}`;
+    const isLastInBatch = idx === batchResult.results.length - 1;
+    const quotaNotice =
+      isLastInBatch && remainingSubagentQuota <= 2
+        ? remainingSubagentQuota === 0
+          ? `\n\n[子代理预算提示] 本轮已派发 ${nextSubagentCountInTurn}/${maxSubagentsPerTurn} 个子代理（已达上限）。请直接整合以上报告并在主上下文中完成剩余工作。`
+          : `\n\n[子代理预算提示] 本轮已派发 ${nextSubagentCountInTurn}/${maxSubagentsPerTurn} 个子代理（剩余额度 ${remainingSubagentQuota} 个）。请优先复用已有结论，避免再过度拆分派发。`
+        : "";
+    const stepLimitNotice = res.hitStepLimit
+      ? "注意：该子代理已触碰工具轮次上限并提前收敛；请优先复用其已有结论，对少量遗留缺口由主 Agent 直接读取/补齐，避免重复派发重叠子代理。\n"
+      : "";
+    const trailingPlanNotice = isLastInBatch ? planSyncNotice : "";
+
+    return new ToolMessage({
+      tool_call_id: res.callId,
+      name: "delegate_subagent",
+      content: [
+        `[Subagent 报告 · role=${res.role} · model=${res.model} · status=${res.status}${budgetTag}]`,
+        `标题：${res.title}`,
+        ...(stepLimitNotice ? [stepLimitNotice] : []),
+        "",
+        `${res.report}${quotaNotice}${trailingPlanNotice}`,
+      ].join("\n"),
+      additional_kwargs: {
+        cloudforge_subagent: {
+          subagentId: res.callId,
+          batchId: res.batchId,
+          role: res.role,
+          title: res.title,
+          prompt: res.prompt,
+          scopePaths: res.scopePaths,
+          model: res.model,
+          status: res.status,
+          stepCount: res.stepCount,
+          toolCallCount: res.toolCallCount,
+          durationMs: res.durationMs,
+          mutated: res.mutated,
+          summary: res.summary,
+          ...(res.errorText ? { errorText: res.errorText } : {}),
+          ...(res.usage ? { usage: res.usage } : {}),
+        },
+        ...(isLastInBatch && planMutatedBySubagents && workingPlan
+          ? {
+              cloudforge_plan_snapshot: {
+                title: workingPlan.title,
+                steps: workingPlan.steps.map((s) => ({ ...s })),
+              },
+            }
+          : {}),
+      },
+    });
+  });
 
   const anyMutated = batchResult.results.some((r) => r.mutated);
   const finalSandboxId = batchResult.recoveredSandboxId || currentSandboxId;
@@ -2265,10 +2919,17 @@ async function runSubagentsNode(
   return {
     messages: toolMessages,
     pendingSubagentCalls: [],
+    subagentCountInTurn: nextSubagentCountInTurn,
     subagentCommandActive: false,
     stepCount: state.stepCount + 1,
     toolCallCount: state.toolCallCount + batchResult.results.length,
     mutatedInTurn: state.mutatedInTurn || anyMutated,
+    ...(planMutatedBySubagents && workingPlan
+      ? {
+          currentPlan: workingPlan,
+          planLastUpdatedStep: state.stepCount + 1,
+        }
+      : {}),
     ...(finalSandboxId && finalSandboxId !== state.sandboxId
       ? {
           sandboxId: finalSandboxId,
@@ -2288,7 +2949,12 @@ function routeAfterSubagents(state: typeof UnifiedAgentState.State): string {
   if (state.stepCount >= state.maxSteps && state.turnMode === "plan") {
     return "finalize_plan";
   }
-  return "agent";
+  const { shouldCompact } = shouldTriggerAutoCompaction({
+    messages: state.messages,
+    compaction: state.compaction,
+    modelId: state.activeModel || undefined,
+  });
+  return shouldCompact ? "compact_context" : "agent";
 }
 
 // ============================================================
@@ -2591,7 +3257,11 @@ async function finalizePlanNode(
   const { provider, modelId } = resolveLlmTarget(configurable.model);
   const baseSystemPrompt =
     configurable.systemPrompt?.trim() || UNIFIED_SYSTEM_PROMPT;
-  const cleanHistory = sanitizeAgentMessages(state.messages);
+  const projectedHistory = projectMessagesForLlm({
+    messages: state.messages,
+    compaction: state.compaction,
+  });
+  const cleanHistory = sanitizeAgentMessages(projectedHistory);
   const synthesisMessages = await enrichMessagesWithAttachmentImages({
     threadId: getThreadId(config),
     messages: appendTailReminder(cleanHistory, PLAN_SYNTHESIS_TAIL_REMINDER),
@@ -2749,6 +3419,9 @@ function planReviewNode(
       decision: "approve_plan" as const,
       turnMode: "agent" as const,
       planSubmitted: false,
+      currentPlan: null,
+      planLastUpdatedStep: 0,
+      subagentCountInTurn: 0,
       stepCount: 0,
       toolCallCount: 0,
       maxSteps: resolveMaxCodeSteps(),
@@ -2773,6 +3446,7 @@ function planReviewNode(
       planSubmitted: false,
       planDoc: "",
       planNudgeCount: 0,
+      subagentCountInTurn: 0,
       lastSummary: "",
       maxSteps: state.stepCount + DEFAULT_RESUME_EXTRA_STEPS,
       messages: [
@@ -2991,6 +3665,7 @@ function publishApprovalNode(
       decision: "revise" as const,
       turnMode: "agent" as const,
       mutatedInTurn: true,
+      subagentCountInTurn: 0,
       suggestedCommitMessage: "",
       lastSummary: "",
       maxSteps: state.stepCount + DEFAULT_RESUME_EXTRA_STEPS,
@@ -3204,6 +3879,7 @@ async function publishPrNode(
 const unifiedWorkflow = new StateGraph(UnifiedAgentState)
   .addNode("prepare_turn", prepareTurnNode)
   .addNode("ensure_workspace", ensureWorkspaceNode)
+  .addNode("compact_context", compactContextNode)
   .addNode("agent", agentNode)
   .addNode("tools", toolsNode)
   .addNode("run_subagents", runSubagentsNode)
@@ -3214,9 +3890,20 @@ const unifiedWorkflow = new StateGraph(UnifiedAgentState)
   .addNode("publish_approval", publishApprovalNode)
   .addNode("publish_pr", publishPrNode)
   .addEdge(START, "prepare_turn")
-  .addEdge("prepare_turn", "ensure_workspace")
-  .addEdge("ensure_workspace", "agent")
+  .addConditionalEdges("prepare_turn", routeAfterPrepareTurn, {
+    compact_context: "compact_context",
+    ensure_workspace: "ensure_workspace",
+  })
+  .addConditionalEdges("ensure_workspace", routeAfterEnsureWorkspace, {
+    compact_context: "compact_context",
+    agent: "agent",
+  })
+  .addConditionalEdges("compact_context", routeAfterCompactContext, {
+    agent: "agent",
+    [END]: END,
+  })
   .addConditionalEdges("agent", routeAfterAgent, {
+    compact_context: "compact_context",
     tools: "tools",
     finalize_plan: "finalize_plan",
     plan_review: "plan_review",
@@ -3228,12 +3915,14 @@ const unifiedWorkflow = new StateGraph(UnifiedAgentState)
     ask_user: "ask_user",
     finalize_plan: "finalize_plan",
     plan_review: "plan_review",
+    compact_context: "compact_context",
     agent: "agent",
   })
   .addConditionalEdges("run_subagents", routeAfterSubagents, {
     ask_user: "ask_user",
     finalize_plan: "finalize_plan",
     plan_review: "plan_review",
+    compact_context: "compact_context",
     agent: "agent",
   })
   .addEdge("ask_user", "ensure_workspace")

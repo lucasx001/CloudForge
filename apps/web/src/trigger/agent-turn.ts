@@ -36,7 +36,7 @@ export type AgentTurnTaskPayload =
       userId: string;
       model: string;
       turnInput: string;
-      slashCommand: "none" | "plan" | "subagent";
+      slashCommand: "none" | "plan" | "subagent" | "compact";
       repoUrl: string;
       baseBranch?: string;
       attachmentIds?: string[];

@@ -7,7 +7,14 @@ import {
 import type { BaseMessage } from "@langchain/core/messages";
 import { cacheLife, cacheTag } from "next/cache";
 import { hydrateCheckpointMessages } from "@/lib/chat/hydrate";
-import type { CloudForgeUIMessage } from "@/lib/chat/types";
+import type {
+  CloudForgeUIMessage,
+  ContextStatusData,
+} from "@/lib/chat/types";
+import {
+  CompactionStateSchema,
+  estimateEffectiveContextStatus,
+} from "@/lib/unified-agent/compaction";
 import { listAgentSubagentsByThread, listUserInstallations } from "@cloudforge/db";
 import type { ChangedFileEntry } from "@cloudforge/sandbox/types";
 import {
@@ -35,6 +42,7 @@ export interface HydratedCheckpointState {
   baseBranch: string;
   workBranch: string;
   repoContext: RepoContextSummary | null;
+  contextStatus: ContextStatusData | null;
 }
 
 /** 构造空快照（检查点尚未写入或读取失败时的最小合法状态） */
@@ -56,6 +64,7 @@ function createEmptyHydratedState(
     baseBranch: "",
     workBranch: "",
     repoContext: null,
+    contextStatus: null,
   };
 }
 
@@ -81,11 +90,25 @@ export async function readHydratedCheckpointDirect(
 
     const values = (snapshot.values ?? {}) as Record<string, unknown>;
     if (Array.isArray(values.messages)) {
-      result.messages = hydrateCheckpointMessages(
-        values.messages as BaseMessage[],
-        threadId,
-        { subagents }
-      );
+      const rawMessages = values.messages as BaseMessage[];
+      result.messages = hydrateCheckpointMessages(rawMessages, threadId, {
+        subagents,
+      });
+
+      if (rawMessages.length > 0) {
+        const parsedCompaction = CompactionStateSchema.safeParse(
+          values.compaction
+        );
+        const activeModel =
+          typeof values.activeModel === "string" && values.activeModel.trim()
+            ? values.activeModel.trim()
+            : undefined;
+        result.contextStatus = estimateEffectiveContextStatus({
+          messages: rawMessages,
+          compaction: parsedCompaction.success ? parsedCompaction.data : null,
+          modelId: activeModel,
+        });
+      }
     }
     if (Array.isArray(values.changedFiles)) {
       result.changedFiles = values.changedFiles as ChangedFileEntry[];

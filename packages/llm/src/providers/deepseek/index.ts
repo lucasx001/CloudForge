@@ -3,7 +3,7 @@ import type { CallbackManagerForLLMRun } from "@langchain/core/callbacks/manager
 import type { ChatModelStreamEvent } from "@langchain/core/language_models/event";
 import {
   AIMessage,
-  type AIMessageChunk,
+  AIMessageChunk,
   type BaseMessage,
   HumanMessage,
   SystemMessage,
@@ -16,8 +16,11 @@ import {
   type OpenAIClient,
 } from "@langchain/openai";
 import {
+  CLOUDFORGE_TIMING_METADATA_KEY,
+  buildStepLlmTiming,
   extractChunkText,
   extractMessageText,
+  extractStandardMessageTiming,
   extractStandardMessageUsage,
 } from "../../message-utils";
 import {
@@ -29,6 +32,7 @@ import type {
   LlmInvokeParams,
   LlmProvider,
   LlmStreamParser,
+  StepLlmTiming,
   StepTokenUsage,
 } from "../../types";
 
@@ -118,6 +122,25 @@ function attachDeepSeekReasoningContent<
   };
 }
 
+function hasObservableOutputToken(chunk: AIMessageChunk): boolean {
+  if (extractChunkText(chunk).length > 0) {
+    return true;
+  }
+  if (extractDeepSeekReasoningText(chunk).length > 0) {
+    return true;
+  }
+  if (
+    Array.isArray(chunk.tool_call_chunks) &&
+    chunk.tool_call_chunks.some((tc) => Boolean(tc.name || tc.args))
+  ) {
+    return true;
+  }
+  if (Array.isArray(chunk.tool_calls) && chunk.tool_calls.length > 0) {
+    return true;
+  }
+  return false;
+}
+
 class DeepSeekChatCompletions extends ChatOpenAICompletions {
   override async _generate(
     messages: BaseMessage[],
@@ -134,13 +157,38 @@ class DeepSeekChatCompletions extends ChatOpenAICompletions {
     options: this["ParsedCallOptions"],
     runManager?: CallbackManagerForLLMRun
   ): AsyncGenerator<ChatGenerationChunk> {
+    const startedAt = Date.now();
+    let firstTokenAt: number | undefined;
     const iterator = super._streamResponseChunks(messages, options, runManager);
     while (true) {
       const next = await reasoningMessagesStorage.run(messages, () =>
         iterator.next()
       );
       if (next.done) return;
-      yield next.value;
+      const genChunk = next.value;
+      const msg = genChunk.message;
+
+      if (AIMessageChunk.isInstance(msg)) {
+        if (firstTokenAt === undefined && hasObservableOutputToken(msg)) {
+          firstTokenAt = Date.now();
+        }
+        // 在末条携带 usage 的 chunk 被 super 转发给 handleLLMNewToken 之前原地挂上耗时打点，
+        // 从而同时被 LangGraph streamMode:"messages" 实时捕获并随最终 AIMessage 持久化到 Checkpoint。
+        if (extractStandardMessageUsage(msg) !== null) {
+          const finishedAt = Date.now();
+          const timing = buildStepLlmTiming(
+            startedAt,
+            firstTokenAt,
+            finishedAt
+          );
+          msg.response_metadata = {
+            ...msg.response_metadata,
+            [CLOUDFORGE_TIMING_METADATA_KEY]: timing,
+          };
+        }
+      }
+
+      yield genChunk;
     }
   }
 
@@ -329,6 +377,10 @@ class DeepSeekLlmProvider implements LlmProvider {
 
   extractMessageUsage(msg: AIMessage | AIMessageChunk): StepTokenUsage | null {
     return extractStandardMessageUsage(msg);
+  }
+
+  extractMessageTiming(msg: AIMessage | AIMessageChunk): StepLlmTiming | null {
+    return extractStandardMessageTiming(msg);
   }
 }
 

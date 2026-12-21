@@ -116,6 +116,7 @@ const defaultWorkbenchState: WorkbenchState = {
   sessions: [],
   loadingSessions: false,
   deletingSessionIds: {},
+  deleteConfirmSessionId: null,
   newSessionDialogOpen: false,
   rightPanelTabByThread: {},
   sidebarOpen: false,
@@ -125,6 +126,7 @@ const defaultWorkbenchState: WorkbenchState = {
   subagentsByThread: {},
   liveSubagentTracesByThread: {},
   repoContextByThread: {},
+  contextStatusByThread: {},
 
   // 3. Composer & Active Session Config
   activeRepoFullName: null,
@@ -258,6 +260,7 @@ export function createWorkbenchStore(
         activePrNumber: null,
         activePrState: null,
         closedPrDialogOpen: false,
+        deleteConfirmSessionId: null,
         reopeningPr: false,
         sessionInitStatus: "idle",
         sessionInitMessage: "",
@@ -271,10 +274,11 @@ export function createWorkbenchStore(
         pendingInterrupt: null,
         rightPanelTabByThread: {},
         previewPlanDocByThread: {},
-  inspectedSubagentIdByThread: {},
-  subagentsByThread: {},
-  liveSubagentTracesByThread: {},
-  repoContextByThread: {},
+        inspectedSubagentIdByThread: {},
+        subagentsByThread: {},
+        liveSubagentTracesByThread: {},
+        repoContextByThread: {},
+        contextStatusByThread: {},
       });
       await get().loadAuthState();
     },
@@ -313,6 +317,8 @@ export function createWorkbenchStore(
     // --- Shell & Dialog controls ---
     setNewSessionDialogOpen: (newSessionDialogOpen) =>
       set({ newSessionDialogOpen }),
+    setDeleteConfirmSessionId: (deleteConfirmSessionId) =>
+      set({ deleteConfirmSessionId }),
     setClosedPrDialogOpen: (closedPrDialogOpen) => set({ closedPrDialogOpen }),
     setReopeningPr: (reopeningPr) => set({ reopeningPr }),
     setActivePrInfo: ({ prUrl, prNumber, prState }) =>
@@ -555,6 +561,27 @@ export function createWorkbenchStore(
           },
         };
       }),
+    setContextStatus: (threadId, status) =>
+      set((state) => {
+        if (!threadId) return state;
+        const prev = state.contextStatusByThread[threadId];
+        if (
+          prev &&
+          status &&
+          prev.contextTokens === status.contextTokens &&
+          prev.contextWindow === status.contextWindow &&
+          prev.compactionCount === status.compactionCount &&
+          prev.source === status.source
+        ) {
+          return state;
+        }
+        return {
+          contextStatusByThread: {
+            ...state.contextStatusByThread,
+            [threadId]: status,
+          },
+        };
+      }),
     setDeletingSession: (id, deleting) =>
       set((state) => {
         const next = { ...state.deletingSessionIds };
@@ -609,14 +636,21 @@ export function createWorkbenchStore(
         delete nextTracesMap[id];
         const nextRepoContextMap = { ...state.repoContextByThread };
         delete nextRepoContextMap[id];
+        const nextContextStatusMap = { ...state.contextStatusByThread };
+        delete nextContextStatusMap[id];
         return {
           sessions: state.sessions.filter((s) => s.id !== id),
+          deleteConfirmSessionId:
+            state.deleteConfirmSessionId === id
+              ? null
+              : state.deleteConfirmSessionId,
           rightPanelTabByThread: nextTabMap,
           previewPlanDocByThread: nextPlanMap,
           inspectedSubagentIdByThread: nextInspectedMap,
           subagentsByThread: nextSubagentsMap,
           liveSubagentTracesByThread: nextTracesMap,
           repoContextByThread: nextRepoContextMap,
+          contextStatusByThread: nextContextStatusMap,
         };
       }),
 
@@ -684,6 +718,7 @@ export function createWorkbenchStore(
       suggestedCommitMessage: incomingSuggestedCommitMsg,
       pendingInterrupt,
       repoContext: incomingRepoContext,
+      contextStatus: incomingContextStatus,
     }) => {
       const prState = inferPrStateFromSession(session);
       const isPrMerged = prState === "merged";
@@ -828,6 +863,14 @@ export function createWorkbenchStore(
                 },
               }
             : {}),
+          ...(incomingContextStatus !== undefined
+            ? {
+                contextStatusByThread: {
+                  ...state.contextStatusByThread,
+                  [session.id]: incomingContextStatus,
+                },
+              }
+            : {}),
           localHint: null,
           prTitle: nextPrTitle,
           prTitleDirty: nextPrTitleDirty,
@@ -859,6 +902,7 @@ export function createWorkbenchStore(
         activePrNumber: null,
         activePrState: null,
         closedPrDialogOpen: false,
+        deleteConfirmSessionId: null,
         reopeningPr: false,
         sessionInitStatus: "idle",
         sessionInitMessage: "",
@@ -907,7 +951,11 @@ export function createWorkbenchStore(
             ? `/plan ${content}`
             : slashCommand === "subagent"
               ? `/subagent ${content}`
-              : content;
+              : slashCommand === "compact"
+                ? content
+                  ? `/compact ${content}`
+                  : "/compact"
+                : content;
         const nextUpdatedAt = activeId
           ? nextMonotonicTimestamp(
               state.sessions.filter((s) => s.id !== activeId)
