@@ -227,6 +227,43 @@ describe("projectMessagesForLlm & estimateEffectiveContextStatus", () => {
     expect(status.source).toBe("estimated");
     expect(status.contextTokens).toBeLessThan(5_000);
   });
+
+  it("keeps usage_anchored baseline across a skipped manual compaction card", () => {
+    const validUsageAi = new AIMessage({
+      id: "m1",
+      content: "done",
+      usage_metadata: {
+        input_tokens: 42_000,
+        output_tokens: 500,
+        total_tokens: 42_500,
+      },
+    });
+    const skippedCard = new AIMessage({
+      id: "c_skip",
+      content: "",
+      additional_kwargs: {
+        cloudforge_compaction: {
+          trigger: "manual",
+          skipped: true,
+          compactionCount: 0,
+        },
+      },
+    });
+    const cmd = new HumanMessage({
+      id: "cmd_skip",
+      content: "/compact",
+      additional_kwargs: { cloudforge_compact_command: true },
+    });
+
+    const status = estimateEffectiveContextStatus({
+      messages: [validUsageAi, cmd, skippedCard],
+      compaction: null,
+      modelId: "deepseek-flash",
+    });
+
+    expect(status.source).toBe("usage_anchored");
+    expect(status.contextTokens).toBe(42_500);
+  });
 });
 
 describe("extractDeterministicFileLists & serialization", () => {

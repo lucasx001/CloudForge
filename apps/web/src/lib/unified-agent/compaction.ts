@@ -102,11 +102,20 @@ export function isCompactionUiMarkerMessage(msg: BaseMessage): boolean {
 }
 
 /**
- * 判断某条持久化消息是否为压缩事件落盘卡片（用于确定最近一次压缩发生的物理位置，以区分旧/新 usage 锚点）。
+ * 判断某条持久化消息是否为实际生效的压缩事件落盘卡片（用于确定最近一次真实压缩发生的物理位置，以区分旧/新 usage 锚点）。
+ * 跳过（`skipped: true`）的手动 `/compact` 提示卡片未改变上下文，不应重置 usage 锚点。
  */
 export function isCompactionCardMessage(msg: BaseMessage): boolean {
   const kwargs = msg.additional_kwargs as Record<string, unknown> | undefined;
-  return Boolean(kwargs && kwargs.cloudforge_compaction !== undefined);
+  const card = kwargs?.cloudforge_compaction;
+  if (card === undefined || card === null) return false;
+  if (
+    typeof card === "object" &&
+    (card as { skipped?: unknown }).skipped === true
+  ) {
+    return false;
+  }
+  return true;
 }
 
 /**
