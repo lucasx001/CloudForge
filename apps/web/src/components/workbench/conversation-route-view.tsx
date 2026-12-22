@@ -305,6 +305,7 @@ export function ConversationRouteView() {
         running={running}
         error={chatError}
         diffPanelOpen={rightPanelOpen}
+        sessionUsage={sessionUsage}
         overridePendingInterrupt={overridePendingInterrupt}
         overrideSessionContext={overrideSessionContext}
         onQuickSubmit={onQuickSubmit}

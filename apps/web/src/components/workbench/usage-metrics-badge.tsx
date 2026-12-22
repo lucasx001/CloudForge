@@ -24,6 +24,10 @@ export interface UsageMetricsInlineProps {
   modelLabel?: string;
   compact?: boolean;
   isLive?: boolean;
+  /** 若提供全会话累计缓存统计，则优先展示全会话口径，与右上角会话卡片保持一致 */
+  sessionCacheHitRate?: number;
+  sessionCachedInputTokens?: number;
+  sessionCacheMissInputTokens?: number;
   className?: string;
 }
 
@@ -32,9 +36,18 @@ export const UsageMetricsInline = React.memo(function UsageMetricsInline({
   modelLabel,
   compact = false,
   isLive = false,
+  sessionCacheHitRate,
+  sessionCachedInputTokens,
+  sessionCacheMissInputTokens,
   className,
 }: UsageMetricsInlineProps) {
-  const cacheHitRate = resolveCacheHitRate(usage);
+  const hasSessionCacheOverride =
+    typeof sessionCacheHitRate === "number" &&
+    Number.isFinite(sessionCacheHitRate) &&
+    sessionCacheHitRate >= 0;
+  const cacheHitRate = hasSessionCacheOverride
+    ? Math.min(1, sessionCacheHitRate)
+    : resolveCacheHitRate(usage);
   const outputTokensPerSec = resolveOutputTokensPerSec(usage);
   const cacheRateLabel = formatCacheHitRate(cacheHitRate);
   const speedLabel = formatTokensPerSec(outputTokensPerSec);
@@ -43,9 +56,13 @@ export const UsageMetricsInline = React.memo(function UsageMetricsInline({
   const llmDurationLabel = formatMetricDuration(usage.llmTotalDurationMs);
 
   const isHighCacheHit = cacheHitRate !== undefined && cacheHitRate >= 0.7;
-  const cachedTokens = usage.cachedInputTokens ?? 0;
-  const cacheMissTokens =
-    usage.cacheMissInputTokens ?? Math.max(0, usage.inputTokens - cachedTokens);
+  const cachedTokens = hasSessionCacheOverride
+    ? Math.max(0, Math.floor(sessionCachedInputTokens ?? 0))
+    : (usage.cachedInputTokens ?? 0);
+  const cacheMissTokens = hasSessionCacheOverride
+    ? Math.max(0, Math.floor(sessionCacheMissInputTokens ?? 0))
+    : (usage.cacheMissInputTokens ??
+      Math.max(0, usage.inputTokens - cachedTokens));
   const hasSubagentBreakdown =
     (usage.subagentInputTokens ?? 0) > 0 ||
     (usage.subagentOutputTokens ?? 0) > 0;
@@ -159,7 +176,9 @@ export const UsageMetricsInline = React.memo(function UsageMetricsInline({
 
           {cacheRateLabel ? (
             <>
-              <span className="text-muted-foreground">缓存命中率</span>
+              <span className="text-muted-foreground">
+                {hasSessionCacheOverride ? "全会话缓存命中" : "缓存命中率"}
+              </span>
               <span
                 className={cn(
                   "text-right font-medium",
@@ -170,7 +189,9 @@ export const UsageMetricsInline = React.memo(function UsageMetricsInline({
               >
                 {cacheRateLabel}
               </span>
-              <span className="text-muted-foreground">缓存明细</span>
+              <span className="text-muted-foreground">
+                {hasSessionCacheOverride ? "全会话缓存明细" : "缓存明细"}
+              </span>
               <span className="text-right text-foreground/90">
                 命中 {formatExactTokens(cachedTokens)} / 未命中{" "}
                 {formatExactTokens(cacheMissTokens)}

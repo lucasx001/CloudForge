@@ -21,6 +21,7 @@ import type {
 } from "@/lib/unified-agent/graph";
 import { QUICK_EXAMPLES } from "@/lib/workbench/commands";
 import { formatChatError } from "@/lib/workbench/errors";
+import type { SessionUsageSummary } from "@/lib/workbench/usage-format";
 import type { SandboxMeta, SessionInitStatus } from "@/stores/types";
 import {
   useWorkbenchStore,
@@ -49,6 +50,8 @@ export interface ConversationTimelineProps {
   running: boolean;
   error: Error | undefined;
   diffPanelOpen?: boolean;
+  /** 全会话累计用量汇总，用于统一消息底部与右上角卡片的缓存命中率展示 */
+  sessionUsage?: SessionUsageSummary | null;
   /** SSR 首屏水合前用于直接渲染服务端传入的待处理中断卡片 */
   overridePendingInterrupt?: AgentInterruptPayload | null;
   /** SSR 首屏水合前用于直接渲染空会话上下文（避免短暂闪回首页欢迎态） */
@@ -82,6 +85,7 @@ export const ConversationTimeline = React.memo(function ConversationTimeline({
   running,
   error,
   diffPanelOpen = false,
+  sessionUsage = null,
   overridePendingInterrupt,
   overrideSessionContext,
   onQuickSubmit,
@@ -216,6 +220,9 @@ export const ConversationTimeline = React.memo(function ConversationTimeline({
                 msg.role === "assistant" &&
                 idx === messages.length - 1
               }
+              sessionCacheHitRate={sessionUsage?.cacheHitRate}
+              sessionCachedInputTokens={sessionUsage?.cachedInputTokens}
+              sessionCacheMissInputTokens={sessionUsage?.cacheMissInputTokens}
             />
           ))
         )}

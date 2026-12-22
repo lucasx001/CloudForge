@@ -180,11 +180,17 @@ const UserMessageAttachments = React.memo(function UserMessageAttachments({
 interface TimelineRowProps {
   message: CloudForgeUIMessage;
   isStreamingMessage: boolean;
+  sessionCacheHitRate?: number;
+  sessionCachedInputTokens?: number;
+  sessionCacheMissInputTokens?: number;
 }
 
 export const TimelineRow = React.memo(function TimelineRow({
   message,
   isStreamingMessage,
+  sessionCacheHitRate,
+  sessionCachedInputTokens,
+  sessionCacheMissInputTokens,
 }: TimelineRowProps) {
   const copyKey = `msg-${message.id}`;
   const copiedKey = useWorkbenchStore((s) => s.copiedKey);
@@ -691,6 +697,9 @@ export const TimelineRow = React.memo(function TimelineRow({
                 usage={usage}
                 modelLabel={modelLabel}
                 isLive={isStreamingMessage}
+                sessionCacheHitRate={sessionCacheHitRate}
+                sessionCachedInputTokens={sessionCachedInputTokens}
+                sessionCacheMissInputTokens={sessionCacheMissInputTokens}
               />
             ) : (
               <div className="font-mono text-xs text-muted-foreground">

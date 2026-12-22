@@ -737,7 +737,7 @@ export const SessionWorkspaceCard = React.memo(function SessionWorkspaceCard({
                         <div className="flex items-center justify-between font-mono text-[13px] tabular-nums">
                           <span className="inline-flex items-center gap-1.5 text-muted-foreground">
                             <Database className="size-3.5" />
-                            Prompt 缓存命中
+                            全会话缓存命中
                           </span>
                           <span className="font-semibold text-emerald-600 dark:text-emerald-400">
                             {sessionCacheLabel}
