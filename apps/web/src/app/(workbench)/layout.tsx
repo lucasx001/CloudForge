@@ -24,7 +24,7 @@ function WorkbenchBootstrapFallback() {
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-background">
       <div className="hidden h-full w-[296px] shrink-0 flex-col bg-sidebar/80 dark:bg-sidebar/35 lg:flex">
-        <div className="brand-header-starry h-14 shrink-0" />
+        <div className="brand-header-winter h-14 shrink-0" />
         <div className="space-y-2.5 p-3">
           <div className="h-9 w-full animate-pulse rounded-lg bg-secondary/70" />
           <div className="h-16 w-full animate-pulse rounded-lg bg-secondary/50" />

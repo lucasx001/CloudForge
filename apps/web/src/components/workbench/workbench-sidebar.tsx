@@ -30,40 +30,74 @@ import {
   useWorkbenchStoreApi,
 } from "@/stores/workbench-store-provider";
 
-interface StarParticle {
+interface SnowParticle {
   left: string;
-  top: string;
   size: number;
-  color: string;
-  glow: string;
+  kind: "dot" | "crystal";
+  opacity: number;
   duration: string;
   delay: string;
-  dx: string;
-  dy: string;
+  sway: string;
+  spin?: string;
+  blur?: string;
+  glow?: string;
+  staticY: string;
 }
 
-const BRAND_STAR_PARTICLES: readonly StarParticle[] = [
-  { left: "6%", top: "22%", size: 2, color: "#e0f2fe", glow: "0 0 6px #38bdf8", duration: "3.1s", delay: "0s", dx: "3px", dy: "-3px" },
-  { left: "13%", top: "74%", size: 1.5, color: "#c4b5fd", glow: "0 0 4px #8b5cf6", duration: "4.2s", delay: "0.7s", dx: "-2px", dy: "-4px" },
-  { left: "21%", top: "16%", size: 2.5, color: "#ffffff", glow: "0 0 7px #7dd3fc", duration: "2.8s", delay: "1.4s", dx: "2px", dy: "3px" },
-  { left: "27%", top: "62%", size: 1.5, color: "#f0abfc", glow: "0 0 5px #d946ef", duration: "3.9s", delay: "0.3s", dx: "4px", dy: "-2px" },
-  { left: "34%", top: "30%", size: 1.5, color: "#bae6fd", glow: "0 0 4px #38bdf8", duration: "4.6s", delay: "1.9s", dx: "-3px", dy: "-2px" },
-  { left: "41%", top: "80%", size: 2, color: "#ffffff", glow: "0 0 6px #a78bfa", duration: "3.4s", delay: "0.5s", dx: "3px", dy: "-4px" },
-  { left: "48%", top: "18%", size: 2, color: "#7dd3fc", glow: "0 0 7px #06b6d4", duration: "2.9s", delay: "2.1s", dx: "-2px", dy: "3px" },
-  { left: "54%", top: "54%", size: 1.5, color: "#e9d5ff", glow: "0 0 4px #a855f7", duration: "4.4s", delay: "1.1s", dx: "2px", dy: "-3px" },
-  { left: "60%", top: "28%", size: 2.5, color: "#ffffff", glow: "0 0 8px #38bdf8", duration: "3.2s", delay: "0.2s", dx: "-3px", dy: "-3px" },
-  { left: "66%", top: "76%", size: 1.5, color: "#f5d0fe", glow: "0 0 5px #d946ef", duration: "3.7s", delay: "1.6s", dx: "4px", dy: "-2px" },
-  { left: "72%", top: "20%", size: 2, color: "#bae6fd", glow: "0 0 6px #38bdf8", duration: "4.1s", delay: "0.8s", dx: "-2px", dy: "2px" },
-  { left: "78%", top: "66%", size: 2.5, color: "#c4b5fd", glow: "0 0 7px #8b5cf6", duration: "2.7s", delay: "2.4s", dx: "3px", dy: "-3px" },
-  { left: "84%", top: "34%", size: 1.5, color: "#ffffff", glow: "0 0 5px #7dd3fc", duration: "3.6s", delay: "1.3s", dx: "-3px", dy: "-2px" },
-  { left: "89%", top: "78%", size: 2, color: "#7dd3fc", glow: "0 0 6px #06b6d4", duration: "4.5s", delay: "0.4s", dx: "2px", dy: "-4px" },
-  { left: "94%", top: "24%", size: 2, color: "#f0abfc", glow: "0 0 6px #d946ef", duration: "3.3s", delay: "1.8s", dx: "-2px", dy: "3px" },
-  { left: "17%", top: "46%", size: 1.5, color: "#ffffff", glow: "0 0 4px #e0f2fe", duration: "4.8s", delay: "2.6s", dx: "2px", dy: "-2px" },
-  { left: "45%", top: "42%", size: 1.5, color: "#7dd3fc", glow: "0 0 5px #38bdf8", duration: "3.5s", delay: "2.9s", dx: "-3px", dy: "2px" },
-  { left: "69%", top: "44%", size: 1.5, color: "#ffffff", glow: "0 0 5px #c4b5fd", duration: "4.0s", delay: "0.9s", dx: "3px", dy: "-2px" },
-  { left: "81%", top: "14%", size: 1.5, color: "#e0f2fe", glow: "0 0 5px #38bdf8", duration: "3.8s", delay: "2.2s", dx: "-2px", dy: "3px" },
-  { left: "92%", top: "54%", size: 1.5, color: "#c4b5fd", glow: "0 0 4px #8b5cf6", duration: "4.3s", delay: "1.5s", dx: "-3px", dy: "-3px" },
+const BRAND_SNOW_PARTICLES: readonly SnowParticle[] = [
+  // Distant fine snow dots
+  { left: "4%", size: 1.5, kind: "dot", opacity: 0.5, duration: "7.8s", delay: "-1.2s", sway: "5px", blur: "0.4px", staticY: "22px" },
+  { left: "11%", size: 2, kind: "dot", opacity: 0.65, duration: "6.4s", delay: "-4.5s", sway: "-6px", glow: "0 0 4px rgba(224,242,254,0.7)", staticY: "48px" },
+  { left: "18%", size: 1.5, kind: "dot", opacity: 0.48, duration: "8.2s", delay: "-2.9s", sway: "4px", blur: "0.5px", staticY: "34px" },
+  { left: "24%", size: 2.5, kind: "dot", opacity: 0.78, duration: "5.4s", delay: "-0.7s", sway: "7px", glow: "0 0 5px rgba(255,255,255,0.75)", staticY: "18px" },
+  { left: "31%", size: 2, kind: "dot", opacity: 0.6, duration: "6.9s", delay: "-5.1s", sway: "-5px", staticY: "56px" },
+  { left: "37%", size: 3, kind: "dot", opacity: 0.82, duration: "4.9s", delay: "-2.1s", sway: "8px", glow: "0 0 6px rgba(186,230,253,0.8)", staticY: "28px" },
+  { left: "43%", size: 1.5, kind: "dot", opacity: 0.52, duration: "7.5s", delay: "-3.8s", sway: "-4px", blur: "0.4px", staticY: "44px" },
+  { left: "50%", size: 2.5, kind: "dot", opacity: 0.75, duration: "5.8s", delay: "-1.6s", sway: "6px", glow: "0 0 5px rgba(224,242,254,0.75)", staticY: "20px" },
+  { left: "56%", size: 2, kind: "dot", opacity: 0.62, duration: "6.7s", delay: "-4.9s", sway: "-7px", staticY: "52px" },
+  { left: "62%", size: 1.5, kind: "dot", opacity: 0.45, duration: "8.4s", delay: "-0.9s", sway: "5px", blur: "0.5px", staticY: "30px" },
+  { left: "68%", size: 3, kind: "dot", opacity: 0.85, duration: "4.6s", delay: "-3.1s", sway: "-8px", glow: "0 0 6px rgba(255,255,255,0.8)", staticY: "38px" },
+  { left: "74%", size: 2, kind: "dot", opacity: 0.64, duration: "6.2s", delay: "-5.4s", sway: "6px", staticY: "16px" },
+  { left: "79%", size: 1.5, kind: "dot", opacity: 0.5, duration: "7.9s", delay: "-2.4s", sway: "-5px", blur: "0.4px", staticY: "50px" },
+  { left: "85%", size: 2.5, kind: "dot", opacity: 0.78, duration: "5.2s", delay: "-4.1s", sway: "7px", glow: "0 0 5px rgba(186,230,253,0.75)", staticY: "26px" },
+  { left: "91%", size: 2, kind: "dot", opacity: 0.66, duration: "6.5s", delay: "-1.4s", sway: "-6px", staticY: "42px" },
+  { left: "96%", size: 2.5, kind: "dot", opacity: 0.72, duration: "5.6s", delay: "-3.5s", sway: "-7px", glow: "0 0 5px rgba(224,242,254,0.7)", staticY: "24px" },
+  { left: "15%", size: 2.5, kind: "dot", opacity: 0.7, duration: "5.9s", delay: "-3.3s", sway: "8px", glow: "0 0 5px rgba(255,255,255,0.7)", staticY: "60px" },
+  { left: "47%", size: 2, kind: "dot", opacity: 0.58, duration: "7.1s", delay: "-6.0s", sway: "-6px", staticY: "36px" },
+  { left: "71%", size: 2, kind: "dot", opacity: 0.6, duration: "6.8s", delay: "-0.4s", sway: "5px", staticY: "58px" },
+  { left: "88%", size: 1.5, kind: "dot", opacity: 0.5, duration: "8.0s", delay: "-5.8s", sway: "4px", blur: "0.4px", staticY: "18px" },
+  // Foreground crystalline snowflakes
+  { left: "8%", size: 9, kind: "crystal", opacity: 0.84, duration: "5.8s", delay: "-1.9s", sway: "9px", spin: "180deg", staticY: "32px" },
+  { left: "27%", size: 10, kind: "crystal", opacity: 0.88, duration: "5.1s", delay: "-3.7s", sway: "-10px", spin: "-220deg", staticY: "46px" },
+  { left: "45%", size: 8, kind: "crystal", opacity: 0.78, duration: "6.3s", delay: "-0.8s", sway: "8px", spin: "160deg", staticY: "24px" },
+  { left: "64%", size: 11, kind: "crystal", opacity: 0.9, duration: "4.8s", delay: "-2.6s", sway: "-9px", spin: "210deg", staticY: "40px" },
+  { left: "81%", size: 9, kind: "crystal", opacity: 0.82, duration: "5.5s", delay: "-4.4s", sway: "10px", spin: "-190deg", staticY: "28px" },
+  { left: "93%", size: 8, kind: "crystal", opacity: 0.76, duration: "6.1s", delay: "-1.1s", sway: "-8px", spin: "170deg", staticY: "50px" },
 ];
+
+function SnowflakeGlyph() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      className="size-full"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="M12 2v20M9.5 5 12 7.5 14.5 5M9.5 19 12 16.5 14.5 19" />
+      <path
+        d="M12 2v20M9.5 5 12 7.5 14.5 5M9.5 19 12 16.5 14.5 19"
+        transform="rotate(60 12 12)"
+      />
+      <path
+        d="M12 2v20M9.5 5 12 7.5 14.5 5M9.5 19 12 16.5 14.5 19"
+        transform="rotate(120 12 12)"
+      />
+    </svg>
+  );
+}
 
 export interface WorkbenchSidebarProps {
   activeBindThreadId?: string | null;
@@ -207,47 +241,41 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
 
   const sidebarContent = (
     <aside className="relative flex h-full w-[296px] shrink-0 flex-col bg-sidebar/80 shadow-2xl dark:bg-sidebar/35 lg:w-[var(--sidebar-width,296px)] lg:shadow-none">
-      {/* Starry Banner Backdrop — extends slightly below the header and fades seamlessly into the sidebar background */}
+      {/* Winter Snowfall Banner Backdrop — extends slightly below the header and fades seamlessly into the sidebar background */}
       <div
         aria-hidden="true"
-        className="brand-header-starry pointer-events-none absolute inset-x-0 top-0 z-0 h-[88px]"
+        className="brand-header-winter pointer-events-none absolute inset-x-0 top-0 z-0 h-[88px]"
       >
-        {/* Starfield particles & subtle shooting star */}
-        <div className="pointer-events-none absolute inset-x-0 top-0 h-16 overflow-hidden">
-          {BRAND_STAR_PARTICLES.map((star, idx) => (
+        {/* Falling snow dots & crystalline snowflakes */}
+        <div className="pointer-events-none absolute inset-0 overflow-hidden">
+          {BRAND_SNOW_PARTICLES.map((flake, idx) => (
             <span
               key={idx}
-              className="brand-star-particle"
+              className={cn(
+                "brand-snowflake",
+                flake.kind === "crystal"
+                  ? "brand-snowflake-crystal"
+                  : "brand-snowflake-dot"
+              )}
               style={
                 {
-                  left: star.left,
-                  top: star.top,
-                  width: `${star.size}px`,
-                  height: `${star.size}px`,
-                  backgroundColor: star.color,
-                  boxShadow: star.glow,
-                  animationDuration: star.duration,
-                  animationDelay: star.delay,
-                  "--star-dx": star.dx,
-                  "--star-dy": star.dy,
+                  left: flake.left,
+                  width: `${flake.size}px`,
+                  height: `${flake.size}px`,
+                  boxShadow: flake.glow,
+                  filter: flake.blur ? `blur(${flake.blur})` : undefined,
+                  animationDuration: flake.duration,
+                  animationDelay: flake.delay,
+                  "--snow-opacity": flake.opacity,
+                  "--snow-sway": flake.sway,
+                  "--snow-spin": flake.spin ?? "0deg",
+                  "--snow-static-y": flake.staticY,
                 } as React.CSSProperties
               }
-            />
+            >
+              {flake.kind === "crystal" ? <SnowflakeGlyph /> : null}
+            </span>
           ))}
-          <span
-            className="brand-shooting-star"
-            style={{ top: "24%", right: "14%", width: "42px" }}
-          />
-          <span
-            className="brand-shooting-star"
-            style={{
-              top: "68%",
-              right: "36%",
-              width: "30px",
-              animationDelay: "3.6s",
-              animationDuration: "8.8s",
-            }}
-          />
         </div>
       </div>
 
@@ -258,7 +286,7 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
           onClick={handleCloseSidebar}
           className="relative z-10 flex min-w-0 items-center gap-2.5 focus:outline-none"
         >
-          <div className="flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-cyan-300/30 bg-[#090B14] shadow-[0_0_12px_rgba(56,189,248,0.28)]">
+          <div className="flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-sky-200/35 bg-[#0b192c] shadow-[0_0_12px_rgba(186,230,253,0.3)]">
             <img
               src="/cloudforge-logo.png"
               alt="CloudForge Logo"
@@ -268,10 +296,10 @@ export const WorkbenchSidebar = React.memo(function WorkbenchSidebar({
             />
           </div>
           <div className="flex min-w-0 items-baseline gap-1.5">
-            <span className="truncate text-[15px] font-semibold tracking-tight text-white drop-shadow-[0_1px_6px_rgba(56,189,248,0.25)]">
+            <span className="truncate text-[15px] font-semibold tracking-tight text-white drop-shadow-[0_1px_6px_rgba(186,230,253,0.3)]">
               CloudForge
             </span>
-            <span className="font-mono text-[11px] tracking-wider text-sky-200/80 uppercase">
+            <span className="font-mono text-[11px] tracking-wider text-sky-100/85 uppercase">
               Agent
             </span>
           </div>
