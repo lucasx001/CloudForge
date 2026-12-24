@@ -3,7 +3,11 @@ import { logger, task } from "@trigger.dev/sdk";
 import { getValidGitHubUserAccessToken } from "@/lib/auth/user-token";
 import { parseGitHubRepoUrl } from "@/lib/code-agent/github";
 import { createUnifiedAgentUiStream } from "@/lib/code-agent/ui-stream";
-import { clearAgentTaskActiveRun, getAgentTaskById } from "@cloudforge/db";
+import {
+  clearAgentTaskActiveRun,
+  getAgentTaskById,
+  updateAgentTaskStatus,
+} from "@cloudforge/db";
 import { mintRepoScopedTokenForUser } from "@/lib/github-app/client";
 import { resolveLlmModel } from "@cloudforge/llm/registry";
 import {
@@ -13,6 +17,17 @@ import {
 import { agentUiStream } from "@/trigger/streams";
 
 export const AGENT_TURN_TASK_ID = "cloudforge-agent-turn" as const;
+
+/**
+ * 会话「仍在运行中」的 status 集合。
+ * worker 收尾兜底逻辑只允许改写这些残留态，绝不覆盖 ui-stream 已写好的终态
+ * （awaiting_* / pr_open / ready / stopped / failed），避免破坏既有状态机。
+ */
+const STUCK_RUNNING_STATUSES: ReadonlySet<string> = new Set([
+  "running",
+  "initializing",
+  "cloning",
+]);
 
 export type AgentTurnTaskPayload =
   | {
@@ -169,11 +184,34 @@ export const cloudforgeAgentTurnTask = task({
         kind: payload.kind,
       };
     } finally {
-      // 兜底确保不会遗留卡死的 active_run_id
-      await clearAgentTaskActiveRun({
-        id: payload.threadId,
-        expectedRunId: runId,
-      }).catch(() => {});
+      // 兜底确保不会遗留卡死的 active_run_id，并把「worker 早于 ui-stream 失败」时
+      // 残留在运行态的 status 收敛到终态，避免前端无限轮询与缓存永不命中。
+      try {
+        const row = await getAgentTaskById(payload.threadId);
+        const isStuckInRunning = Boolean(
+          row && STUCK_RUNNING_STATUSES.has(row.status)
+        );
+        const fallbackStatus = fatalError ? "failed" : "ready";
+
+        if (row && row.active_run_id === runId) {
+          // 本 Run 仍持有记账：清账，并在需要时一并写终态（单条原子更新）
+          await clearAgentTaskActiveRun({
+            id: payload.threadId,
+            expectedRunId: runId,
+            ...(isStuckInRunning ? { status: fallbackStatus } : {}),
+          });
+        } else if (isStuckInRunning) {
+          // 记账已被其它路径清理（ui-stream/取消/GET 自愈）：只收敛残留的运行态 status。
+          // 注意这里不能用 clearAgentTaskActiveRun —— 它会无条件把 active_run_id 置空，
+          // 可能误清另一个并发 Run 的记账，因此改用只改 status 的 updateAgentTaskStatus。
+          await updateAgentTaskStatus({
+            id: payload.threadId,
+            status: fallbackStatus,
+          });
+        }
+      } catch {
+        // 兜底清理本身失败时不影响 Run 结束语义
+      }
     }
   },
   onCancel: async ({ payload, ctx }) => {

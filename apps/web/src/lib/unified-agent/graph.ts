@@ -204,6 +204,16 @@ export interface PlanReviewResumePayload {
   feedback?: string;
 }
 
+/** 规划审阅阶段允许的 resume 动作（运行期白名单，防止未知 action 落到 `cancel_plan` 兜底）。 */
+const PLAN_REVIEW_ACTIONS = [
+  "approve_plan",
+  "revise_plan",
+  "cancel_plan",
+] as const;
+
+/** 改动审批阶段允许的 resume 动作（运行期白名单，防止未知 action 落到 `finish` 兜底）。 */
+const PUBLISH_APPROVAL_ACTIONS = ["approve_pr", "revise", "finish"] as const;
+
 export interface PublishInterruptPayload {
   kind: "publish_pr";
   repoFullName: string;
@@ -297,6 +307,7 @@ export type UnifiedAgentCustomEvent =
         | "coding"
         | "compacting"
         | "collecting_diff"
+        | "warning"
         | "awaiting_clarification"
         | "awaiting_plan_review"
         | "awaiting_approval"
@@ -467,6 +478,10 @@ const UnifiedAgentState = new StateSchema({
   toolCallCount: z.number().default(0),
   maxSteps: z.number().default(DEFAULT_MAX_CODE_STEPS),
   mutatedInTurn: z.boolean().default(false),
+  // 沙箱被 E2B 回收重建后，检查点里的 Unified Diff 未能成功回放（git apply 失败）。
+  // 此时 state.diff 与沙箱真实状态不一致，必须在 agent 下一次推理时明确提醒，
+  // 否则用户改动会被静默丢失（UI 显示有 diff，沙箱却是干净的）。
+  diffRestoreFailed: z.boolean().default(false),
   changedFiles: z.array(ChangedFileSchema).default(() => []),
   diff: z.string().default(""),
   branchChangedFiles: z.array(ChangedFileSchema).default(() => []),
@@ -1118,14 +1133,37 @@ async function prepareTurnNode(
   };
 }
 
+/**
+ * 判断一个「可能写工作区」的工具是否真的成功产生了改动。
+ * 沙箱工具失败时不会抛异常，而是以输出文本返回（edit_file → `编辑失败：…`、
+ * write_file → `写入失败：…`、run_command → `exitCode: N\n\nstderr:…`），
+ * 因此必须按输出文本判定，避免把失败调用算成 mutatedInTurn（会多跑一次 collect_diff）。
+ * 只读工具（git_diff / read_file / search_code / list_files 等）永不置位。
+ */
+function didMutatingToolSucceed(toolName: string, output: string): boolean {
+  const text = output.trim();
+  if (!text) return false;
+  if (toolName === "edit_file") return !text.startsWith("编辑失败");
+  if (toolName === "write_file") return !text.startsWith("写入失败");
+  if (toolName === "run_command") {
+    const matched = /^exitCode:\s*(-?\d+)/.exec(text);
+    return matched ? Number(matched[1]) === 0 : false;
+  }
+  return false;
+}
+
+/**
+ * 恢复补丁的临时落盘路径：放在 `.git/` 目录内，git 不会跟踪也不会在 `git status`
+ * 中显示，避免沙箱重建期间被并发的子代理 / diff 收集当作未跟踪文件计入 changedFiles。
+ */
+const RESTORE_PATCH_PATH = ".git/.cloudforge-restore.patch";
+
 function routeAfterPrepareTurn(state: typeof UnifiedAgentState.State): string {
   if (state.slashCommand === "compact") {
     return "compact_context";
   }
   return "ensure_workspace";
 }
-
-const RESTORE_PATCH_FILENAME = ".cloudforge-restore.patch";
 
 /**
  * 当原云端沙箱因超时被 E2B 释放并自动重建后，尝试将检查点中保存的 Unified Diff 恢复到新沙箱中。
@@ -1138,9 +1176,22 @@ async function applyPatchInSandbox(
   if (!normalized) return true;
 
   try {
-    await session.writeFile(RESTORE_PATCH_FILENAME, `${normalized}\n`);
+    await session.writeFile(RESTORE_PATCH_PATH, `${normalized}\n`);
+    // 先 --check 确认补丁可应用，再真正 apply；失败时尝试 --3way 兜底，
+    // 避免「部分应用 / 被截断的 diff」被当成恢复成功。
+    const checkRes = await session.exec(
+      `git apply --check --whitespace=nowarn ${RESTORE_PATCH_PATH}`,
+      { cwd: session.repoDir, timeoutMs: 20_000 }
+    );
+    if (checkRes.exitCode !== 0) {
+      const threeWayRes = await session.exec(
+        `git apply --3way --whitespace=nowarn ${RESTORE_PATCH_PATH}`,
+        { cwd: session.repoDir, timeoutMs: 20_000 }
+      );
+      return threeWayRes.exitCode === 0;
+    }
     const res = await session.exec(
-      `git apply --whitespace=nowarn ${RESTORE_PATCH_FILENAME}`,
+      `git apply --whitespace=nowarn ${RESTORE_PATCH_PATH}`,
       { cwd: session.repoDir, timeoutMs: 20_000 }
     );
     return res.exitCode === 0;
@@ -1148,7 +1199,7 @@ async function applyPatchInSandbox(
     return false;
   } finally {
     await session
-      .exec(`rm -f ${RESTORE_PATCH_FILENAME}`, {
+      .exec(`rm -f ${RESTORE_PATCH_PATH}`, {
         cwd: session.repoDir,
         timeoutMs: 8_000,
       })
@@ -1371,6 +1422,25 @@ async function ensureWorkspaceNode(
   const isInitialNote = !state.workspaceNotedSandboxId;
   const needsInitialDiscovery = isInitialNote || state.repoContext === null;
 
+  // 沙箱被 E2B 回收后重建、但检查点里的 Unified Diff 未能成功回放：
+  // 此时 state.diff 与沙箱真实状态不一致，必须显式告警并让 agent 重新核对工作区，
+  // 否则用户的改动会被静默丢失（UI 显示有 diff，沙箱却是干净的）。
+  const hasPendingPatch = Boolean(
+    state.diff.trim() || state.unpushedDiff.trim()
+  );
+  const diffRestoreFailed = hasPendingPatch && !live.diffRestored;
+  if (diffRestoreFailed) {
+    console.warn(
+      `[ensureWorkspaceNode] 沙箱已重建但 Diff 补丁回放失败 (thread=${threadId})`
+    );
+    config?.writer?.({
+      type: "status",
+      phase: "warning",
+      message:
+        "云端沙箱已被重建，但检查点中保存的改动未能完整恢复（git apply 失败）；Agent 将重新核对工作区真实状态，请留意改动是否需要重做。",
+    } satisfies UnifiedAgentCustomEvent);
+  }
+
   const baseUpdate = {
     repoFullName: live.repoFullName,
     baseBranch: live.baseBranch,
@@ -1378,6 +1448,7 @@ async function ensureWorkspaceNode(
     sandboxId: live.sandboxId,
     sandboxRepoUrl: live.sandboxRepoUrl,
     workspaceNotedSandboxId: live.sandboxId,
+    diffRestoreFailed,
   };
 
   if (needsInitialDiscovery) {
@@ -1886,9 +1957,17 @@ async function agentNode(
     messages: state.messages,
     compaction: state.compaction,
   });
+  // 沙箱重建后 Diff 回放失败：在尾部提醒里明确告知，避免模型假设之前的修改仍然存在。
+  // 与其它 tailReminder 一样只在必要时注入，空串不注入以保护 KV Cache 前缀。
+  const restoreFailedReminder = state.diffRestoreFailed
+    ? "[工作区状态警告] 云端沙箱已被 E2B 回收并重建，但检查点中保存的改动未能成功恢复（git apply 失败）。请立即用 `git_diff` 与 `read_file` 核对工作区真实状态；若改动已丢失，请重新实施，绝不要假设之前的编辑仍然存在。"
+    : "";
+  const effectiveTailReminder = [tailReminder, restoreFailedReminder]
+    .filter(Boolean)
+    .join("\n\n");
   const cleanHistory = sanitizeAgentMessages(projectedHistory);
-  const effectiveHistory = tailReminder
-    ? appendTailReminder(cleanHistory, tailReminder)
+  const effectiveHistory = effectiveTailReminder
+    ? appendTailReminder(cleanHistory, effectiveTailReminder)
     : cleanHistory;
   const multimodalHistory = await enrichMessagesWithAttachmentImages({
     threadId,
@@ -2379,14 +2458,8 @@ async function toolsNode(
     // 4. 常规云端沙箱工具（单次并发批次仅消耗 1 轮 stepCount，避免惩罚并行探索/编辑）
     executedSandboxToolInRound = true;
     nextToolCallCount += 1;
-    if (
-      call.name === "edit_file" ||
-      call.name === "write_file" ||
-      call.name === "run_command" ||
-      call.name === "git_diff"
-    ) {
-      mutatedInTurn = true;
-    }
+    // 注意：mutatedInTurn 的置位已移到工具「成功返回」之后（见下方 didMutatingToolSucceed），
+    // 以免把失败的工具调用和只读的 git_diff 误判为产生了工作区改动。
 
     config?.writer?.({
       type: "tool_start",
@@ -2448,6 +2521,11 @@ async function toolsNode(
 
     const durationMs = Date.now() - startedAt;
     const safeOutput = truncateOutput(output);
+
+    // 工具「成功返回」后才置位 mutatedInTurn：失败或被守卫拒绝的调用不算改动了工作区。
+    if (!isError && didMutatingToolSucceed(call.name, output)) {
+      mutatedInTurn = true;
+    }
 
     // CRITICAL P0 顺序：先发射干净的 tool_end 给 UI，再调用 repo-context hook 并将提醒追加到截断后的 ToolMessage 末尾
     config?.writer?.({
@@ -2528,7 +2606,15 @@ async function toolsNode(
     } satisfies UnifiedAgentCustomEvent);
   }
 
-  if (executedSandboxToolInRound) {
+  // 只要本轮处理过任意 tool call 就必须消耗 1 步预算：
+  // update_plan / submit_plan / ask_user_question / delegate_subagent 以及被模式守卫
+  // 拒绝的调用都不递增 nextToolCallCount，只靠 executedSandboxToolInRound 会让模型可以
+  // 反复调用不计步的工具无限循环（stepCount 永不增长，remainingSteps 永远等于 maxSteps）。
+  if (
+    executedSandboxToolInRound ||
+    nextToolCallCount > state.toolCallCount ||
+    toolCalls.length > 0
+  ) {
     nextStepCount += 1;
   }
   if (updatedPlanInRound) {
@@ -3312,6 +3398,17 @@ function planReviewNode(
     workBranch: state.workBranch,
   });
 
+  // 运行期白名单校验：AgentResumePayload 是联合类型，但旧请求重放 / 前后端枚举漂移 /
+  // 用户误发都可能带入未知 action。此前未知 action 会落到下方兜底的 `cancel_plan`，
+  // 导致规划被静默取消且前端没有任何提示 —— 这里显式失败，让问题可见。
+  if (
+    !(PLAN_REVIEW_ACTIONS as readonly string[]).includes(resumeValue.action)
+  ) {
+    throw new Error(
+      `收到未知的规划审阅操作「${String(resumeValue.action)}」，无法继续；请刷新页面后重新审阅 implement.md。`
+    );
+  }
+
   if (resumeValue.action === "approve_plan") {
     config?.writer?.({
       type: "turn_mode",
@@ -3551,6 +3648,17 @@ function publishApprovalNode(
     ...(existingPrUrl ? { existingPrUrl } : {}),
   });
 
+  // 运行期白名单校验：未知 action 此前会落到下方兜底的 `finish`，把待推送的改动静默丢弃。
+  if (
+    !(PUBLISH_APPROVAL_ACTIONS as readonly string[]).includes(
+      resumeValue.action
+    )
+  ) {
+    throw new Error(
+      `收到未知的改动审批操作「${String(resumeValue.action)}」，无法继续；请刷新页面后重新审阅当前 Diff。`
+    );
+  }
+
   if (resumeValue.action === "revise") {
     const feedback = resumeValue.feedback?.trim() || "请检查当前改动并优化。";
     return {
@@ -3621,6 +3729,13 @@ async function publishPrNode(
 
   const repo = parseGitHubRepoUrl(state.repoUrl);
   const token = configurable.githubToken?.trim() || undefined;
+  // 前置校验：缺少 GitHub App 写权限授权时直接给出可读中文错误，
+  // 而不是让 pushBranchAndCreatePr 带着 `Authorization: Bearer undefined` 去打 GitHub API。
+  if (!token) {
+    throw new Error(
+      "当前会话没有获得 GitHub App 写权限授权，无法推送分支或创建 PR；请重新授权具有写权限的仓库后重试。"
+    );
+  }
   const existingPrNumber = state.prNumber > 0 ? state.prNumber : undefined;
   const existingPrUrl = state.prUrl?.trim() || undefined;
 
@@ -3744,11 +3859,19 @@ async function publishPrNode(
     branchCommitCount: nextBranchCommitCount,
     unpushedDiff: postSnap?.unpushedDiff ?? "",
     messages: [
-      new AIMessage(
-        updated
+      new AIMessage({
+        content: updated
           ? `已成功将最新修改推送至分支 \`${activeLive.workBranch}\` 并更新 Pull Request #${prNumber}：${prUrl}\n\n云端沙箱将继续保留，你可随时在当前会话继续修改该 PR，直至 PR 被合并或关闭。`
-          : `已成功推送分支 \`${activeLive.workBranch}\` 并创建 Pull Request #${prNumber}：${prUrl}\n\n云端沙箱将继续保留，你可随时在当前会话继续修改该 PR，直至 PR 被合并或关闭。`
-      ),
+          : `已成功推送分支 \`${activeLive.workBranch}\` 并创建 Pull Request #${prNumber}：${prUrl}\n\n云端沙箱将继续保留，你可随时在当前会话继续修改该 PR，直至 PR 被合并或关闭。`,
+        additional_kwargs: {
+          // 供 hydrateCheckpointMessages 在刷新页面后重建 data-pr 卡片（PR 信息不再只存在于正文文本里）
+          cloudforge_pr: {
+            prUrl,
+            prNumber,
+            workBranch: activeLive.workBranch,
+          },
+        },
+      }),
     ],
   };
 }

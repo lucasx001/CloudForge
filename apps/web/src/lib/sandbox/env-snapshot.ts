@@ -23,6 +23,30 @@ import {
 
 const SNAPSHOT_SETUP_TIMEOUT_MS = 180_000;
 
+/**
+ * 会话取消标记：客户端断开（AbortSignal）时抛出，调用方据此静默收尾而不上报错误。
+ * 该标记不含任何凭证，`redactSecrets` 不会抹掉它。
+ */
+export const SESSION_CANCELLED_MARKER = "__CLOUDFORGE_SESSION_CANCELLED__";
+
+/**
+ * 在关键 await 之前检查取消信号：已取消则抛出带标记的 AbortError，
+ * 由外层 `safeKillSession + redactSecrets` 路径销毁沙箱，避免空转计费。
+ */
+function throwIfCancelled(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  const err = new Error(SESSION_CANCELLED_MARKER);
+  err.name = "AbortError";
+  throw err;
+}
+
+/**
+ * 判定错误是否源自会话取消（用于「不得吞掉取消」的内层 catch）。
+ */
+export function isSessionCancelledError(err: unknown): boolean {
+  return err instanceof Error && err.message.includes(SESSION_CANCELLED_MARKER);
+}
+
 const INSPECT_CANDIDATE_FILES = [
   ".cloudforge.json",
   "bun.lock",
@@ -128,6 +152,8 @@ export interface ProvisionRepoSandboxParams {
   onSandboxCreated?: (sandboxId: string) => Promise<void> | void;
   /** Whether to run initial dependency setup & capture a new snapshot on cold miss */
   warmupSnapshot?: boolean;
+  /** 会话取消信号：客户端断开后立即中止后续克隆 / 安装 / 建快照，避免沙箱空转到 E2B 超时 */
+  signal?: AbortSignal;
 }
 
 export interface ProvisionRepoSandboxResult {
@@ -311,7 +337,10 @@ export async function provisionRepoSandbox(
     onStatus,
     onSandboxCreated,
     warmupSnapshot = false,
+    signal,
   } = params;
+
+  throwIfCancelled(signal);
 
   const secrets = [token, token ? encodeURIComponent(token) : undefined];
   const authUrl = buildAuthenticatedCloneUrl(repo, token);
@@ -323,6 +352,7 @@ export async function provisionRepoSandbox(
   // Step A: 尝试命中仓库级预热环境快照
   // ============================================================
   if (snapshotsEnabled && normalizedBase) {
+    throwIfCancelled(signal);
     const existing = await getRepoEnvSnapshot(repo.fullName, normalizedBase);
     if (existing?.snapshot_id) {
       let snapshotSession: SandboxSession | null = null;
@@ -331,10 +361,12 @@ export async function provisionRepoSandbox(
       onStatus?.("creating_sandbox", "正在从仓库预热快照极速启动云端沙箱...");
 
       try {
+        throwIfCancelled(signal);
         snapshotSession = await createSandboxSession(threadId, {
           template: existing.snapshot_id,
         });
       } catch (err) {
+        if (isSessionCancelledError(err)) throw err;
         console.warn(
           `[env-snapshot] Failed to boot snapshot ${existing.snapshot_id} for ${repo.fullName}:${normalizedBase}:`,
           redactSecrets(
@@ -352,8 +384,10 @@ export async function provisionRepoSandbox(
       if (snapshotSession) {
         try {
           // 确认回调（如取消检测 / 记录 sandboxId）必须在 fallback 捕获外执行，取消信号不走冷启动重试
+          throwIfCancelled(signal);
           await onSandboxCreated?.(snapshotSession.id);
 
+          throwIfCancelled(signal);
           const gitCheck = await snapshotSession.exec(
             `test -d ${shellQuote(`${snapshotSession.repoDir}/.git`)}`,
             { cwd: "/home/user", timeoutMs: 8_000 }
@@ -373,6 +407,7 @@ export async function provisionRepoSandbox(
             );
 
             // 确保 origin 始终干净且提交配置完整（绝不将 Token 写入 .git/config）
+            throwIfCancelled(signal);
             await snapshotSession.exec(
               [
                 `git remote set-url origin ${shellQuote(repo.cloneUrl)}`,
@@ -387,12 +422,14 @@ export async function provisionRepoSandbox(
             let checkedOutExistingWorkBranch = false;
 
             if (preferWorkBranch && cleanWorkBranch) {
+              throwIfCancelled(signal);
               const fetchWorkRes = await snapshotSession.exec(
                 `git fetch --depth 50 ${shellQuote(authUrl)} ${shellQuote(`refs/heads/${cleanWorkBranch}:refs/remotes/origin/${cleanWorkBranch}`)}`,
                 { cwd: snapshotSession.repoDir, timeoutMs: 60_000 }
               );
 
               if (fetchWorkRes.exitCode === 0) {
+                throwIfCancelled(signal);
                 const checkoutWorkRes = await snapshotSession.exec(
                   [
                     `git checkout -f -B ${shellQuote(cleanWorkBranch)} FETCH_HEAD`,
@@ -406,6 +443,7 @@ export async function provisionRepoSandbox(
                 );
 
                 if (checkoutWorkRes.exitCode === 0) {
+                  throwIfCancelled(signal);
                   await snapshotSession.exec(
                     [
                       `(git fetch --depth 50 ${shellQuote(authUrl)} ${shellQuote(`refs/heads/${normalizedBase}:refs/remotes/origin/${normalizedBase}`)} 2>/dev/null || true)`,
@@ -423,6 +461,7 @@ export async function provisionRepoSandbox(
             }
 
             if (!checkedOutExistingWorkBranch) {
+              throwIfCancelled(signal);
               const fetchBaseRes = await snapshotSession.exec(
                 `git fetch --depth 1 ${shellQuote(authUrl)} ${shellQuote(`refs/heads/${normalizedBase}:refs/remotes/origin/${normalizedBase}`)}`,
                 { cwd: snapshotSession.repoDir, timeoutMs: 60_000 }
@@ -448,6 +487,7 @@ export async function provisionRepoSandbox(
                 snapshotSession = null;
                 shouldFallbackToCold = true;
               } else {
+                throwIfCancelled(signal);
                 const resetBaseRes = await snapshotSession.exec(
                   [
                     `git checkout -f -B ${shellQuote(cleanWorkBranch)} FETCH_HEAD`,
@@ -476,6 +516,7 @@ export async function provisionRepoSandbox(
             if (!shouldFallbackToCold && snapshotSession) {
               // 复检 lockfile 哈希：未变化则 0s 复用；变化则增量安装并静默刷新快照
               try {
+                throwIfCancelled(signal);
                 const envInfo = await inspectRepoEnvironment(snapshotSession);
                 if (
                   envInfo.lockfileHash &&
@@ -525,6 +566,7 @@ export async function provisionRepoSandbox(
                         status: "ready",
                       });
                     } catch (snapErr) {
+                      if (isSessionCancelledError(snapErr)) throw snapErr;
                       console.warn(
                         `[env-snapshot] Failed to refresh snapshot for ${repo.fullName}:${normalizedBase}:`,
                         redactSecrets(
@@ -547,13 +589,15 @@ export async function provisionRepoSandbox(
                     normalizedBase
                   ).catch(() => {});
                 }
-              } catch {
+              } catch (err) {
+                if (isSessionCancelledError(err)) throw err;
                 void touchRepoEnvSnapshotUsage(
                   repo.fullName,
                   normalizedBase
                 ).catch(() => {});
               }
 
+              throwIfCancelled(signal);
               return {
                 session: snapshotSession,
                 resolvedBaseBranch: normalizedBase,
@@ -577,6 +621,7 @@ export async function provisionRepoSandbox(
   // ============================================================
   // Step B: 冷启动路径（无可用快照或快照失效）
   // ============================================================
+  throwIfCancelled(signal);
   onStatus?.(
     "creating_sandbox",
     `正在为 ${repo.fullName} 分配 E2B Firecracker 云端沙箱...`
@@ -584,7 +629,9 @@ export async function provisionRepoSandbox(
 
   let coldSession: SandboxSession | null = null;
   try {
+    throwIfCancelled(signal);
     coldSession = await createSandboxSession(threadId);
+    throwIfCancelled(signal);
     await onSandboxCreated?.(coldSession.id);
 
     onStatus?.(
@@ -592,6 +639,7 @@ export async function provisionRepoSandbox(
       `正在克隆仓库 ${repo.fullName} 并切出工作分支 ${cleanWorkBranch}...`
     );
 
+    throwIfCancelled(signal);
     const { resolvedBaseBranch, checkedOutExistingWorkBranch } =
       await cloneRepoInSandbox({
         session: coldSession,
@@ -643,6 +691,7 @@ export async function provisionRepoSandbox(
                 status: "ready",
               });
             } catch (snapErr) {
+              if (isSessionCancelledError(snapErr)) throw snapErr;
               console.warn(
                 `[env-snapshot] Non-fatal snapshot capture error for ${repo.fullName}:${resolvedBaseBranch}:`,
                 redactSecrets(
@@ -656,6 +705,7 @@ export async function provisionRepoSandbox(
           }
         }
       } catch (warmupErr) {
+        if (isSessionCancelledError(warmupErr)) throw warmupErr;
         console.warn(
           `[env-snapshot] Non-fatal warmup error for ${repo.fullName}:${resolvedBaseBranch}:`,
           redactSecrets(
@@ -668,6 +718,7 @@ export async function provisionRepoSandbox(
       }
     }
 
+    throwIfCancelled(signal);
     return {
       session: coldSession,
       resolvedBaseBranch,

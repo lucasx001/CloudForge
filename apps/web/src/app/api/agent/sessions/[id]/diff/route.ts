@@ -3,7 +3,9 @@ import { NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
 import { getAgentTaskById } from "@cloudforge/db";
 import { ensureSessionSandboxForRoute } from "@/lib/sandbox/restore";
+import { toSafeErrorMessage } from "@/lib/server/error-response";
 import { conversationCacheTag } from "@/lib/server/session-cache";
+import { checkAgentTaskOwnership } from "@/lib/server/task-ownership";
 import { getUnifiedAgentGraph } from "@/lib/unified-agent/graph";
 
 export const maxDuration = 60;
@@ -34,17 +36,22 @@ export async function GET(_req: Request, context: RouteContext) {
   }
 
   const task = await getAgentTaskById(threadId);
+
+  // fail-closed：agent_tasks.user_id 可空（用户删除后外键置空），缺失时一律视为无权访问
+  const access = checkAgentTaskOwnership(task, auth.user.id, {
+    forbidden: "无权访问该会话",
+  });
+  if (!access.ok) {
+    return NextResponse.json(
+      { ok: false, error: access.error },
+      { status: access.status }
+    );
+  }
   if (!task) {
+    // 仅为 TypeScript 类型收窄，正常不可达（task 为空时上面的归属守卫已返回 404）
     return NextResponse.json(
       { ok: false, error: "会话不存在" },
       { status: 404 }
-    );
-  }
-
-  if (task.user_id && task.user_id !== auth.user.id) {
-    return NextResponse.json(
-      { ok: false, error: "无权访问该会话" },
-      { status: 403 }
     );
   }
 
@@ -99,14 +106,10 @@ export async function GET(_req: Request, context: RouteContext) {
       recreated,
     });
   } catch (err) {
+    // 上游（E2B / git）原始错误可能包含仓库 URL、内部主机名或堆栈，返回前统一脱敏
+    const safeErr = toSafeErrorMessage(err, "刷新云端沙箱 Diff 失败，请稍后重试");
     return NextResponse.json(
-      {
-        ok: false,
-        error:
-          err instanceof Error
-            ? err.message
-            : "刷新云端沙箱 Diff 失败，请稍后重试",
-      },
+      { ok: false, error: safeErr },
       { status: 500 }
     );
   }

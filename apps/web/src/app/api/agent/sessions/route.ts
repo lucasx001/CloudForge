@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { z } from "zod";
 import { getAuthenticatedUser } from "@/lib/auth/session";
 import {
   type GitHubPullRequestState,
@@ -11,18 +12,57 @@ import {
 } from "@cloudforge/db";
 import { mintRepoScopedTokenForUser } from "@/lib/github-app/client";
 import { getE2BApiKey } from "@cloudforge/sandbox/e2b-provider";
-import { provisionRepoSandbox } from "@/lib/sandbox/env-snapshot";
+import {
+  SESSION_CANCELLED_MARKER,
+  isSessionCancelledError,
+  provisionRepoSandbox,
+} from "@/lib/sandbox/env-snapshot";
 import {
   destroySandboxSession,
   getSandboxProvider,
 } from "@cloudforge/sandbox/registry";
 import { redactSecrets } from "@cloudforge/sandbox/types";
+import { checkAgentTaskOwnership } from "@/lib/server/task-ownership";
 import { getUnifiedAgentGraph } from "@/lib/unified-agent/graph";
 
 export const maxDuration = 300;
 
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const SAFE_BRANCH_REGEX = /^[A-Za-z0-9._/-]+$/;
+
+/**
+ * 基准分支名必须是安全的 git ref 片段：禁止以 `-` / `/` 开头（避免被当作命令行选项）、
+ * 禁止 `..`、禁止以 `/` 或 `.lock` 结尾（避免拒绝服务式非法 ref）。
+ */
+function isSafeBaseBranch(value: string): boolean {
+  if (!SAFE_BRANCH_REGEX.test(value)) return false;
+  if (value.startsWith("-") || value.startsWith("/")) return false;
+  if (value.includes("..")) return false;
+  if (value.endsWith("/") || value.endsWith(".lock")) return false;
+  return true;
+}
+
+const createSessionBodySchema = z.object({
+  /** 缺省时由服务端生成新 UUID；一旦提供必须是合法 UUID，不再静默丢弃 */
+  id: z
+    .string()
+    .trim()
+    .regex(UUID_REGEX, "会话 ID 必须是合法的 UUID")
+    .optional(),
+  repoFullName: z
+    .string()
+    .trim()
+    .min(1, "请先选择一个已通过 GitHub 授权的仓库")
+    .max(200, "仓库名不能超过 200 个字符"),
+  baseBranch: z
+    .string()
+    .trim()
+    .max(200, "基准分支名不能超过 200 个字符")
+    .refine(isSafeBaseBranch, "基准分支名不合法")
+    .optional(),
+});
 
 interface SessionRecordDto {
   id: string;
@@ -40,12 +80,6 @@ interface SessionRecordDto {
   updatedAt: number;
 }
 
-interface CreateSessionBody {
-  id?: string;
-  repoFullName?: string;
-  baseBranch?: string;
-}
-
 export async function POST(req: Request) {
   const auth = await getAuthenticatedUser();
   if (!auth) {
@@ -55,9 +89,9 @@ export async function POST(req: Request) {
     );
   }
 
-  let body: CreateSessionBody;
+  let rawBody: unknown;
   try {
-    body = (await req.json()) as CreateSessionBody;
+    rawBody = await req.json();
   } catch {
     return NextResponse.json(
       { error: "请求体必须是合法的 JSON" },
@@ -65,22 +99,55 @@ export async function POST(req: Request) {
     );
   }
 
-  const rawRepo = body.repoFullName?.trim() ?? "";
-  if (!rawRepo) {
+  const parsedBody = createSessionBodySchema.safeParse(rawBody);
+  if (!parsedBody.success) {
     return NextResponse.json(
-      { error: "请先选择一个已通过 GitHub 授权的仓库" },
+      { error: parsedBody.error.issues[0]?.message ?? "请求参数不合法" },
       { status: 400 }
     );
   }
 
+  const threadId = parsedBody.data.id ?? crypto.randomUUID();
+  const requestedBaseBranch = parsedBody.data.baseBranch ?? null;
+
   let parsedRepo: ReturnType<typeof parseGitHubRepoUrl>;
   try {
-    parsedRepo = parseGitHubRepoUrl(rawRepo);
+    parsedRepo = parseGitHubRepoUrl(parsedBody.data.repoFullName);
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "无效的 GitHub 仓库名" },
       { status: 400 }
     );
+  }
+
+  // 归属与冲突校验：threadId 会暴露在会话 URL 中，必须在建记录 / 分配沙箱前
+  // 确认该会话属于当前用户且仓库一致，否则他人可借已知 threadId 劫持受害者会话。
+  const existingTask = await getAgentTaskById(threadId);
+  if (existingTask) {
+    const access = checkAgentTaskOwnership(existingTask, auth.user.id);
+    if (!access.ok) {
+      return NextResponse.json(
+        { error: access.error },
+        { status: access.status }
+      );
+    }
+    if (
+      (existingTask.repo_full_name ?? "").toLowerCase() !==
+      parsedRepo.fullName.toLowerCase()
+    ) {
+      return NextResponse.json(
+        {
+          error: `该会话已绑定仓库 ${existingTask.repo_full_name}，不允许改绑到其它仓库，请新建会话`,
+        },
+        { status: 409 }
+      );
+    }
+    if (existingTask.active_run_id) {
+      return NextResponse.json(
+        { error: "该会话正在执行 Agent 任务，请等待当前任务结束后再重试" },
+        { status: 409 }
+      );
+    }
   }
 
   const minted = await mintRepoScopedTokenForUser({
@@ -110,14 +177,8 @@ export async function POST(req: Request) {
     );
   }
 
-  const candidateId = body.id?.trim();
-  const threadId =
-    candidateId && UUID_REGEX.test(candidateId)
-      ? candidateId
-      : crypto.randomUUID();
   const shortId = threadId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 8) || "task";
   const workBranch = `codex/${shortId}`;
-  const requestedBaseBranch = body.baseBranch?.trim() || null;
 
   const secrets = [
     minted.token,
@@ -176,7 +237,6 @@ export async function POST(req: Request) {
 
         emit({ type: "created", session: initialSession });
 
-        const CANCELLED_MARKER = "__CLOUDFORGE_SESSION_CANCELLED__";
         const { session: sandbox, resolvedBaseBranch } =
           await provisionRepoSandbox({
             threadId,
@@ -185,10 +245,12 @@ export async function POST(req: Request) {
             workBranch,
             token: minted.token,
             warmupSnapshot: true,
+            // 取消信号向下透传：客户端断开后立即中止后续克隆 / 安装 / 建快照，避免沙箱空转到 E2B 超时
+            signal: req.signal,
             onSandboxCreated: async (sandboxId) => {
               createdSandboxId = sandboxId;
               if (await isCancelledOrDeleted()) {
-                throw new Error(CANCELLED_MARKER);
+                throw new Error(SESSION_CANCELLED_MARKER);
               }
               await updateAgentTaskStatus({
                 id: threadId,
@@ -198,6 +260,9 @@ export async function POST(req: Request) {
               });
             },
             onStatus: (phase, message) => {
+              if (req.signal.aborted) {
+                throw new Error(SESSION_CANCELLED_MARKER);
+              }
               emit({
                 type: "status",
                 phase,
@@ -261,7 +326,7 @@ export async function POST(req: Request) {
           );
         }
         if (
-          (err instanceof Error && err.message.includes("__CLOUDFORGE_SESSION_CANCELLED__")) ||
+          isSessionCancelledError(err) ||
           (await isCancelledOrDeleted().catch(() => false))
         ) {
           return;

@@ -20,25 +20,67 @@ const GIT_REMOTE_COMMAND_REGEX =
   /\bgit\b[^;&|\n]*\b(push|fetch|pull|ls-remote|clone)\b/i;
 const GIT_PUSH_COMMAND_REGEX = /\bgit\b[^;&|\n]*\bpush\b/i;
 const GIT_DRY_RUN_FLAG_REGEX = /(?:^|\s)(?:--dry-run|-n)(?=\s|$)/;
+/**
+ * 一旦命令中出现 shell 组合符（; && || | &）、子命令替换（$( 与反引号）、换行或输出重定向，
+ * 就认为「凭证注入不安全」：因为凭证若进入整条 shell 的环境或参数，任何后续子命令/程序都能读到它。
+ */
+const SHELL_COMPOUND_COMMAND_REGEX = /[;&|`\n\r><]|\$\(/;
+/** 只有命令行首个可执行 token 就是 git 本身（如 `git push origin HEAD`）时才允许前置 `-c` 凭证参数 */
+const LEADING_GIT_TOKEN_REGEX = /^(\s*)git(?=\s|$)/;
 
-function buildGitAuthRuntime(githubToken?: string): {
+export interface GitAuthRuntime {
+  /** 已由 shellQuote 处理过的 `-c` 配置参数片段，仅可拼在 git 可执行文件之后、子命令之前 */
+  args: string[];
+  /** 仅包含非敏感开关（禁用交互式提示），绝不承载任何凭证 */
   envs: Record<string, string>;
+  /** 需要在工具输出中脱敏的敏感串 */
   secrets: string[];
-} | null {
+  /** 可直接接在 shell 中 `git` 之后的命令前缀，例如 `git -c '...' -c 'push.default=current'` */
+  prefix: string;
+}
+
+/**
+ * 构建「只作用于单条 git 子命令」的 GitHub 凭证参数。
+ *
+ * 安全不变量：Installation Token 只以 `git -c http.<repoUrl>.extraHeader=...` 命令行参数形式
+ * 传递给这一条 git 进程，绝不写入 `.git/config`、DB、state、日志，也不再通过
+ * `GIT_CONFIG_VALUE_*` 之类的进程级环境变量下发（那样整条 shell 的任何子命令都能读到 Token）。
+ */
+export function buildGitAuthRuntime(
+  githubToken?: string
+): GitAuthRuntime | null {
   const token = githubToken?.trim();
   if (!token) return null;
   const basicAuth = Buffer.from(`x-access-token:${token}`).toString("base64");
+  const extraHeader = `AUTHORIZATION: basic ${basicAuth}`;
+  const args = [
+    shellQuote(`http.https://github.com/.extraHeader=${extraHeader}`),
+    shellQuote("push.default=current"),
+  ];
   return {
-    envs: {
-      GIT_TERMINAL_PROMPT: "0",
-      GIT_CONFIG_COUNT: "2",
-      GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
-      GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basicAuth}`,
-      GIT_CONFIG_KEY_1: "push.default",
-      GIT_CONFIG_VALUE_1: "current",
-    },
-    secrets: [token, encodeURIComponent(token), basicAuth],
+    args,
+    envs: { GIT_TERMINAL_PROMPT: "0" },
+    secrets: [token, encodeURIComponent(token), basicAuth, extraHeader],
+    prefix: ["git", ...args].join(" "),
   };
+}
+
+/**
+ * 把单条 git 命令改写为 `git -c '<凭证>' ... <子命令>`，让凭证只绑定这条 git 进程。
+ * 检测到组合命令 / 重定向 / 非 git 开头时返回 null，由调用方直接拒绝注入凭证
+ * （宁可拒绝，也绝不退回进程级环境变量方案）。
+ */
+export function injectGitAuthArgs(
+  command: string,
+  gitAuth: GitAuthRuntime
+): string | null {
+  if (SHELL_COMPOUND_COMMAND_REGEX.test(command)) return null;
+  if (!LEADING_GIT_TOKEN_REGEX.test(command)) return null;
+  return command.replace(
+    LEADING_GIT_TOKEN_REGEX,
+    (_match, leadingWhitespace: string) =>
+      `${leadingWhitespace}${gitAuth.prefix}`
+  );
 }
 
 const ClarificationOptionSchema = z.object({
@@ -394,6 +436,9 @@ function createWriteSandboxTools(
 
   const writeFileTool = tool(
     async ({ path, content }) => {
+      if (isVirtualAttachmentPath(path)) {
+        return `写入失败：${VIRTUAL_ATTACHMENTS_DIR} 为只读附件隔离目录，不可直接写入。`;
+      }
       const liveSession = requireSandboxSession(session, "write_file");
       await liveSession.writeFile(path, content);
       return `已成功写入 ${path}（${content.length} 字符）。`;
@@ -424,7 +469,17 @@ function createWriteSandboxTools(
         ? buildGitAuthRuntime(runtimeCtx?.githubToken)
         : null;
 
-      const res = await liveSession.exec(command, {
+      // 凭证只通过 `git -c ...` 前置到单条 git 子命令，绝不注入整条 shell 环境变量
+      let effectiveCommand = command;
+      if (gitAuth) {
+        const injected = injectGitAuthArgs(command, gitAuth);
+        if (!injected) {
+          return "exitCode: 1\n\nstderr:\n检测到组合命令，出于安全考虑不为其注入 GitHub 凭证；请把 git 命令单独执行（不要与其他命令通过 ; && || | & 、重定向 > < 、换行或子命令替换 $( ) ` 组合）。";
+        }
+        effectiveCommand = injected;
+      }
+
+      const res = await liveSession.exec(effectiveCommand, {
         cwd: liveSession.repoDir,
         timeoutMs,
         ...(gitAuth ? { envs: gitAuth.envs } : {}),
@@ -438,16 +493,18 @@ function createWriteSandboxTools(
         !GIT_DRY_RUN_FLAG_REGEX.test(command)
       ) {
         const targetBranch = runtimeCtx?.workBranch?.trim();
+        // 同步 refs 时需要再次访问远端，凭证同样以 `git -c` 前缀限定到每个 git 进程
+        const gitCmd = gitAuth.prefix;
         const syncCmd = targetBranch
           ? [
-              `REMOTE_SHA=$(git ls-remote origin ${shellQuote(`refs/heads/${targetBranch}`)} 2>/dev/null | awk 'NR==1 {print $1}')`,
-              `if [ -n "$REMOTE_SHA" ] && git cat-file -e "$REMOTE_SHA^{commit}" 2>/dev/null; then git update-ref refs/cloudforge/pushed "$REMOTE_SHA" && git update-ref refs/cloudforge/base "$REMOTE_SHA"; fi`,
+              `REMOTE_SHA=$(${gitCmd} ls-remote origin ${shellQuote(`refs/heads/${targetBranch}`)} 2>/dev/null | awk 'NR==1 {print $1}')`,
+              `if [ -n "$REMOTE_SHA" ] && ${gitCmd} cat-file -e "$REMOTE_SHA^{commit}" 2>/dev/null; then ${gitCmd} update-ref refs/cloudforge/pushed "$REMOTE_SHA" && ${gitCmd} update-ref refs/cloudforge/base "$REMOTE_SHA"; fi`,
             ].join(" ; ")
           : [
               `CUR_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)`,
               `if [ -n "$CUR_BRANCH" ] && [ "$CUR_BRANCH" != "HEAD" ]; then`,
-              `  REMOTE_SHA=$(git ls-remote origin "refs/heads/$CUR_BRANCH" 2>/dev/null | awk 'NR==1 {print $1}');`,
-              `  if [ -n "$REMOTE_SHA" ] && git cat-file -e "$REMOTE_SHA^{commit}" 2>/dev/null; then git update-ref refs/cloudforge/pushed "$REMOTE_SHA" && git update-ref refs/cloudforge/base "$REMOTE_SHA"; fi;`,
+              `  REMOTE_SHA=$(${gitCmd} ls-remote origin "refs/heads/$CUR_BRANCH" 2>/dev/null | awk 'NR==1 {print $1}');`,
+              `  if [ -n "$REMOTE_SHA" ] && ${gitCmd} cat-file -e "$REMOTE_SHA^{commit}" 2>/dev/null; then ${gitCmd} update-ref refs/cloudforge/pushed "$REMOTE_SHA" && ${gitCmd} update-ref refs/cloudforge/base "$REMOTE_SHA"; fi;`,
               `fi`,
             ].join(" ");
         await liveSession
@@ -459,6 +516,8 @@ function createWriteSandboxTools(
           .catch(() => {});
       }
 
+      // 注意：凭证已改为 `git -c` 参数下发，不再存在 GIT_CONFIG_VALUE_* 历史残留值；secrets 覆盖
+      // 原始 token、URL 编码 token、base64 basic auth 与完整 AUTHORIZATION 头
       const redactList = gitAuth?.secrets ?? [];
       const safeStdout = redactSecrets(res.stdout.trim(), redactList);
       const safeStderr = redactSecrets(res.stderr.trim(), redactList);

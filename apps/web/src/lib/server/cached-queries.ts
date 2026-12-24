@@ -45,10 +45,12 @@ export interface HydratedCheckpointState {
   contextStatus: ContextStatusData | null;
 }
 
-export async function readHydratedCheckpointDirect(
+/** 构造空快照（检查点尚未写入或读取失败时的最小合法状态） */
+function createEmptyHydratedState(
   threadId: string
-): Promise<HydratedCheckpointState> {
-  const result: HydratedCheckpointState = {
+): HydratedCheckpointState {
+  void threadId;
+  return {
     messages: [],
     changedFiles: [],
     diff: "",
@@ -64,6 +66,16 @@ export async function readHydratedCheckpointDirect(
     repoContext: null,
     contextStatus: null,
   };
+}
+
+/**
+ * 直读 LangGraph Checkpoint 并反序列化消息（不带 `"use cache"`）。
+ * 读取失败会抛错，由调用方决定降级，绝不能把失败结果写进缓存。
+ */
+export async function readHydratedCheckpointDirect(
+  threadId: string
+): Promise<HydratedCheckpointState> {
+  const result: HydratedCheckpointState = createEmptyHydratedState(threadId);
 
   try {
     const unifiedGraph = await getUnifiedAgentGraph();
@@ -183,9 +195,25 @@ export async function readHydratedCheckpointDirect(
       "[readHydratedCheckpointDirect] Failed to read LangGraph checkpoint:",
       err
     );
+    // 读取失败必须上抛：调用方可降级为空快照，但绝不能把失败结果固化进 `"use cache"`
+    throw err;
   }
 
   return result;
+}
+
+/**
+ * 非缓存路径的对外包装：读取失败时降级为空快照，不写任何缓存。
+ */
+export async function readHydratedCheckpointSafe(
+  threadId: string
+): Promise<HydratedCheckpointState> {
+  try {
+    return await readHydratedCheckpointDirect(threadId);
+  } catch {
+    // 非缓存路径：读取失败时降级为空快照，不写任何缓存
+    return createEmptyHydratedState(threadId);
+  }
 }
 
 /**
@@ -193,7 +221,8 @@ export async function readHydratedCheckpointDirect(
  * - 参数 `(threadId, taskUpdatedAt, taskStatus)` 自动参与 Next.js 缓存键生成；
  * - 即使 Trigger.dev 独立 Worker 进程更新了 Neon 数据库，`taskUpdatedAt` 变化也会自动穿透缓存，100% 避免脏读；
  * - 同时绑定 `cacheTag("conversation:<threadId>")`，支持 Server Action `updateTag` / Route Handler `revalidateTag` 主动失效；
- * - 严格不访问 `cookies()` / `headers()`，且参数仅包含无敏感信息的主键与版本号，符合 Cache Components 安全规范。
+ * - 严格不访问 `cookies()` / `headers()`，且参数仅包含无敏感信息的主键与版本号，符合 Cache Components 安全规范；
+ * - 内部直连 `readHydratedCheckpointDirect`（失败会抛错），因此一次读取抖动不会被 `"use cache"` 固化成「历史对话为空」。
  */
 export async function getCachedHydratedCheckpoint(
   threadId: string,

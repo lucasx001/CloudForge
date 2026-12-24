@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { getDrizzleDb } from "./drizzle";
 import { isDatabaseConfigured, withPgRetry } from "./pool";
 import {
@@ -357,16 +357,22 @@ export async function updateAgentTaskStatus(params: {
     .where(eq(agentTasks.id, params.id));
 }
 
+/**
+ * 以 CAS（条件更新）方式抢占会话的 active_run_id：
+ * 仅当该会话当前没有活跃 Run（`active_run_id IS NULL`）或已被同一 Run 占用时才写入成功，
+ * 避免多个标签页/并发派发互相覆盖 `active_run_id` 后出现重复执行同一 turn。
+ * DB 未配置时返回 `{ acquired: true }` 以保持本地可调试。
+ */
 export async function setAgentTaskActiveRun(params: {
   id: string;
   runId: string;
   baseMsgCount?: number | null;
   userPrompt?: string | null;
   status?: string;
-}): Promise<void> {
-  if (!isDatabaseConfigured()) return;
+}): Promise<{ acquired: boolean }> {
+  if (!isDatabaseConfigured()) return { acquired: true };
   const db = getDrizzleDb();
-  await db
+  const updated = await db
     .update(agentTasks)
     .set({
       active_run_id: params.runId,
@@ -379,7 +385,15 @@ export async function setAgentTaskActiveRun(params: {
       ...(params.status !== undefined ? { status: params.status } : {}),
       updated_at: Date.now(),
     })
-    .where(eq(agentTasks.id, params.id));
+    .where(
+      and(
+        eq(agentTasks.id, params.id),
+        or(isNull(agentTasks.active_run_id), eq(agentTasks.active_run_id, params.runId))
+      )
+    )
+    .returning({ id: agentTasks.id });
+
+  return { acquired: updated.length > 0 };
 }
 
 export async function clearAgentTaskActiveRun(params: {
@@ -389,8 +403,13 @@ export async function clearAgentTaskActiveRun(params: {
 }): Promise<void> {
   if (!isDatabaseConfigured()) return;
   const db = getDrizzleDb();
+  // 传入 expectedRunId 时严格按 `active_run_id = expectedRunId` 匹配（CAS），
+  // 防止过期 Run 的收尾逻辑误清另一个标签页刚写入的新 Run；未提供时才退回按 id 宽松匹配。
   const condition = params.expectedRunId
-    ? sql`${agentTasks.id} = ${params.id} AND (${agentTasks.active_run_id} = ${params.expectedRunId} OR ${agentTasks.active_run_id} IS NULL)`
+    ? and(
+        eq(agentTasks.id, params.id),
+        eq(agentTasks.active_run_id, params.expectedRunId)
+      )
     : eq(agentTasks.id, params.id);
 
   await db

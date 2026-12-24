@@ -2,7 +2,12 @@ import { NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
 import { getAgentTaskById } from "@cloudforge/db";
 import { ensureSessionSandboxForRoute } from "@/lib/sandbox/restore";
-import { resolveRepoPath, shellQuote } from "@cloudforge/sandbox/types";
+import { toSafeErrorMessage } from "@/lib/server/error-response";
+import { checkAgentTaskOwnership } from "@/lib/server/task-ownership";
+import {
+  resolveReadableSandboxPath,
+  shellQuote,
+} from "@cloudforge/sandbox/types";
 
 export const maxDuration = 120;
 
@@ -12,6 +17,7 @@ interface RouteContext {
 
 const MAX_TREE_FILES = 2500;
 const MAX_PREVIEW_BYTES = 512 * 1024;
+const MAX_FILE_PATH_LENGTH = 1024;
 
 export async function GET(req: Request, context: RouteContext) {
   const auth = await getAuthenticatedUser();
@@ -32,17 +38,22 @@ export async function GET(req: Request, context: RouteContext) {
   }
 
   const task = await getAgentTaskById(threadId);
+
+  // fail-closed：agent_tasks.user_id 可空（用户删除后外键置空），缺失时一律视为无权访问
+  const access = checkAgentTaskOwnership(task, auth.user.id, {
+    forbidden: "无权访问该会话的仓库文件",
+  });
+  if (!access.ok) {
+    return NextResponse.json(
+      { ok: false, error: access.error },
+      { status: access.status }
+    );
+  }
   if (!task) {
+    // 仅为 TypeScript 类型收窄，正常不可达（task 为空时上面的归属守卫已返回 404）
     return NextResponse.json(
       { ok: false, error: "会话不存在" },
       { status: 404 }
-    );
-  }
-
-  if (task.user_id && task.user_id !== auth.user.id) {
-    return NextResponse.json(
-      { ok: false, error: "无权访问该会话的仓库文件" },
-      { status: 403 }
     );
   }
 
@@ -77,14 +88,13 @@ export async function GET(req: Request, context: RouteContext) {
       auth,
     });
   } catch (err) {
+    // 上游（E2B / git）原始错误可能包含仓库 URL、内部主机名或堆栈，返回前统一脱敏
+    const safeErr = toSafeErrorMessage(
+      err,
+      "连接或重建云端沙箱失败，请稍后重试"
+    );
     return NextResponse.json(
-      {
-        ok: false,
-        error:
-          err instanceof Error
-            ? err.message
-            : "连接或重建云端沙箱失败，请稍后重试",
-      },
+      { ok: false, error: safeErr },
       { status: 500 }
     );
   }
@@ -95,9 +105,24 @@ export async function GET(req: Request, context: RouteContext) {
 
   // 模式 A：读取指定文件内容
   if (requestedPath) {
-    let absPath: string;
+    if (requestedPath.length > MAX_FILE_PATH_LENGTH) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: `文件路径过长（最多 ${MAX_FILE_PATH_LENGTH} 个字符）`,
+        },
+        { status: 400 }
+      );
+    }
+
+    // 校验必须与读取使用同一种解析语义：session.readFile() 内部走 resolveReadableSandboxPath
+    let resolved: { absPath: string; isAttachment: boolean };
     try {
-      absPath = resolveRepoPath(session.repoDir, requestedPath);
+      resolved = resolveReadableSandboxPath(
+        session.repoDir,
+        requestedPath,
+        session.attachmentsDir
+      );
     } catch (err) {
       return NextResponse.json(
         {
@@ -107,6 +132,22 @@ export async function GET(req: Request, context: RouteContext) {
         { status: 400 }
       );
     }
+
+    // session.readFile() 走 resolveReadableSandboxPath，会把 .attachments/** 映射到仓库外的
+    // 附件隔离目录；而仓库文件接口只应暴露 repoDir 内的内容，因此这里显式拒绝虚拟附件路径
+    // （附件请走 /api/agent/attachments/[id]）。校验与读取必须使用同一种解析语义。
+    if (resolved.isAttachment) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            "不允许通过仓库文件接口读取附件隔离目录（.attachments）中的文件，请使用附件下载接口",
+        },
+        { status: 400 }
+      );
+    }
+
+    const absPath = resolved.absPath;
 
     try {
       const quotedPath = shellQuote(absPath);
@@ -173,14 +214,10 @@ export async function GET(req: Request, context: RouteContext) {
         sandboxMeta,
       });
     } catch (err) {
+      // 上游（E2B / git）原始错误可能包含仓库 URL、内部主机名或堆栈，返回前统一脱敏
+      const safeErr = toSafeErrorMessage(err, `读取文件失败：${requestedPath}`);
       return NextResponse.json(
-        {
-          ok: false,
-          error:
-            err instanceof Error
-              ? err.message
-              : `读取文件失败：${requestedPath}`,
-        },
+        { ok: false, error: safeErr },
         { status: 500 }
       );
     }
@@ -225,12 +262,13 @@ export async function GET(req: Request, context: RouteContext) {
       truncated,
     });
   } catch (err) {
+    // 上游（E2B / git）原始错误可能包含仓库 URL、内部主机名或堆栈，返回前统一脱敏
+    const safeErr = toSafeErrorMessage(
+      err,
+      "获取仓库文件树失败，请稍后重试"
+    );
     return NextResponse.json(
-      {
-        ok: false,
-        error:
-          err instanceof Error ? err.message : "获取仓库文件树失败，请稍后重试",
-      },
+      { ok: false, error: safeErr },
       { status: 500 }
     );
   }

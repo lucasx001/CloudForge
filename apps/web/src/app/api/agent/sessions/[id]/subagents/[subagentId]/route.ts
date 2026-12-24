@@ -10,6 +10,7 @@ import type {
   SubagentDetailResponse,
 } from "@/lib/chat/types";
 import { getAgentSubagentById, getAgentTaskById } from "@cloudforge/db";
+import { checkAgentTaskOwnership } from "@/lib/server/task-ownership";
 import {
   buildSubagentThreadId,
   getSubagentGraph,
@@ -25,19 +26,39 @@ export async function GET(
   }
 
   const { id, subagentId } = await context.params;
-  const threadId = decodeURIComponent(id || "").trim();
-  const normalizedSubId = decodeURIComponent(subagentId || "").trim();
+
+  let threadId: string;
+  let normalizedSubId: string;
+  try {
+    threadId = decodeURIComponent(id || "").trim();
+    normalizedSubId = decodeURIComponent(subagentId || "").trim();
+  } catch {
+    // 畸形 % 编码会抛 URIError，不能让它冒泡成 500
+    return NextResponse.json(
+      { error: "会话或子任务 ID 的 URL 编码格式非法" },
+      { status: 400 }
+    );
+  }
 
   if (!threadId || !normalizedSubId) {
     return NextResponse.json({ error: "缺少合法的会话或子任务 ID" }, { status: 400 });
   }
 
   const task = await getAgentTaskById(threadId);
-  if (!task) {
-    return NextResponse.json({ error: "会话不存在" }, { status: 404 });
+
+  // fail-closed：agent_tasks.user_id 可空（用户删除后外键置空），缺失时一律视为无权访问
+  const access = checkAgentTaskOwnership(task, auth.user.id, {
+    forbidden: "无权访问该会话",
+  });
+  if (!access.ok) {
+    return NextResponse.json(
+      { error: access.error },
+      { status: access.status }
+    );
   }
-  if (task.user_id && task.user_id !== auth.user.id) {
-    return NextResponse.json({ error: "无权访问该会话" }, { status: 403 });
+  if (!task) {
+    // 仅为 TypeScript 类型收窄，正常不可达（task 为空时上面的归属守卫已返回 404）
+    return NextResponse.json({ error: "会话不存在" }, { status: 404 });
   }
 
   const subThreadId = buildSubagentThreadId(threadId, normalizedSubId);

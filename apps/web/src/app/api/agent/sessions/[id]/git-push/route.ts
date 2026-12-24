@@ -14,6 +14,11 @@ import { mintRepoScopedTokenForUser } from "@/lib/github-app/client";
 import { ensureSessionSandboxForRoute } from "@/lib/sandbox/restore";
 import { redactSecrets } from "@cloudforge/sandbox/types";
 import { conversationCacheTag } from "@/lib/server/session-cache";
+import {
+  summarizeUpstreamError,
+  toSafeErrorMessage,
+} from "@/lib/server/error-response";
+import { checkAgentTaskOwnership } from "@/lib/server/task-ownership";
 import { inspectTriggerRun } from "@/lib/trigger/server";
 import { getUnifiedAgentGraph } from "@/lib/unified-agent/graph";
 import { buildFallbackAngularCommitMessage } from "@/lib/workbench/commit-message-format";
@@ -22,6 +27,44 @@ export const maxDuration = 120;
 
 interface RouteContext {
   params: Promise<{ id: string }>;
+}
+
+/**
+ * Git 操作错误状态码分层：上游 git / GitHub 原始报错一律是裸 Error，
+ * 路由层按消息语义收敛状态码，避免把「无权限」误报成 400 让前端无法区分处理。
+ */
+const GIT_PUSH_FORBIDDEN_HINTS = [
+  "未获得 github app 写权限授权",
+  "无权",
+  "authentication failed",
+  "permission denied",
+  "could not read username",
+  "could not read password",
+  "invalid username or password",
+  "not authorized",
+  "bad credentials",
+  "returned error: 401",
+  "returned error: 403",
+];
+
+const GIT_PUSH_BAD_REQUEST_HINTS = [
+  "请输入",
+  "无效",
+  "不合法",
+  "缺少",
+  "不能为空",
+  "超过",
+];
+
+function classifyGitPushErrorStatus(err: unknown): 400 | 403 | 500 {
+  const message = (err instanceof Error ? err.message : "").toLowerCase();
+  if (GIT_PUSH_FORBIDDEN_HINTS.some((hint) => message.includes(hint))) {
+    return 403;
+  }
+  if (GIT_PUSH_BAD_REQUEST_HINTS.some((hint) => message.includes(hint))) {
+    return 400;
+  }
+  return 500;
 }
 
 const gitPushInputSchema = z.object({
@@ -83,6 +126,16 @@ export async function POST(req: Request, context: RouteContext) {
   }
 
   const task = await getAgentTaskById(threadId);
+  // fail-closed：`agent_tasks.user_id` 可空，NULL 时绝不放行
+  const access = checkAgentTaskOwnership(task, auth.user.id, {
+    forbidden: "无权操作该会话",
+  });
+  if (!access.ok) {
+    return NextResponse.json(
+      { ok: false, error: access.error },
+      { status: access.status }
+    );
+  }
   if (!task) {
     return NextResponse.json(
       { ok: false, error: "会话不存在" },
@@ -90,16 +143,13 @@ export async function POST(req: Request, context: RouteContext) {
     );
   }
 
-  if (task.user_id && task.user_id !== auth.user.id) {
-    return NextResponse.json(
-      { ok: false, error: "无权操作该会话" },
-      { status: 403 }
-    );
-  }
-
   if (task.active_run_id) {
-    const inspected = await inspectTriggerRun(task.active_run_id);
-    if (inspected?.isActive) {
+    const inspected = await inspectTriggerRun(task.active_run_id).catch(
+      () => null
+    );
+    // 只有确认 Run 已终态（lifecycle === "terminal"）才放行；active 与 unknown
+    // 一律保守拒绝，避免与 Agent 并发写同一工作分支。
+    if (!inspected || inspected.lifecycle !== "terminal") {
       return NextResponse.json(
         {
           ok: false,
@@ -395,10 +445,27 @@ export async function POST(req: Request, context: RouteContext) {
       recreated,
     });
   } catch (err) {
-    const safeMsg = redactSecrets(
-      err instanceof Error ? err.message : "Git 操作执行失败",
-      secrets
+    const status = classifyGitPushErrorStatus(err);
+    if (status === 500) {
+      // 上游原始异常只回传中文前缀概括，避免泄漏命令回显 / 内部信息
+      return NextResponse.json(
+        {
+          ok: false,
+          error: summarizeUpstreamError(
+            err,
+            "云端 Git 操作失败，请稍后重试",
+            secrets
+          ),
+        },
+        { status: 500 }
+      );
+    }
+    return NextResponse.json(
+      {
+        ok: false,
+        error: toSafeErrorMessage(err, "Git 操作执行失败", secrets),
+      },
+      { status }
     );
-    return NextResponse.json({ ok: false, error: safeMsg }, { status: 400 });
   }
 }

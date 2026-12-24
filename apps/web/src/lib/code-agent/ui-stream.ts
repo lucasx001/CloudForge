@@ -31,6 +31,13 @@ const TRANSIENT_STATUS_PHASES = new Set([
   "coding",
   "compacting",
   "collecting_diff",
+  // 以下三个 phase 在 LangGraph 节点的 interrupt() 之前发出：恢复执行时 LangGraph 会从节点开头重放，
+  // 若走持久化分支（写入 message.parts），每次 resume 都会在历史消息里多留一条重复状态气泡。
+  // 前端 store 的 awaiting_* 状态由 transient 的 data-interrupt 事件与数据库会话状态驱动，
+  // 不依赖这些持久化状态 part，因此统一按 transient 交由 useChat({ onData }) 处理。
+  "awaiting_clarification",
+  "awaiting_plan_review",
+  "awaiting_approval",
 ]);
 
 function isAbortError(err: unknown): boolean {
@@ -39,6 +46,40 @@ function isAbortError(err: unknown): boolean {
     err.name === "AbortError" ||
     err.message.toLowerCase().includes("aborted")
   );
+}
+
+/**
+ * 递归逐字段脱敏任意值（用于下发到 SSE 的工具入参）。
+ * 注意：不能用 `JSON.stringify` 往返，secret 中含引号/换行时会被转义，导致 `redactSecrets` 匹配失败。
+ */
+function redactValueDeep(
+  value: unknown,
+  secrets: Array<string | undefined | null>
+): unknown {
+  if (typeof value === "string") {
+    return redactSecrets(value, secrets);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactValueDeep(item, secrets));
+  }
+  if (value && typeof value === "object") {
+    const redacted: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(
+      value as Record<string, unknown>
+    )) {
+      redacted[key] = redactValueDeep(item, secrets);
+    }
+    return redacted;
+  }
+  return value;
+}
+
+/** 对工具入参对象逐 key 递归脱敏（保留原始结构，不做序列化往返） */
+function redactArgsDeep(
+  args: Record<string, unknown>,
+  secrets: Array<string | undefined | null>
+): Record<string, unknown> {
+  return redactValueDeep(args, secrets) as Record<string, unknown>;
 }
 
 export interface CreateUnifiedAgentUiStreamParams {
@@ -97,6 +138,8 @@ export function createUnifiedAgentUiStream({
       let createdPr = false;
       let turnMode: AgentTurnMode | undefined;
       const usageAccumulator = createUsageAccumulator();
+      // 按 message id 记录上一次上报的用量签名，用于识别重复上报（见下方 stepUsage 处）
+      const lastUsageSignatureByMessageId = new Map<string, string>();
       let subagentInputTokens = 0;
       let subagentCachedInputTokens = 0;
       let subagentOutputTokens = 0;
@@ -114,6 +157,12 @@ export function createUnifiedAgentUiStream({
               subagentOutputTokens,
             }
           : base;
+      };
+
+      /** 终态 chunk 里附带当前累计用量（无数据时不写该字段） */
+      const usageMetadataField = (): { usage?: UsageInfo } => {
+        const snapshot = buildUsageSnapshot();
+        return snapshot ? { usage: snapshot } : {};
       };
 
       const emitUsageMetadata = () => {
@@ -378,9 +427,11 @@ export function createUnifiedAgentUiStream({
             if (customEvent.type === "tool_start") {
               closeActiveSegments();
               toolStepMap.set(customEvent.callId, customEvent.step);
+              // 入参必须先脱敏再下发：`run_command` 的命令串可能带有凭证 URL / token。
+              const safeArgs = redactArgsDeep(customEvent.args, secrets);
               const argSummary = summarizeToolArgs(
                 customEvent.name,
-                customEvent.args
+                safeArgs
               );
               const title = [
                 `#${customEvent.step} ${customEvent.name}`,
@@ -393,7 +444,7 @@ export function createUnifiedAgentUiStream({
                 type: "tool-input-available",
                 toolCallId: customEvent.callId,
                 toolName: customEvent.name,
-                input: customEvent.args,
+                input: safeArgs,
                 dynamic: true,
                 title,
               });
@@ -601,8 +652,21 @@ export function createUnifiedAgentUiStream({
             const stepUsage = provider.extractMessageUsage(chunk);
             if (stepUsage) {
               const stepTiming = provider.extractMessageTiming(chunk);
-              if (usageAccumulator.addStep(stepUsage, stepTiming)) {
-                emitUsageMetadata();
+              // 同一条 message 的 usage 可能被重复上报（chunk 重放 / resume 回放）：
+              // 值与上一次完全相同则跳过，避免同一份用量被累加两次。
+              const chunkId =
+                typeof chunk.id === "string" && chunk.id ? chunk.id : "";
+              const usageSignature = `${stepUsage.inputTokens}:${stepUsage.outputTokens}:${stepUsage.totalTokens}:${stepUsage.cachedInputTokens}`;
+              const isReplay =
+                Boolean(chunkId) &&
+                lastUsageSignatureByMessageId.get(chunkId) === usageSignature;
+              if (!isReplay) {
+                if (chunkId) {
+                  lastUsageSignatureByMessageId.set(chunkId, usageSignature);
+                }
+                if (usageAccumulator.addStep(stepUsage, stepTiming)) {
+                  emitUsageMetadata();
+                }
               }
             }
 
@@ -673,6 +737,18 @@ export function createUnifiedAgentUiStream({
             expectedRunId: runId,
             status: "stopped",
           }).catch(() => {});
+          // 取消路径同样必须写终态 chunk：否则前端依赖 finish 结束流式态，
+          // 消息会永久停在「生成中」，同时缺少 messageMetadata（turnMode / usage）。
+          writer.write({
+            type: "finish",
+            finishReason: "interrupted",
+            messageMetadata: {
+              model: modelId,
+              threadId,
+              ...(turnMode ? { turnMode } : {}),
+              ...usageMetadataField(),
+            },
+          });
           return;
         }
 
@@ -715,6 +791,17 @@ export function createUnifiedAgentUiStream({
             expectedRunId: runId,
             status: "stopped",
           }).catch(() => {});
+          // 同取消路径：补写终态 chunk，避免前端消息卡在「生成中」
+          writer.write({
+            type: "finish",
+            finishReason: "interrupted",
+            messageMetadata: {
+              model: modelId,
+              threadId,
+              ...(turnMode ? { turnMode } : {}),
+              ...usageMetadataField(),
+            },
+          });
           return;
         }
         closeActiveSegments();

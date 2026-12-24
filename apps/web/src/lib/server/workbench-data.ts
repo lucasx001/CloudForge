@@ -25,15 +25,19 @@ import {
 import {
   getCachedHydratedCheckpoint,
   getCachedUserInstallations,
-  readHydratedCheckpointDirect,
+  readHydratedCheckpointSafe,
 } from "@/lib/server/cached-queries";
 import type { SessionDetailSnapshot } from "@/lib/server/session-cache";
+import { checkAgentTaskOwnership } from "@/lib/server/task-ownership";
 import {
   createRunReadPublicToken,
   getTriggerApiUrl,
   inspectTriggerRun,
 } from "@/lib/trigger/server";
 import type { AuthMeResponse, SessionItem } from "@/lib/shared/session-types";
+
+/** 仍处于「运行态」的 status 集合：无活跃 Run 且超过安全时间窗时需要自愈收敛 */
+const STUCK_RUNNING_STATUSES = new Set(["running", "initializing", "cloning"]);
 
 export function serializeAgentTaskRow(row: AgentTaskRow): SessionItem {
   return {
@@ -182,8 +186,10 @@ export async function loadSessionDetailSnapshot(
     return { kind: "not_found" };
   }
 
-  if (task.user_id && task.user_id !== auth.user.id) {
-    return { kind: "forbidden" };
+  // fail-closed 归属校验：`agent_tasks.user_id` 可空，NULL 时同样拒绝访问
+  const access = checkAgentTaskOwnership(task, auth.user.id);
+  if (!access.ok) {
+    return { kind: access.status === 404 ? "not_found" : "forbidden" };
   }
 
   const isSettledTask =
@@ -194,8 +200,10 @@ export async function loadSessionDetailSnapshot(
 
   const checkpointPromise =
     isSettledTask && !options?.bypassCache
-      ? getCachedHydratedCheckpoint(threadId, task.updated_at, task.status)
-      : readHydratedCheckpointDirect(threadId);
+      ? getCachedHydratedCheckpoint(threadId, task.updated_at, task.status).catch(
+          () => readHydratedCheckpointSafe(threadId)
+        )
+      : readHydratedCheckpointSafe(threadId);
 
   const runInspectPromise = task.active_run_id
     ? inspectTriggerRun(task.active_run_id)
@@ -242,7 +250,7 @@ export async function loadSessionDetailSnapshot(
 
   if (effectiveActiveRunId) {
     const activeRunIdToInspect = effectiveActiveRunId;
-    if (inspected?.isActive) {
+    if (inspected?.lifecycle === "active") {
       try {
         const publicAccessToken = await createRunReadPublicToken(
           activeRunIdToInspect
@@ -255,10 +263,12 @@ export async function loadSessionDetailSnapshot(
         };
         effectiveStatus = "running";
 
+        const recordedBaseCount = task.active_run_base_msg_count;
+        // base_msg_count 为 0 / null / 缺失都表示「未知」，此时不截断（回退完整历史），
+        // 绝不能 slice(0, 0) 把用户的历史对话整段抹掉。
         const baseCount =
-          typeof task.active_run_base_msg_count === "number" &&
-          task.active_run_base_msg_count >= 0
-            ? task.active_run_base_msg_count
+          typeof recordedBaseCount === "number" && recordedBaseCount > 0
+            ? Math.min(recordedBaseCount, messages.length)
             : messages.length;
         const baseMessages = messages.slice(0, baseCount);
         const pendingPrompt = task.active_run_user_prompt?.trim();
@@ -296,7 +306,7 @@ export async function loadSessionDetailSnapshot(
       } catch {
         // 签发只读 token 失败时退回展示检查点快照
       }
-    } else if (inspected) {
+    } else if (inspected?.lifecycle === "terminal") {
       effectiveActiveRunId = null;
       if (effectiveStatus === "running") {
         effectiveStatus = pendingInterrupt
@@ -319,6 +329,31 @@ export async function loadSessionDetailSnapshot(
         status: effectiveStatus,
       }).catch(() => {});
     }
+    // 其余情况即 inspected?.lifecycle === "unknown"：Trigger.dev 状态未知时保守处理，
+    // 不清账、不改 status、不签发 token，避免重复派发，effectiveActiveRunId 维持原值。
+  }
+
+  // worker 早于 ui-stream 写出终态就崩掉时，active_run_id 已被清空但 status 仍停留在运行态，
+  // 会让左侧徽章永久显示「运行中」、前端每 5 秒无限轮询、服务端缓存永不命中。
+  // 这里在「无活跃 Run + status 仍在运行态 + 该行已超过安全时间窗」时收敛 status。
+  if (
+    !effectiveActiveRunId &&
+    STUCK_RUNNING_STATUSES.has(effectiveStatus) &&
+    Date.now() - task.updated_at > 2 * 60 * 1000
+  ) {
+    effectiveStatus = pendingInterrupt
+      ? pendingInterrupt.kind === "clarification"
+        ? "awaiting_clarification"
+        : pendingInterrupt.kind === "plan_review"
+          ? "awaiting_plan_review"
+          : "awaiting_approval"
+      : prSync.prState === "open"
+        ? "pr_open"
+        : "ready";
+    await updateAgentTaskStatus({
+      id: threadId,
+      status: effectiveStatus,
+    }).catch(() => {});
   }
 
   if (

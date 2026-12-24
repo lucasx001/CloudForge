@@ -68,6 +68,8 @@ interface ChatPoolEntry {
 }
 
 const MAX_IDLE_CHAT_INSTANCES = 12;
+// 非 busy 且超过该时长未被访问的池实例将被兜底回收（避免长期使用后 busy 实例永不回收导致池无限增长）
+const IDLE_CHAT_TTL_MS = 10 * 60 * 1000;
 const STREAM_CACHE_SYNC_THROTTLE_MS = 300;
 const PREFETCH_STALE_TIME_MS = 30_000;
 
@@ -112,9 +114,44 @@ function formatClarificationUserDisplay(
   return lines.join("\n");
 }
 
+type CloudForgeMessagePart = CloudForgeUIMessage["parts"][number];
+
+/** 值浅比较：对象逐 key、数组逐项（含长度）；超过深度上限时保守判为「不同」（宁可多覆盖一次） */
+function isSameShallowValue(a: unknown, b: unknown, depth: number): boolean {
+  if (Object.is(a, b)) return true;
+  if (depth <= 0) return false;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!isSameShallowValue(a[i], b[i], depth - 1)) return false;
+    }
+    return true;
+  }
+  if (
+    typeof a === "object" &&
+    a !== null &&
+    typeof b === "object" &&
+    b !== null
+  ) {
+    const aRecord = a as Record<string, unknown>;
+    const bRecord = b as Record<string, unknown>;
+    const keys = new Set<string>([
+      ...Object.keys(aRecord),
+      ...Object.keys(bRecord),
+    ]);
+    for (const key of keys) {
+      if (!isSameShallowValue(aRecord[key], bRecord[key], depth - 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
 function isSameMessagePart(
-  a: CloudForgeUIMessage["parts"][number],
-  b: CloudForgeUIMessage["parts"][number]
+  a: CloudForgeMessagePart,
+  b: CloudForgeMessagePart
 ): boolean {
   if (a === b) return true;
   if (a.type !== b.type) return false;
@@ -184,7 +221,9 @@ function isSameMessagePart(
       a.data.tokensAfter === b.data.tokensAfter
     );
   }
-  return true;
+  // 未逐一列举的 part（data-diff / data-sandbox / data-meta / custom 等）：
+  // 退回逐 key 浅比较，避免内容变化被误判为「相同」而短路水合。
+  return isSameShallowValue(a, b, 4);
 }
 
 function isSameMessageList(
@@ -194,15 +233,17 @@ function isSameMessageList(
   if (a === b) return true;
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {
-    const partsA = a[i].parts;
-    const partsB = b[i].parts;
-    if (a[i].id !== b[i].id || partsA.length !== partsB.length) {
+    const messageA = a[i];
+    const messageB = b[i];
+    if (messageA === messageB) continue;
+    if (messageA.id !== messageB.id || messageA.role !== messageB.role) {
       return false;
     }
+    const partsA = messageA.parts ?? [];
+    const partsB = messageB.parts ?? [];
+    if (partsA.length !== partsB.length) return false;
     for (let j = 0; j < partsA.length; j += 1) {
-      if (!isSameMessagePart(partsA[j], partsB[j])) {
-        return false;
-      }
+      if (!isSameMessagePart(partsA[j], partsB[j])) return false;
     }
   }
   return true;
@@ -417,6 +458,18 @@ export function useWorkbenchChat() {
 
   const pruneIdleChatInstances = useCallback((keepThreadId: string | null) => {
     const pool = chatPoolRef.current;
+    const now = Date.now();
+
+    // 兜底回收 1：非 busy 且超过 TTL 未被访问的实例一律回收（不依赖池是否超上限）
+    for (const entry of Array.from(pool.values())) {
+      if (entry.threadId === keepThreadId) continue;
+      if (isChatBusy(entry.chat)) continue;
+      if (now - entry.lastTouchedAt < IDLE_CHAT_TTL_MS) continue;
+      entry.unsubscribeMessages();
+      pool.delete(entry.threadId);
+    }
+
+    // 兜底回收 2：池超出上限时按最近访问时间 LRU 淘汰空闲实例
     if (pool.size <= MAX_IDLE_CHAT_INSTANCES) return;
 
     const idleEntries = Array.from(pool.values())
@@ -455,8 +508,9 @@ export function useWorkbenchChat() {
               },
             });
           }
-          if (store.threadId === threadId) {
-            store.setActiveRunId(runId);
+          // 按 thread 分片登记活跃 Run：前台/后台会话都能被正确收敛与取消
+          if (threadId) {
+            store.setActiveRunId(threadId, runId);
           }
         },
         onStreamTruncated: ({ threadId }) => {
@@ -465,9 +519,11 @@ export function useWorkbenchChat() {
           dirtyThreadsRef.current.add(threadId);
         },
         onRunClosed: ({ threadId, runId }) => {
+          if (!threadId) return;
           const store = storeApi.getState();
-          if (store.threadId === threadId && store.activeRunId === runId) {
-            store.setActiveRunId(null);
+          // 只比对目标 thread 分片上的 Run，去掉对「当前选中会话」的依赖，后台会话的 Run 也能正确收敛
+          if (store.activeRunIdByThread[threadId] === runId) {
+            store.setActiveRunId(threadId, null);
           }
         },
         onPrBlocked: ({ threadId, code, prUrl, prNumber }) => {
@@ -524,6 +580,17 @@ export function useWorkbenchChat() {
     () =>
       new Chat<CloudForgeUIMessage>({
         id: "__cloudforge_idle__",
+        transport,
+      }),
+    [transport]
+  );
+
+  // 「线程已绑定但池中实例尚未在 effect 中创建」时使用的占位 Chat 实例：
+  // 不注册任何订阅，仅在首个过渡帧占位，等 effect 创建出真实实例后立即被替换
+  const pendingChat = useMemo(
+    () =>
+      new Chat<CloudForgeUIMessage>({
+        id: "__cloudforge_pending__",
         transport,
       }),
     [transport]
@@ -826,9 +893,8 @@ export function useWorkbenchChat() {
         onError: () => {
           const store = storeApi.getState();
           dirtyThreadsRef.current.add(threadId);
-          if (store.threadId === threadId) {
-            store.setActiveRunId(null);
-          }
+          // 只清理出错会话自身的活跃 Run 分片
+          store.setActiveRunId(threadId, null);
           store.patchLocalSession(threadId, {
             status: "failed",
             activeRunId: null,
@@ -887,9 +953,27 @@ export function useWorkbenchChat() {
     chatPoolRef.current.clear();
   }, []);
 
-  const activeChat = activeBindThreadId
-    ? getOrCreateChat(activeBindThreadId)
-    : idleChat;
+  const [, setPoolVersion] = useState(0);
+
+  // 渲染期只做纯读取：绝不在 render 阶段 new Chat / 注册订阅
+  // （React 并发渲染、StrictMode 双调用或被丢弃的 render 都会留下多余实例，其订阅仍会持续往全局 QueryCache 写数据）
+  const poolChatForActiveThread = activeBindThreadId
+    ? chatPoolRef.current.get(activeBindThreadId)?.chat
+    : undefined;
+  const activeChat =
+    activeBindThreadId === null
+      ? idleChat
+      : (poolChatForActiveThread ?? pendingChat);
+
+  // 真正创建实例并写入池的动作挪到 effect 中，创建后借助一次版本号更新让本组件拿到实例
+  useEffect(() => {
+    if (!activeBindThreadId) return;
+    const existed = chatPoolRef.current.has(activeBindThreadId);
+    getOrCreateChat(activeBindThreadId);
+    if (!existed) {
+      setPoolVersion((prev) => prev + 1);
+    }
+  }, [activeBindThreadId, getOrCreateChat]);
 
   const {
     messages,
@@ -1208,7 +1292,7 @@ export function useWorkbenchChat() {
           targetChat.messages = data.messages;
         }
         transport.setReconnectRun(sessionId, data.activeRun);
-        latest.setActiveRunId(data.activeRun.runId);
+        latest.setActiveRunId(sessionId, data.activeRun.runId);
         void targetChat.resumeStream({ body: { threadId: sessionId } });
       } else {
         transport.setReconnectRun(sessionId, null);
@@ -1918,10 +2002,16 @@ export function useWorkbenchChat() {
     const pendingHandle = threadId
       ? await transport.waitForPendingDispatch(threadId)
       : null;
+    // 必须取「当前会话」分片上的 Run，避免切换会话瞬间取消掉别的会话的 Run
+    const runIdCandidates: Array<string | null | undefined> = [
+      threadId ? store.activeRunIdByThread[threadId] : null,
+      pendingHandle?.runId,
+      threadId ? transport.getActiveRunId(threadId) : null,
+    ];
     const activeRunId =
-      store.activeRunId ??
-      pendingHandle?.runId ??
-      (threadId ? transport.getActiveRunId(threadId) : null);
+      runIdCandidates.find((candidate): candidate is string =>
+        Boolean(candidate)
+      ) ?? null;
 
     if (threadId) {
       dirtyThreadsRef.current.add(threadId);
@@ -1941,6 +2031,7 @@ export function useWorkbenchChat() {
 
     store.handleStopCleanup();
     if (threadId) {
+      store.setActiveRunId(threadId, null);
       const stoppedPatch: Partial<SessionItem> = {
         status: "stopped",
         activeRunId: null,
@@ -1949,11 +2040,14 @@ export function useWorkbenchChat() {
       store.patchLocalSession(threadId, stoppedPatch);
       updateQueryCacheSnapshot(threadId, {
         sessionPatch: stoppedPatch,
-        messages: [...activeChat.messages],
+        // 用池中的真实实例读取消息，避免渲染占位实例导致快照被写成空消息
+        messages: [
+          ...(chatPoolRef.current.get(threadId)?.chat.messages ?? []),
+        ],
       });
     }
     void store.loadSessions();
-  }, [activeChat, stop, storeApi, transport, updateQueryCacheSnapshot]);
+  }, [stop, storeApi, transport, updateQueryCacheSnapshot]);
 
   const reopenClosedPr = useCallback(async () => {
     const store = storeApi.getState();

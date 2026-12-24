@@ -296,6 +296,10 @@ export function hydrateCheckpointMessages(
     return currentAssistant;
   };
 
+  // 追踪当前回合的模式（用户消息的 /plan 前缀 → plan 模式），用于还原澄清卡片的 mode。
+  // 历史消息里没有持久化 turnMode，只能按最近一条用户消息的命令前缀推断。
+  let currentTurnMode: "agent" | "plan" = "agent";
+
   for (let i = 0; i < messages.length; i += 1) {
     const msg = messages[i];
     if (ToolMessage.isInstance(msg)) continue;
@@ -344,6 +348,7 @@ export function hydrateCheckpointMessages(
       }
 
       const { slashCommand, displayText } = parseLeadingSlashPrefix(text);
+      currentTurnMode = slashCommand === "plan" ? "plan" : "agent";
       result.push({
         id: msg.id || `user-${threadId}-${i}`,
         role: "user",
@@ -359,6 +364,41 @@ export function hydrateCheckpointMessages(
 
     if (AIMessage.isInstance(msg)) {
       const target = ensureAssistant(msg.id || `assistant-${threadId}-${i}`);
+
+      // PR 卡片还原：publishPrNode 会把 { prUrl, prNumber, workBranch } 写进
+      // additional_kwargs.cloudforge_pr。以前 PR 信息只存在于正文文本里，
+      // 刷新页面后右侧的 PR 卡片就消失了。
+      const prMeta = (
+        msg.additional_kwargs as
+          | {
+              cloudforge_pr?: {
+                prUrl?: unknown;
+                prNumber?: unknown;
+                workBranch?: unknown;
+              };
+            }
+          | undefined
+      )?.cloudforge_pr;
+      if (
+        prMeta &&
+        typeof prMeta.prUrl === "string" &&
+        prMeta.prUrl.trim() &&
+        typeof prMeta.prNumber === "number" &&
+        Number.isFinite(prMeta.prNumber) &&
+        typeof prMeta.workBranch === "string" &&
+        prMeta.workBranch.trim()
+      ) {
+        target.parts.push({
+          type: "data-pr",
+          id: `pr-${threadId}-${i}`,
+          data: {
+            prUrl: prMeta.prUrl.trim(),
+            prNumber: prMeta.prNumber,
+            workBranch: prMeta.workBranch.trim(),
+          },
+        });
+      }
+
       const compactionMeta = (
         msg.additional_kwargs as
           | { cloudforge_compaction?: CompactionCardData }
@@ -493,7 +533,7 @@ export function hydrateCheckpointMessages(
                 title: parsed.data.title?.trim() || "澄清问题",
                 context: parsed.data.context?.trim() || undefined,
                 questions: parsed.data.questions,
-                mode: "agent",
+                mode: currentTurnMode,
                 responseSummary,
               },
             });
